@@ -1,0 +1,19 @@
+[package]
+name = "clear_http_engine"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = "0.12"
+librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+base64 = "0.22"
+
+sha2 = "0.10"
+
+[patch.crates-io]
+librqbit = { path = "vendor/librqbit" }

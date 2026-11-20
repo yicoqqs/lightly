@@ -1,0 +1,2038 @@
+use reqwest::blocking::Client;
+use reqwest::header::{
+    HeaderMap, HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE,
+    REFERER,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tiny_http::{Header, Request, Response, Server};
+
+mod bt;
+mod preview;
+mod quark;
+mod quark_account;
+
+fn valid_hash(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn hash_file(path: &str) -> Result<String, String> {
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Segment {
+    start: u64,
+    end: u64,
+    done: u64,
+}
+
+#[derive(Clone, Serialize)]
+struct ConnectionDiagnostic {
+    segment: usize,
+    attempt: usize,
+    phase: String,
+    http_status: Option<u16>,
+    header_wait_ms: Option<u64>,
+    bytes: u64,
+    speed: u64,
+    final_url: Option<String>,
+    remote_address: Option<String>,
+    protocol: Option<String>,
+    peak_speed: u64,
+    written_bytes: u64,
+    read_us: u64,
+    write_lock_wait_us: u64,
+    write_us: u64,
+    read_calls: u64,
+    #[serde(skip)]
+    phase_started: Instant,
+    #[serde(skip)]
+    previous_bytes: u64,
+    #[serde(skip)]
+    started: Instant,
+    #[serde(skip)]
+    last_data: Instant,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct AddressStats {
+    final_url: String,
+    transport_peer: String,
+    protocol: String,
+    requests: u64,
+    received_bytes: u64,
+    request_duration_ms: u64,
+    peak_sampled_connection_bps: u64,
+}
+
+fn add_address_sample(stats: &mut HashMap<String, AddressStats>, d: &ConnectionDiagnostic) {
+    let Some(url) = &d.final_url else {
+        return;
+    };
+    let peer = d.remote_address.clone().unwrap_or_else(|| "unknown".into());
+    let key = format!("{}|{}", url, peer);
+    let entry = stats.entry(key).or_default();
+    entry.final_url = url.clone();
+    entry.transport_peer = peer;
+    entry.protocol = d.protocol.clone().unwrap_or_default();
+    entry.requests += 1;
+    entry.received_bytes += d.bytes;
+    entry.request_duration_ms += d.started.elapsed().as_millis() as u64;
+    entry.peak_sampled_connection_bps = entry.peak_sampled_connection_bps.max(d.peak_speed);
+}
+
+fn address_report(task: &Task) -> Vec<Value> {
+    let mut stats = task.address_stats.clone();
+    for d in task.diagnostics.values() {
+        add_address_sample(&mut stats, d);
+    }
+    let mut result: Vec<_> = stats
+        .values()
+        .map(|a| {
+            let mut value = serde_json::to_value(a).unwrap_or_default();
+            value["average_connection_bps"] =
+                json!(a.received_bytes.saturating_mul(1000) / a.request_duration_ms.max(1));
+            value
+        })
+        .collect();
+    result.sort_by(|a, b| {
+        b["peak_sampled_connection_bps"]
+            .as_u64()
+            .cmp(&a["peak_sampled_connection_bps"].as_u64())
+    });
+    result
+}
+
+fn archive_request(task: &mut Task, d: ConnectionDiagnostic, reason: String) {
+    add_address_sample(&mut task.address_stats, &d);
+    task.recent_requests.push_back(json!({
+        "segment":d.segment, "attempt":d.attempt, "finalUrl":d.final_url,
+        "transportPeer":d.remote_address, "protocol":d.protocol,
+        "httpStatus":d.http_status, "headerWaitMs":d.header_wait_ms,
+        "bytes":d.bytes, "writtenBytes":d.written_bytes,
+        "averageConnectionBps":(d.bytes as f64 / d.started.elapsed().as_secs_f64().max(0.001)) as u64,
+        "peakSampledConnectionBps":d.peak_speed,
+        "readUs":d.read_us,"writeLockWaitUs":d.write_lock_wait_us,
+        "writeUs":d.write_us,"readCalls":d.read_calls,
+        "durationMs":d.started.elapsed().as_millis() as u64,"result":reason
+    }));
+    while task.recent_requests.len() > 64 {
+        task.recent_requests.pop_front();
+    }
+}
+
+fn archive_interrupted(task: &mut Task) {
+    let requests = std::mem::take(&mut task.diagnostics);
+    for (_, d) in requests {
+        archive_request(task, d, "请求被暂停、移除或调整连接数".into());
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Task {
+    gid: String,
+    source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quark_file: Option<quark::File>,
+    #[serde(default)]
+    douyin_video: bool,
+    #[serde(default)]
+    bilibili_video: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bilibili_audio: Option<String>,
+    #[serde(default)]
+    expected_sha256: Option<String>,
+    #[serde(default)]
+    integrity_status: String,
+    dir: String,
+    connections: usize,
+    status: String,
+    filename: String,
+    output_path: String,
+    part_path: String,
+    total: u64,
+    completed: u64,
+    speed: u64,
+    #[serde(skip)]
+    speed_sample: Option<(u64, u64, Instant)>,
+    range_supported: bool,
+    validator: Option<String>,
+    segments: Vec<Segment>,
+    error: String,
+    #[serde(default)]
+    generation: u64,
+    #[serde(default)]
+    queue_order: u64,
+    #[serde(skip)]
+    active_connections: usize,
+    #[serde(default)]
+    retry_count: u64,
+    #[serde(default)]
+    address_stats: HashMap<String, AddressStats>,
+    #[serde(skip)]
+    diagnostics: HashMap<usize, ConnectionDiagnostic>,
+    #[serde(skip)]
+    recent_requests: VecDeque<Value>,
+    #[serde(skip, default = "new_io_lock")]
+    io_lock: Arc<RwLock<()>>,
+    #[serde(skip)]
+    preview_offset: Option<(u64, Instant)>,
+    #[serde(skip)]
+    http_limit: Arc<Mutex<HttpLimit>>,
+}
+
+#[derive(Default)]
+struct HttpLimit {
+    bytes_per_second: u64,
+    credit: f64,
+    updated: Option<Instant>,
+}
+
+impl HttpLimit {
+    fn take(&mut self, max: usize) -> Option<(usize, bool)> {
+        if self.bytes_per_second == 0 {
+            return Some((max, false));
+        }
+        let now = Instant::now();
+        let elapsed = self
+            .updated
+            .replace(now)
+            .map_or(0.0, |at| now.duration_since(at).as_secs_f64());
+        let burst = (self.bytes_per_second / 10).clamp(1, 64 * 1024);
+        self.credit = (self.credit + elapsed * self.bytes_per_second as f64).min(burst as f64);
+        let block = max.min(burst as usize);
+        if self.credit < block as f64 {
+            return None;
+        }
+        self.credit -= block as f64;
+        Some((block, true))
+    }
+}
+
+type Shared = Arc<Mutex<Task>>;
+
+fn new_io_lock() -> Arc<RwLock<()>> {
+    Arc::new(RwLock::new(()))
+}
+
+fn filename(url: &str) -> String {
+    let path = url.split('?').next().unwrap_or(url);
+    let raw = path.rsplit('/').next().unwrap_or("download");
+    let github_zip = reqwest::Url::parse(url).ok().and_then(|url| {
+        if url.host_str() != Some("github.com") {
+            return None;
+        }
+        let parts = url.path_segments()?.collect::<Vec<_>>();
+        match parts.as_slice() {
+            [_, repo, "archive", "HEAD.zip"] => Some(format!("{repo}.zip")),
+            _ => None,
+        }
+    });
+    sanitize_filename(&percent_decode(github_zip.as_deref().unwrap_or(raw)))
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    let safe: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let safe = safe.trim().trim_matches('.');
+    if safe.is_empty() {
+        "download".to_string()
+    } else {
+        safe.to_string()
+    }
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(a), Some(b)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push((a * 16 + b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn save(task: &Task, state_dir: &Path) -> Result<(), String> {
+    let file = state_dir.join(format!("{}.json", task.gid));
+    let temp = state_dir.join(format!("{}.tmp", task.gid));
+    fs::write(&temp, serde_json::to_vec(task).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    // Replace the checkpoint without a gap where the task file is missing.
+    fs::rename(temp, file).map_err(|e| e.to_string())
+}
+
+fn status(task: &Task) -> Value {
+    json!({
+        "gid": task.gid, "status": task.status, "dir": task.dir,
+        "totalLength": task.total.to_string(),
+        "completedLength": task.completed.to_string(),
+        "downloadSpeed": task.speed.to_string(),
+        "errorMessage": task.error,
+        "activeConnections": task.active_connections,
+        "configuredConnections": task.connections,
+        "retryCount": task.retry_count,
+        "rangeSupported": task.range_supported,
+        "sourceUrl": task.source,
+        "provider": if task.douyin_video { Some("douyin") } else if task.bilibili_video { Some("bilibili") } else { task.quark_file.as_ref().map(|_| "quark") },
+        "expectedSha256": task.expected_sha256,
+        "integrityStatus": task.integrity_status,
+        "addressStats": address_report(task),
+        "connectionDiagnostics": task.diagnostics.values().map(|d| {
+            let mut value = serde_json::to_value(d).unwrap_or_default();
+            value["requestAgeMs"] = json!(d.started.elapsed().as_millis() as u64);
+            value["averageConnectionBps"] = json!((d.bytes as f64 / d.started.elapsed().as_secs_f64().max(0.001)) as u64);
+            value["idleMs"] = json!(d.last_data.elapsed().as_millis() as u64);
+            value["phaseAgeMs"] = json!(d.phase_started.elapsed().as_millis() as u64);
+            value
+        }).collect::<Vec<_>>(),
+        "recentRequests": task.recent_requests,
+        "files": [{"path": task.output_path, "uris": [{"uri": task.source}]}]
+    })
+}
+
+#[derive(Clone, Copy)]
+enum VideoSite {
+    Douyin,
+    Bilibili,
+}
+
+fn is_video_media_url(source: &str, site: VideoSite) -> bool {
+    let Ok(url) = reqwest::Url::parse(source) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some_and(|host| {
+            let domains: &[&str] = match site {
+                VideoSite::Douyin => &[
+                    "douyinvod.com",
+                    "douyin.com",
+                    "bytecdn.cn",
+                    "bytecdn.com",
+                    "byteimg.com",
+                    "byteimg.cn",
+                    "ibytedtos.com",
+                    "snssdk.com",
+                    "amemv.com",
+                ],
+                VideoSite::Bilibili => &[
+                    "bilivideo.com",
+                    "bilivideo.cn",
+                    "bilibili.com",
+                    "biliapi.net",
+                ],
+            };
+            domains.iter().any(|domain| {
+                host == *domain
+                    || host
+                        .strip_suffix(*domain)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            })
+        })
+}
+
+fn client(https_only: bool, video: Option<VideoSite>) -> Result<Client, String> {
+    let mut builder = Client::builder()
+        .https_only(https_only)
+        .referer(!https_only)
+        .connect_timeout(Duration::from_secs(15))
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(32)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .user_agent("ClearDownload/0.1");
+    if let Some(site) = video {
+        let (referer, user_agent) = match site {
+            VideoSite::Douyin => ("https://www.douyin.com/", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile Safari/604.1"),
+            VideoSite::Bilibili => ("https://www.bilibili.com/", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(REFERER, HeaderValue::from_static(referer));
+        builder = builder.default_headers(headers).user_agent(user_agent);
+    }
+    if https_only {
+        builder = builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if video.is_some_and(|site| !is_video_media_url(attempt.url().as_str(), site)) {
+                return attempt.error("视频重定向到了不支持的媒体域名");
+            }
+            if attempt.previous().len() >= 10
+                || attempt.previous().first().is_some_and(|url| {
+                    url.host_str() == Some("drive-pc.quark.cn")
+                        && url.path() == "/1/clouddrive/file/download"
+                })
+            {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }));
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
+fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let value = value.strip_prefix("bytes ")?;
+    let (range, total) = value.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    Some((start.parse().ok()?, end.parse().ok()?, total.parse().ok()?))
+}
+
+fn request_source(
+    http: &Client,
+    source: &str,
+    quark_download: Option<&quark::Download>,
+) -> reqwest::blocking::RequestBuilder {
+    match quark_download {
+        Some(download) => download.request(http),
+        None => http.get(source),
+    }
+}
+
+fn probe(
+    task: &mut Task,
+    http: &Client,
+    quark_download: Option<&quark::Download>,
+) -> Result<Option<reqwest::Url>, String> {
+    if !task.segments.is_empty() {
+        if task.range_supported {
+            let response = request_source(http, &task.source, quark_download)
+                .header(RANGE, "bytes=0-0")
+                .send()
+                .map_err(|e| e.without_url().to_string())?;
+            let range = response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range);
+            if response.status().as_u16() != 206 || range != Some((0, 0, task.total)) {
+                return Err("下载源的文件长度或分段支持已变化，无法安全续传".to_string());
+            }
+            if let Some(old) = &task.validator {
+                let current = response
+                    .headers()
+                    .get(ETAG)
+                    .or_else(|| response.headers().get(LAST_MODIFIED))
+                    .and_then(|v| v.to_str().ok());
+                if current != Some(old.as_str()) {
+                    return Err("下载源的文件版本已变化，无法安全续传".to_string());
+                }
+            }
+            return Ok(task.douyin_video.then(|| response.url().clone()));
+        }
+        return Ok(None);
+    }
+    let response = request_source(http, &task.source, quark_download)
+        .header(RANGE, "bytes=0-0")
+        .send()
+        .map_err(|e| e.without_url().to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    let range = if response.status().as_u16() == 206 {
+        response
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range)
+    } else {
+        None
+    };
+    if response.status().as_u16() == 206 && range.is_none() {
+        return Err("服务器返回了无效的 Content-Range".to_string());
+    }
+    task.range_supported = matches!(range, Some((0, 0, _)));
+    task.total = if let Some((0, 0, total)) = range {
+        total
+    } else {
+        response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    };
+    if let Some(file) = &task.quark_file {
+        if file.size > 0 && task.total > 0 && task.total != file.size {
+            return Err("夸克下载响应的文件大小与分享列表不一致".into());
+        }
+    }
+    task.validator = response
+        .headers()
+        .get(ETAG)
+        .or_else(|| response.headers().get(LAST_MODIFIED))
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    task.segments.push(Segment {
+        start: 0,
+        end: task.total.saturating_sub(1),
+        done: 0,
+    });
+    Ok(task.douyin_video.then(|| response.url().clone()))
+}
+
+enum SegmentOutcome {
+    Finished,
+    Yielded,
+}
+
+fn download_segment_once(
+    task: Shared,
+    index: usize,
+    generation: u64,
+    http: Client,
+    quark_download: Option<&quark::Download>,
+    douyin_cdn: Option<&reqwest::Url>,
+) -> Result<SegmentOutcome, String> {
+    let (source, part_path, segment, ranged, total, validator, io_lock, http_limit) = {
+        let t = task.lock().map_err(|e| e.to_string())?;
+        (
+            t.source.clone(),
+            t.part_path.clone(),
+            t.segments[index].clone(),
+            t.range_supported,
+            t.total,
+            t.validator.clone(),
+            t.io_lock.clone(),
+            t.http_limit.clone(),
+        )
+    };
+    if total > 0 && segment.done >= segment.end - segment.start + 1 {
+        return Ok(SegmentOutcome::Finished);
+    }
+    let source = douyin_cdn.map_or(source.as_str(), reqwest::Url::as_str);
+    let mut request = request_source(&http, source, quark_download);
+    if ranged {
+        request = request.header(
+            RANGE,
+            format!("bytes={}-{}", segment.start + segment.done, segment.end),
+        );
+        if let Some(value) = validator {
+            request = request.header(IF_RANGE, value);
+        }
+    }
+    let started = Instant::now();
+    let mut response = request.send().map_err(|e| e.without_url().to_string())?;
+    {
+        let mut t = task.lock().map_err(|e| e.to_string())?;
+        if t.generation != generation {
+            return Ok(SegmentOutcome::Finished);
+        }
+        if let Some(d) = t.diagnostics.get_mut(&index) {
+            d.http_status = Some(response.status().as_u16());
+            d.final_url = Some(if quark_download.is_some() || douyin_cdn.is_some() {
+                response.url().origin().ascii_serialization()
+            } else {
+                response.url().to_string()
+            });
+            d.remote_address = response.remote_addr().map(|a| a.to_string());
+            d.protocol = Some(format!("{:?}", response.version()));
+            d.header_wait_ms = Some(started.elapsed().as_millis() as u64);
+            d.phase = "准备写入文件".to_string();
+            d.phase_started = Instant::now();
+        }
+    }
+    if ranged {
+        if response.status().as_u16() != 206 {
+            return Err(format!(
+                "服务器未返回分段内容（HTTP {}），无法安全续传",
+                response.status().as_u16()
+            ));
+        }
+        let actual = response
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range);
+        if actual != Some((segment.start + segment.done, segment.end, total)) {
+            return Err("服务器返回的分段范围不匹配".to_string());
+        }
+    } else if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&part_path)
+        .map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(segment.start + segment.done))
+        .map_err(|e| e.to_string())?;
+    let mut buffer = vec![0_u8; 512 * 1024];
+    loop {
+        {
+            let t = task.lock().map_err(|e| e.to_string())?;
+            if t.status != "active" || t.generation != generation {
+                return Ok(SegmentOutcome::Finished);
+            }
+            if preview::should_yield(&t, index) {
+                return Ok(SegmentOutcome::Yielded);
+            }
+        }
+        let allowance = http_limit
+            .lock()
+            .map_err(|e| e.to_string())?
+            .take(buffer.len());
+        let Some((allowed, limited)) = allowance else {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        {
+            let mut t = task.lock().map_err(|e| e.to_string())?;
+            if t.generation != generation || t.status != "active" {
+                return Ok(SegmentOutcome::Finished);
+            }
+            if let Some(d) = t.diagnostics.get_mut(&index) {
+                d.phase = "网络读取".to_string();
+                d.phase_started = Instant::now();
+            }
+        }
+        let read_started = Instant::now();
+        let read_result = response.read(&mut buffer[..allowed]);
+        let read_us = read_started.elapsed().as_micros() as u64;
+        if limited {
+            let used = read_result.as_ref().copied().unwrap_or_default();
+            let mut limit = http_limit.lock().map_err(|e| e.to_string())?;
+            limit.credit += (allowed - used) as f64;
+        }
+        {
+            let mut t = task.lock().map_err(|e| e.to_string())?;
+            if t.generation != generation || t.status != "active" {
+                return Ok(SegmentOutcome::Finished);
+            }
+            if let Some(d) = t.diagnostics.get_mut(&index) {
+                d.read_us += read_us;
+                d.read_calls += 1;
+                if let Ok(n) = read_result.as_ref() {
+                    d.bytes += *n as u64;
+                    if *n > 0 {
+                        d.last_data = Instant::now();
+                    }
+                }
+                d.phase = "等待写入锁".to_string();
+                d.phase_started = Instant::now();
+            }
+        }
+        let n = read_result.map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        let wait_started = Instant::now();
+        // Disjoint file ranges can write concurrently. Restart/truncation takes
+        // the exclusive guard and waits for old-generation writes to finish.
+        let _write_guard = io_lock.read().map_err(|e| e.to_string())?;
+        let wait_us = wait_started.elapsed().as_micros() as u64;
+        {
+            let mut t = task.lock().map_err(|e| e.to_string())?;
+            if t.status != "active" || t.generation != generation {
+                return Ok(SegmentOutcome::Finished);
+            }
+            if total > 0 && t.segments[index].done + n as u64 > segment.end - segment.start + 1 {
+                return Err("服务器返回的数据超出预期范围".to_string());
+            }
+            if let Some(d) = t.diagnostics.get_mut(&index) {
+                d.write_lock_wait_us += wait_us;
+                d.phase = "磁盘写入".to_string();
+                d.phase_started = Instant::now();
+            }
+        }
+        let write_started = Instant::now();
+        let written = file.write_all(&buffer[..n]);
+        let write_us = write_started.elapsed().as_micros() as u64;
+        let mut t = task.lock().map_err(|e| e.to_string())?;
+        if t.status != "active" || t.generation != generation {
+            return Ok(SegmentOutcome::Finished);
+        }
+        if let Some(d) = t.diagnostics.get_mut(&index) {
+            d.write_us += write_us;
+            if written.is_ok() {
+                d.written_bytes += n as u64;
+            }
+        }
+        written.map_err(|e| e.to_string())?;
+        t.segments[index].done += n as u64;
+        if !matches!(t.speed_sample, Some((sample_generation, _, _)) if sample_generation == generation) {
+            t.speed_sample = Some((generation, t.completed, read_started));
+            t.speed = (n as f64 / read_started.elapsed().as_secs_f64().max(0.001)) as u64;
+        }
+        t.completed += n as u64;
+    }
+    file.flush().map_err(|e| e.to_string())?;
+    let t = task.lock().map_err(|e| e.to_string())?;
+    if t.generation == generation
+        && t.status == "active"
+        && total > 0
+        && t.segments[index].done != t.segments[index].end - segment.start + 1
+    {
+        return Err("连接提前断开，分段尚未下载完整".to_string());
+    }
+    Ok(SegmentOutcome::Finished)
+}
+
+fn download_segment(
+    task: Shared,
+    index: usize,
+    generation: u64,
+    http: Client,
+    quark_download: Option<&quark::Download>,
+    douyin_cdn: Option<&reqwest::Url>,
+) -> Result<SegmentOutcome, String> {
+    let mut attempt = 0;
+    let mut failures = 0;
+    loop {
+        {
+            let mut t = task.lock().map_err(|e| e.to_string())?;
+            if t.status != "active" || t.generation != generation {
+                return Ok(SegmentOutcome::Finished);
+            }
+            t.active_connections += 1;
+            t.diagnostics.insert(
+                index,
+                ConnectionDiagnostic {
+                    segment: index,
+                    attempt: attempt + 1,
+                    phase: "等待响应头".to_string(),
+                    http_status: None,
+                    header_wait_ms: None,
+                    bytes: 0,
+                    speed: 0,
+                    final_url: None,
+                    remote_address: None,
+                    protocol: None,
+                    peak_speed: 0,
+                    written_bytes: 0,
+                    read_us: 0,
+                    write_lock_wait_us: 0,
+                    write_us: 0,
+                    read_calls: 0,
+                    phase_started: Instant::now(),
+                    previous_bytes: 0,
+                    started: Instant::now(),
+                    last_data: Instant::now(),
+                },
+            );
+        }
+        let result = download_segment_once(
+            task.clone(),
+            index,
+            generation,
+            http.clone(),
+            quark_download,
+            douyin_cdn,
+        );
+        {
+            let mut t = task.lock().map_err(|e| e.to_string())?;
+            if t.generation == generation {
+                t.active_connections = t.active_connections.saturating_sub(1);
+                if let Some(d) = t.diagnostics.remove(&index) {
+                    let reason = match &result {
+                        Ok(SegmentOutcome::Finished) => "分片完成".to_string(),
+                        Ok(SegmentOutcome::Yielded) => "让出连接供视频跳转".to_string(),
+                        Err(error) => error.clone(),
+                    };
+                    archive_request(&mut t, d, reason);
+                }
+            }
+        }
+        attempt += 1;
+        let last_error = match result {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) => {
+                failures += 1;
+                error
+            }
+        };
+        let active = {
+            let t = task.lock().map_err(|e| e.to_string())?;
+            t.status == "active" && t.generation == generation
+        };
+        if !active {
+            return Ok(SegmentOutcome::Finished);
+        }
+        if failures >= 5 {
+            return Err(last_error);
+        }
+        {
+            let mut t = task.lock().map_err(|e| e.to_string())?;
+            if t.generation == generation {
+                t.retry_count += 1;
+            }
+        }
+        thread::sleep(Duration::from_millis(500 * (1 << (failures - 1))));
+    }
+}
+
+fn run(task: Shared, generation: u64, state_dir: PathBuf) {
+    let result = run_inner(task.clone(), generation, &state_dir);
+    if let Err(error) = result {
+        if let Ok(mut t) = task.lock() {
+            if t.status == "active" && t.generation == generation {
+                t.status = "error".to_string();
+                t.error = error;
+                t.speed = 0;
+            }
+            let _ = save(&t, &state_dir);
+        }
+    }
+}
+
+// Port of the elastic block sizing rules in YunX Desktop's ElasticAllocator.
+const MIN_ELASTIC_BLOCK: u64 = 256 * 1024;
+const MAX_ELASTIC_BLOCK: u64 = 4 * 1024 * 1024;
+const MIN_TAIL_BLOCK: u64 = 64 * 1024;
+const TARGET_SECONDS: u64 = 5;
+
+fn elastic_block_size(
+    remaining: u64,
+    workers: u64,
+    startup: u64,
+    speed: u64,
+    limit: u64,
+) -> u64 {
+    let per_worker = speed / workers;
+    let adaptive = if per_worker == 0 {
+        startup
+    } else {
+        per_worker.saturating_mul(TARGET_SECONDS)
+    }
+    .clamp(MIN_ELASTIC_BLOCK, MAX_ELASTIC_BLOCK);
+    // Give any waiting playback range a chance to run before a throttled
+    // worker spends several seconds finishing its current allocation.
+    let base = if limit == 0 {
+        adaptive
+    } else {
+        adaptive.min((limit.saturating_mul(2) / workers).max(MIN_TAIL_BLOCK))
+    };
+    if remaining <= workers * base {
+        (remaining / workers)
+            .clamp(MIN_TAIL_BLOCK, base)
+            .min(remaining)
+    } else {
+        base
+    }
+}
+
+// A persisted segment's completed prefix stays on disk. Adjacent missing
+// ranges become a single gap that the scheduler can subdivide again.
+fn rebuild_range_gaps(segments: &mut Vec<Segment>) {
+    segments.sort_unstable_by_key(|segment| segment.start);
+    let mut ranges: Vec<Segment> = Vec::new();
+    for segment in std::mem::take(segments) {
+        let next = segment.start + segment.done;
+        if segment.done > 0 {
+            ranges.push(Segment {
+                start: segment.start,
+                end: next - 1,
+                done: segment.done,
+            });
+        }
+        if next <= segment.end {
+            if let Some(previous) = ranges.last_mut() {
+                if previous.done == 0 && previous.end + 1 == next {
+                    previous.end = segment.end;
+                    continue;
+                }
+            }
+            ranges.push(Segment {
+                start: next,
+                end: segment.end,
+                done: 0,
+            });
+        }
+    }
+    *segments = ranges;
+}
+
+fn resolve_quark_download(
+    http: &Client,
+    share_id: Option<&str>,
+    file: &quark::File,
+    state_dir: &Path,
+) -> Result<quark::Download, String> {
+    let account = quark_account::load(state_dir)?;
+    let cookie = account.as_ref().map(|account| account.cookie.as_str());
+    let download = quark::resolve(http, share_id, file, cookie)?;
+    if let (Some(previous), Some(updated)) = (cookie, download.cookie.as_deref()) {
+        // Keep this response's cookie for this URL without overwriting a newer login.
+        let _ = quark_account::refresh(state_dir, previous, updated);
+    }
+    Ok(download)
+}
+
+fn resolve_quark_share_url(params: &[Value], state_dir: &Path) -> Result<Value, String> {
+    let source = params
+        .first()
+        .and_then(Value::as_str)
+        .ok_or("缺少夸克分享链接")?;
+    let id = quark::share_id(source).ok_or("无效的夸克分享链接")?;
+    let file: quark::File =
+        serde_json::from_value(params.get(1).ok_or("缺少夸克分享文件信息")?.clone())
+            .map_err(|_| "无效的夸克分享文件信息")?;
+    if file.id.is_empty() || file.token.is_empty() || file.session.is_empty() {
+        return Err("夸克分享文件信息不完整".into());
+    }
+    let download = resolve_quark_download(&client(true, None)?, Some(&id), &file, state_dir)?;
+    Ok(json!(download.url()))
+}
+
+struct DashFiles {
+    audio: PathBuf,
+    output: PathBuf,
+}
+
+impl Drop for DashFiles {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.audio);
+        let _ = fs::remove_file(&self.output);
+    }
+}
+
+fn mux_bilibili(
+    task: &Shared,
+    generation: u64,
+    http: &Client,
+    video_path: &str,
+    audio_url: &str,
+    files: &DashFiles,
+) -> Result<bool, String> {
+    let set_phase = |phase: &str| -> Result<bool, String> {
+        let mut task = task.lock().map_err(|e| e.to_string())?;
+        if task.generation != generation || task.status != "active" {
+            return Ok(false);
+        }
+        if !phase.is_empty() {
+            task.integrity_status = phase.to_owned();
+        }
+        Ok(true)
+    };
+    if !set_phase("正在下载 B 站音轨")? {
+        return Ok(false);
+    }
+    let mut response = http
+        .get(audio_url)
+        .timeout(Duration::from_secs(300))
+        .send()
+        .map_err(|e| e.without_url().to_string())?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "B 站音轨下载失败（HTTP {}）",
+            response.status().as_u16()
+        ));
+    }
+    let expected = response.content_length();
+    let mut audio = fs::File::create(&files.audio).map_err(|e| e.to_string())?;
+    let mut buffer = [0; 64 * 1024];
+    let mut written = 0u64;
+    while set_phase("")? {
+        let count = response.read(&mut buffer).map_err(|e| e.to_string())?;
+        if count == 0 {
+            break;
+        }
+        audio
+            .write_all(&buffer[..count])
+            .map_err(|e| e.to_string())?;
+        written += count as u64;
+    }
+    drop(audio);
+    if !set_phase("正在合并 B 站音视频")? {
+        return Ok(false);
+    }
+    if written == 0 || expected.is_some_and(|size| size != written) {
+        return Err("B 站音轨下载不完整".into());
+    }
+    let program = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("ffmpeg.exe")))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let mut command = Command::new(program);
+    command
+        .args(["-nostdin", "-v", "error", "-y", "-i", video_path, "-i"])
+        .arg(&files.audio)
+        .args(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-f", "mp4"])
+        .arg(&files.output)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|_| "缺少 FFmpeg，无法合并 B 站高清音视频")?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    Ok(true)
+                } else {
+                    Err("FFmpeg 无法合并 B 站音视频".into())
+                }
+            }
+            Ok(None) if set_phase("").unwrap_or(false) => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return result.map(|_| false).map_err(|e| e.to_string());
+            }
+        }
+    }
+}
+
+fn run_inner(task: Shared, generation: u64, state_dir: &Path) -> Result<(), String> {
+    let mut prepared = {
+        let t = task.lock().map_err(|e| e.to_string())?;
+        if t.status != "active" || t.generation != generation {
+            return Ok(());
+        }
+        t.clone()
+    };
+    let video = if prepared.douyin_video {
+        Some(VideoSite::Douyin)
+    } else if prepared.bilibili_video {
+        Some(VideoSite::Bilibili)
+    } else {
+        None
+    };
+    let http = client(prepared.quark_file.is_some() || video.is_some(), video)?;
+    fs::create_dir_all(&prepared.dir).map_err(|e| e.to_string())?;
+    // Network probing can take time. Keep the shared task unlocked so status,
+    // pause, and shutdown requests remain responsive while the source connects.
+    let quark_download = prepared
+        .quark_file
+        .as_ref()
+        .map(|file| {
+            let share_id = if file.personal {
+                None
+            } else {
+                Some(quark::share_id(&prepared.source).ok_or("无效的夸克分享链接")?)
+            };
+            resolve_quark_download(&http, share_id.as_deref(), file, state_dir).map(Arc::new)
+        })
+        .transpose()?;
+    // Keep the playback URL for future resumes, but avoid redirecting through
+    // the playback endpoint for every range in the current download.
+    let douyin_cdn = probe(&mut prepared, &http, quark_download.as_deref())?;
+    {
+        let _io_guard = prepared.io_lock.write().map_err(|e| e.to_string())?;
+        let mut t = task.lock().map_err(|e| e.to_string())?;
+        if t.status != "active" || t.generation != generation {
+            return Ok(());
+        }
+        t.total = prepared.total;
+        t.range_supported = prepared.range_supported;
+        t.validator = prepared.validator;
+        t.segments = prepared.segments;
+        if t.range_supported {
+            rebuild_range_gaps(&mut t.segments);
+        }
+        // Without ranges, resuming requires a clean restart.
+        if !t.range_supported {
+            t.completed = 0;
+            t.segments[0].done = 0;
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&t.part_path)
+                .map_err(|e| e.to_string())?;
+        }
+        save(&t, state_dir)?;
+    }
+    let (count, queue, startup) = {
+        let t = task.lock().map_err(|e| e.to_string())?;
+        let pending = t
+            .segments
+            .iter()
+            .enumerate()
+            .filter_map(|(i, segment)| {
+                (t.total == 0 || segment.done < segment.end - segment.start + 1).then_some(i)
+            })
+            .collect::<VecDeque<_>>();
+        let count = if t.range_supported && !pending.is_empty() {
+            t.connections
+        } else {
+            1
+        };
+        let startup = (t.total / (count as u64 * 4)).max(1024 * 1024);
+        (count, Arc::new(Mutex::new(pending)), startup)
+    };
+    let mut workers = Vec::new();
+    for _ in 0..count {
+        let shared = task.clone();
+        let http = http.clone();
+        let queue = queue.clone();
+        let state_dir = state_dir.to_path_buf();
+        let quark_download = quark_download.clone();
+        let douyin_cdn = douyin_cdn.clone();
+        workers.push(thread::spawn(move || loop {
+            let index = {
+                let mut pending = queue.lock().map_err(|e| e.to_string())?;
+                let mut t = shared.lock().map_err(|e| e.to_string())?;
+                if t.status != "active" || t.generation != generation {
+                    return Ok(());
+                }
+                let index = preview::take_priority(&mut t, &mut pending)
+                    .or_else(|| pending.pop_front());
+                if let Some(index) = index.filter(|_| t.range_supported) {
+                    let segment = &t.segments[index];
+                    let next = segment.start + segment.done;
+                    let remaining = segment.end - next + 1;
+                    let limit = t.http_limit.lock().map_err(|e| e.to_string())?.bytes_per_second;
+                    let block = elastic_block_size(remaining, count as u64, startup, t.speed, limit);
+                    if block < remaining {
+                        let suffix = Segment {
+                            start: next + block,
+                            end: segment.end,
+                            done: 0,
+                        };
+                        t.segments[index].end = suffix.start - 1;
+                        pending.push_front(t.segments.len());
+                        t.segments.push(suffix);
+                    }
+                }
+                index
+            };
+            let Some(index) = index else {
+                return Ok(());
+            };
+            match download_segment(
+                shared.clone(),
+                index,
+                generation,
+                http.clone(),
+                quark_download.as_deref(),
+                douyin_cdn.as_ref(),
+            ) {
+                Ok(SegmentOutcome::Finished) => {}
+                Ok(SegmentOutcome::Yielded) => {
+                    queue.lock().map_err(|e| e.to_string())?.push_front(index);
+                }
+                Err(error) => {
+                    if let Ok(mut t) = shared.lock() {
+                        if t.status == "active" && t.generation == generation {
+                            t.status = "error".to_string();
+                            t.error = error.clone();
+                            t.speed = 0;
+                            let _ = save(&t, &state_dir);
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+            let t = shared.lock().map_err(|e| e.to_string())?;
+            if t.status != "active" || t.generation != generation {
+                return Ok(());
+            }
+        }));
+    }
+    let mut failure = None;
+    for worker in workers {
+        match worker.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if failure.is_none() {
+                    failure = Some(e);
+                }
+            }
+            Err(_) => {
+                if failure.is_none() {
+                    failure = Some("下载线程异常退出".to_string());
+                }
+            }
+        }
+    }
+    let mut t = task.lock().map_err(|e| e.to_string())?;
+    if t.status != "active" || t.generation != generation {
+        save(&t, state_dir)?;
+        return Ok(());
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    if t.total == 0 {
+        t.total = t.completed;
+    }
+    if t.completed != t.total {
+        return Err("下载文件长度不匹配".to_string());
+    }
+    let expected = t.expected_sha256.clone();
+    let part_path = t.part_path.clone();
+    let audio_url = t.bilibili_audio.clone();
+    if expected.is_some() {
+        t.integrity_status = "正在校验最终 SHA256".into();
+    }
+    drop(t);
+    let actual = if expected.is_some() {
+        Some(hash_file(&part_path)?)
+    } else {
+        None
+    };
+    let dash = if let Some(audio_url) = audio_url {
+        let files = DashFiles {
+            audio: PathBuf::from(format!("{part_path}.{generation}.audio")),
+            output: PathBuf::from(format!("{part_path}.{generation}.mux")),
+        };
+        if !mux_bilibili(&task, generation, &http, &part_path, &audio_url, &files)? {
+            return Ok(());
+        }
+        Some(files)
+    } else {
+        None
+    };
+    let mut t = task.lock().map_err(|e| e.to_string())?;
+    if t.generation != generation || t.status != "active" {
+        return Ok(());
+    }
+    if let Some(expected) = expected {
+        if actual.as_deref() != Some(expected.as_str()) {
+            t.integrity_status = "SHA256 不一致，文件未发布；重试将从原始地址重新下载".into();
+            t.completed = 0;
+            for segment in &mut t.segments {
+                segment.done = 0;
+            }
+            return Err(t.integrity_status.clone());
+        }
+        t.integrity_status = "SHA256 已通过".into();
+    }
+    if let Some(files) = &dash {
+        fs::rename(&files.output, &t.output_path).map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(&t.part_path);
+        if let Ok(metadata) = fs::metadata(&t.output_path) {
+            t.total = metadata.len();
+            t.completed = t.total;
+        }
+        t.integrity_status.clear();
+    } else {
+        fs::rename(&t.part_path, &t.output_path).map_err(|e| e.to_string())?;
+    }
+    t.status = "complete".to_string();
+    t.speed = 0;
+    save(&t, state_dir)
+}
+
+fn launch(task: Shared, generation: u64, state_dir: PathBuf) {
+    thread::spawn(move || run(task, generation, state_dir));
+}
+
+struct DownloadQueue {
+    limit: usize,
+    last_order: u64,
+}
+
+impl DownloadQueue {
+    fn next_order(&mut self) -> u64 {
+        self.last_order += 1;
+        self.last_order
+    }
+
+    fn dispatch(&self, tasks: &HashMap<String, Shared>, bt: &bt::BtEngine, state_dir: &Path) {
+        let mut waiting = Vec::new();
+        let mut active = bt.queue_state(&mut waiting);
+        for shared in tasks.values() {
+            if let Ok(task) = shared.lock() {
+                match task.status.as_str() {
+                    "active" => active += 1,
+                    "waiting" => waiting.push((task.queue_order, task.gid.clone())),
+                    _ => {}
+                }
+            }
+        }
+        let mut slots = self.limit.saturating_sub(active);
+        if slots == 0 {
+            return;
+        }
+        waiting.sort_unstable_by_key(|(order, _)| *order);
+        for (_, gid) in waiting {
+            if gid.starts_with("bt-") {
+                if bt.activate(&gid) {
+                    slots -= 1;
+                    if slots == 0 {
+                        break;
+                    }
+                }
+                continue;
+            }
+            let shared = &tasks[&gid];
+            let Ok(mut task) = shared.lock() else {
+                continue;
+            };
+            task.status = "active".into();
+            if let Err(error) = save(&task, state_dir) {
+                task.status = "error".into();
+                task.error = error;
+                continue;
+            }
+            launch(shared.clone(), task.generation, state_dir.to_path_buf());
+            slots -= 1;
+            if slots == 0 {
+                break;
+            }
+        }
+    }
+}
+
+fn rpc(
+    method: &str,
+    params: &[Value],
+    tasks: &mut HashMap<String, Shared>,
+    bt: &mut bt::BtEngine,
+    state_dir: &Path,
+    http_limit: &Arc<Mutex<HttpLimit>>,
+    queue: &mut DownloadQueue,
+) -> Result<Value, String> {
+    if matches!(method, "addTorrent" | "inspectTorrent")
+        || (method == "addUri"
+            && params
+                .first()
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.starts_with("magnet:")))
+        || ((method == "tellStatus"
+            || method == "pause"
+            || method == "unpause"
+            || method == "remove")
+            && params
+                .first()
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.starts_with("bt-")))
+    {
+        let order = if matches!(method, "addTorrent" | "addUri" | "unpause") {
+            queue.next_order()
+        } else {
+            0
+        };
+        return bt.rpc(method, params, order);
+    }
+    match method {
+        "getBilibiliSession" => {
+            let account = quark_account::load(&state_dir.join("bilibili"))
+                .map_err(|_| "无法读取 B 站登录会话")?;
+            Ok(json!(account))
+        }
+        "setBilibiliSession" => {
+            let nickname = params
+                .first()
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty() && value.len() <= 512)
+                .ok_or("缺少有效的 B 站昵称")?;
+            let cookie = params
+                .get(1)
+                .and_then(Value::as_str)
+                .filter(|value| {
+                    value.len() <= 16_384
+                        && value
+                            .split(';')
+                            .any(|field| field.trim().starts_with("SESSDATA="))
+                        && HeaderValue::from_str(value).is_ok()
+                })
+                .ok_or("B 站登录会话无效")?;
+            let directory = state_dir.join("bilibili");
+            fs::create_dir_all(&directory).map_err(|_| "无法创建 B 站会话目录")?;
+            quark_account::store(
+                &directory,
+                &quark_account::Account {
+                    nickname: nickname.to_owned(),
+                    cookie: cookie.to_owned(),
+                },
+            )
+            .map_err(|_| "无法保存 B 站登录会话")?;
+            Ok(json!(nickname))
+        }
+        "clearBilibiliSession" => {
+            quark_account::clear(&state_dir.join("bilibili"))
+                .map_err(|_| "无法清除 B 站登录会话")?;
+            Ok(json!("OK"))
+        }
+        "getQuarkAccount" => Ok(json!(
+            quark_account::load(state_dir)?.map(|account| account.nickname)
+        )),
+        "getQuarkPreviewCookie" => Ok(json!(
+            quark_account::load(state_dir)?.map(|account| account.cookie)
+        )),
+        "setQuarkAccount" => {
+            let nickname = params
+                .first()
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty() && value.len() <= 512)
+                .ok_or("缺少有效的夸克账号名称")?;
+            let cookie = params
+                .get(1)
+                .and_then(Value::as_str)
+                .filter(|value| {
+                    !value.is_empty()
+                        && value.len() <= 16_384
+                        && reqwest::header::HeaderValue::from_str(value).is_ok()
+                })
+                .ok_or("夸克会话格式无效")?;
+            quark_account::store(
+                state_dir,
+                &quark_account::Account {
+                    nickname: nickname.to_owned(),
+                    cookie: cookie.to_owned(),
+                },
+            )?;
+            Ok(json!(nickname))
+        }
+        "clearQuarkAccount" => {
+            quark_account::clear(state_dir)?;
+            Ok(Value::Null)
+        }
+        "setDownloadTaskLimit" | "setHttpTaskLimit" => {
+            queue.limit = params
+                .first()
+                .and_then(Value::as_u64)
+                .filter(|limit| (1..=16).contains(limit))
+                .ok_or("同时下载任务数必须为 1 到 16")? as usize;
+            Ok(json!(queue.limit))
+        }
+        "setHttpDownloadLimit" => {
+            let rate = params
+                .first()
+                .and_then(Value::as_u64)
+                .filter(|rate| *rate <= 1024 * 1024 * 1024)
+                .ok_or("HTTP 限速必须为 0 到 1 GiB/s")?;
+            *http_limit.lock().map_err(|e| e.to_string())? = HttpLimit {
+                bytes_per_second: rate,
+                updated: Some(Instant::now()),
+                credit: 0.0,
+            };
+            Ok(json!(rate))
+        }
+        "getVersion" => {
+            Ok(json!({"version": "clear-rust-0.2", "features": ["http", "bt", "magnet"]}))
+        }
+        "addUri" | "addQuarkShareFile" | "addQuarkCloudFile" => {
+            let source = params
+                .first()
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .ok_or("缺少下载链接")?;
+            let personal = method == "addQuarkCloudFile";
+            if !personal && !(source.starts_with("http://") || source.starts_with("https://")) {
+                return Err("仅支持 HTTP/HTTPS 直链".to_string());
+            }
+            let options = params.get(1).ok_or("缺少下载选项")?;
+            let douyin_title = options.get("douyinTitle").and_then(Value::as_str);
+            let bilibili_title = options.get("bilibiliTitle").and_then(Value::as_str);
+            let bilibili_audio = options.get("bilibiliAudio").and_then(Value::as_str);
+            if douyin_title.is_some()
+                && (method != "addUri" || !is_video_media_url(source, VideoSite::Douyin))
+            {
+                return Err("无效的抖音媒体链接".into());
+            }
+            if bilibili_title.is_some()
+                && (method != "addUri"
+                    || douyin_title.is_some()
+                    || !is_video_media_url(source, VideoSite::Bilibili))
+            {
+                return Err("无效的 B 站媒体链接".into());
+            }
+            if bilibili_audio.is_some_and(|url| {
+                bilibili_title.is_none() || !is_video_media_url(url, VideoSite::Bilibili)
+            }) {
+                return Err("无效的 B 站音轨链接".into());
+            }
+            let quark_file = if method != "addUri" {
+                let mut file: quark::File =
+                    serde_json::from_value(params.get(2).ok_or("缺少夸克文件信息")?.clone())
+                        .map_err(|_| "无效的夸克文件信息")?;
+                file.personal = personal;
+                if file.id.is_empty() || file.name.is_empty() {
+                    return Err("夸克文件信息不完整".into());
+                }
+                if personal {
+                    if source != format!("quark-cloud:{}", file.id) {
+                        return Err("无效的夸克网盘文件 ID".into());
+                    }
+                    file.token.clear();
+                    file.session.clear();
+                } else {
+                    quark::share_id(source).ok_or("无效的夸克分享链接")?;
+                    if file.token.is_empty() || file.session.is_empty() {
+                        return Err("夸克分享文件信息不完整".into());
+                    }
+                }
+                Some(file)
+            } else {
+                None
+            };
+            let dir = options
+                .get("dir")
+                .and_then(Value::as_str)
+                .ok_or("缺少下载目录")?;
+            let connections = options
+                .get("split")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(8)
+                .clamp(1, 32);
+            let expected_sha256 = options
+                .get("sha256")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_ascii_lowercase());
+            if expected_sha256.as_ref().is_some_and(|s| !valid_hash(s)) {
+                return Err("SHA256 必须为 64 位十六进制字符串".into());
+            }
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            let gid = format!(
+                "http-{:x}-{:x}",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|e| e.to_string())?
+                    .as_nanos(),
+                std::process::id()
+            );
+            let name = if let Some(title) = douyin_title {
+                let title: String = title.chars().take(70).collect();
+                format!("抖音-{}.mp4", sanitize_filename(&title))
+            } else if let Some(title) = bilibili_title {
+                let title: String = title.chars().take(70).collect();
+                format!("B站-{}.mp4", sanitize_filename(&title))
+            } else {
+                quark_file.as_ref().map_or_else(
+                    || {
+                        let suggested = options
+                            .get("out")
+                            .and_then(Value::as_str)
+                            .filter(|name| !name.is_empty() && name.len() <= 200);
+                        suggested.map_or_else(|| filename(source), sanitize_filename)
+                    },
+                    |file| {
+                        let name = sanitize_filename(&file.name);
+                        let stem = name
+                            .split('.')
+                            .next()
+                            .unwrap_or_default()
+                            .trim_end()
+                            .to_ascii_uppercase();
+                        let device = stem
+                            .strip_prefix("COM")
+                            .or_else(|| stem.strip_prefix("LPT"));
+                        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+                            || matches!(
+                                device,
+                                Some(
+                                    "0" | "1"
+                                        | "2"
+                                        | "3"
+                                        | "4"
+                                        | "5"
+                                        | "6"
+                                        | "7"
+                                        | "8"
+                                        | "9"
+                                        | "¹"
+                                        | "²"
+                                        | "³"
+                                )
+                            )
+                        {
+                            format!("_{name}")
+                        } else {
+                            name
+                        }
+                    },
+                )
+            };
+            let mut output = Path::new(dir).join(&name);
+            if output.exists()
+                || tasks.values().any(|t| {
+                    t.lock()
+                        .map(|t| t.output_path == output.to_string_lossy())
+                        .unwrap_or(false)
+                })
+            {
+                output = Path::new(dir).join(format!("{}-{}", gid, name));
+            }
+            let part = Path::new(dir).join(format!("{}.clear-part", gid));
+            let task = Task {
+                gid: gid.clone(),
+                source: source.to_string(),
+                quark_file,
+                douyin_video: douyin_title.is_some(),
+                bilibili_video: bilibili_title.is_some(),
+                bilibili_audio: bilibili_audio.map(str::to_owned),
+                expected_sha256,
+                integrity_status: String::new(),
+                dir: dir.to_string(),
+                connections,
+                status: "waiting".to_string(),
+                filename: name,
+                output_path: output.to_string_lossy().into_owned(),
+                part_path: part.to_string_lossy().into_owned(),
+                total: 0,
+                completed: 0,
+                speed: 0,
+                speed_sample: None,
+                range_supported: false,
+                validator: None,
+                segments: Vec::new(),
+                error: String::new(),
+                generation: 0,
+                queue_order: queue.next_order(),
+                active_connections: 0,
+                retry_count: 0,
+                address_stats: HashMap::new(),
+                diagnostics: HashMap::new(),
+                recent_requests: VecDeque::new(),
+                io_lock: new_io_lock(),
+                preview_offset: None,
+                http_limit: http_limit.clone(),
+            };
+            save(&task, state_dir)?;
+            tasks.insert(gid.clone(), Arc::new(Mutex::new(task)));
+            Ok(json!(gid))
+        }
+        "tellActive" => {
+            let mut result: Vec<Value> = tasks
+                .values()
+                .filter_map(|t| {
+                    let t = t.lock().ok()?;
+                    (t.status == "active").then(|| status(&t))
+                })
+                .collect();
+            result.extend(
+                bt.rpc(method, params, 0)?
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+            Ok(Value::Array(result))
+        }
+        "tellWaiting" => {
+            let mut queued: Vec<_> = tasks
+                .values()
+                .filter_map(|t| {
+                    let t = t.lock().ok()?;
+                    match t.status.as_str() {
+                        "waiting" => Some((t.queue_order, status(&t))),
+                        "paused" => Some((u64::MAX, status(&t))),
+                        _ => None,
+                    }
+                })
+                .collect();
+            if let Value::Array(bt_tasks) = bt.rpc(method, params, 0)? {
+                queued.extend(bt_tasks.into_iter().map(|task| {
+                    let order = if task["status"] == "waiting" {
+                        task["queueOrder"].as_u64().unwrap_or_default()
+                    } else {
+                        u64::MAX
+                    };
+                    (order, task)
+                }));
+            }
+            queued.sort_by_key(|(order, _)| *order);
+            Ok(Value::Array(
+                queued.into_iter().map(|(_, status)| status).collect(),
+            ))
+        }
+        "previewReady" => {
+            let gid = params.first().and_then(Value::as_str).ok_or("缺少任务 ID")?;
+            let task = tasks.get(gid).ok_or("任务不存在")?.lock()
+                .map_err(|e| e.to_string())?;
+            if !preview::supported(&task) {
+                return Err("请等待下载开始并取得文件大小，分轨视频需要下载完成后播放".into());
+            }
+            Ok(json!(true))
+        }
+        "tellStatus" => {
+            let gid = params
+                .first()
+                .and_then(Value::as_str)
+                .ok_or("缺少任务 ID")?;
+            let task = tasks
+                .get(gid)
+                .ok_or("任务不存在")?
+                .lock()
+                .map_err(|e| e.to_string())?;
+            Ok(status(&task))
+        }
+        "changeConnections" => {
+            let gid = params
+                .first()
+                .and_then(Value::as_str)
+                .ok_or("缺少任务 ID")?;
+            let count = params
+                .get(1)
+                .and_then(Value::as_u64)
+                .filter(|n| (1..=32).contains(n))
+                .ok_or("连接数必须为 1 到 32")? as usize;
+            let shared = tasks.get(gid).ok_or("任务不存在")?.clone();
+            let mut t = shared.lock().map_err(|e| e.to_string())?;
+            if !["active", "waiting", "paused", "error"].contains(&t.status.as_str()) {
+                return Err("当前任务状态不支持调整连接数".to_string());
+            }
+            if t.connections != count {
+                t.connections = count;
+                if t.status == "active" && t.range_supported {
+                    // Invalidate old workers before resuming persisted ranges.
+                    // Their writes check generation under the shared IO lock.
+                    t.generation += 1;
+                    t.active_connections = 0;
+                    archive_interrupted(&mut t);
+                    t.speed = 0;
+                    launch(shared.clone(), t.generation, state_dir.to_path_buf());
+                }
+                save(&t, state_dir)?;
+            }
+            Ok(json!(count))
+        }
+        "pause" | "unpause" | "remove" => {
+            let gid = params
+                .first()
+                .and_then(Value::as_str)
+                .ok_or("缺少任务 ID")?;
+            let shared = tasks.get(gid).ok_or("任务不存在")?.clone();
+            let mut t = shared.lock().map_err(|e| e.to_string())?;
+            if method == "pause" {
+                if t.status == "active" || t.status == "waiting" {
+                    t.status = "paused".to_string();
+                    t.speed = 0;
+                    t.generation += 1;
+                    t.active_connections = 0;
+                    archive_interrupted(&mut t);
+                }
+            } else if method == "remove" {
+                t.status = "removed".to_string();
+                t.speed = 0;
+                t.generation += 1;
+                t.active_connections = 0;
+                archive_interrupted(&mut t);
+            } else if t.status == "paused" || t.status == "error" {
+                t.status = "waiting".to_string();
+                t.queue_order = queue.next_order();
+                t.error.clear();
+                t.generation += 1;
+                t.active_connections = 0;
+                archive_interrupted(&mut t);
+            }
+            save(&t, state_dir)?;
+            Ok(json!(gid))
+        }
+        "shutdown" => {
+            bt.rpc("shutdown", &[], 0)?;
+            for shared in tasks.values() {
+                if let Ok(mut t) = shared.lock() {
+                    if t.status == "active" {
+                        t.status = "waiting".to_string();
+                        t.speed = 0;
+                        t.generation += 1;
+                        t.active_connections = 0;
+                        archive_interrupted(&mut t);
+                        let _ = save(&t, state_dir);
+                    }
+                }
+            }
+            Ok(json!("OK"))
+        }
+        _ => Err(format!("不支持的操作：{method}")),
+    }
+}
+
+fn respond_json(request: Request, answer: Value) {
+    let header =
+        Header::from_bytes("Content-Type", "application/json").expect("valid content type");
+    let _ = request.respond(Response::from_string(answer.to_string()).with_header(header));
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let args: Vec<String> = std::env::args().collect();
+    if !(4..=5).contains(&args.len()) {
+        return Err("用法: clear_http_engine.exe <port> <secret> <state-dir> [task-limit]".into());
+    }
+    let port: u16 = args[1].parse()?;
+    let secret = &args[2];
+    let state_dir = PathBuf::from(&args[3]);
+    fs::create_dir_all(&state_dir)?;
+    let mut tasks = HashMap::<String, Shared>::new();
+    let limit = args
+        .get(4)
+        .map(|arg| arg.parse::<usize>())
+        .transpose()?
+        .unwrap_or(3);
+    if !(1..=16).contains(&limit) {
+        return Err("同时下载任务数必须为 1 到 16".into());
+    }
+    let mut queue = DownloadQueue {
+        limit,
+        last_order: 0,
+    };
+    let http_limit = Arc::new(Mutex::new(HttpLimit::default()));
+    for entry in fs::read_dir(&state_dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&path) {
+            if let Ok(mut task) = serde_json::from_slice::<Task>(&bytes) {
+                task.http_limit = http_limit.clone();
+                queue.last_order = queue.last_order.max(task.queue_order);
+                if task.status == "active" {
+                    task.status = if task.queue_order == 0 {
+                        "paused"
+                    } else {
+                        "waiting"
+                    }
+                    .into();
+                }
+                tasks.insert(task.gid.clone(), Arc::new(Mutex::new(task)));
+            }
+        }
+    }
+    let mut bt = bt::BtEngine::new(&state_dir)?;
+    queue.last_order = queue.last_order.max(bt.last_queue_order());
+    let server = Server::http(format!("127.0.0.1:{port}"))?;
+    let mut last_tick = Instant::now();
+    loop {
+        queue.dispatch(&tasks, &bt, &state_dir);
+        if let Some(mut request) = server.recv_timeout(Duration::from_millis(250))? {
+            if let Some((gid, token)) = request
+                .url()
+                .strip_prefix("/preview/")
+                .and_then(|value| value.split_once('/'))
+            {
+                if let Some(task) = tasks
+                    .get(gid)
+                    .filter(|_| token == preview::token(secret, gid))
+                {
+                    let task = task.clone();
+                    thread::spawn(move || preview::serve(request, task));
+                } else {
+                    let _ = request.respond(Response::empty(404));
+                }
+                continue;
+            }
+            let mut body = String::new();
+            let mut stop = false;
+            let answer = if request.method().as_str() != "POST" || request.url() != "/jsonrpc" {
+                json!({"error": {"message": "Not found"}})
+            } else if request
+                .as_reader()
+                .take(16_777_217)
+                .read_to_string(&mut body)
+                .is_err()
+                || body.len() > 16_777_216
+            {
+                json!({"error": {"message": "Invalid body"}})
+            } else {
+                match serde_json::from_str::<Value>(&body) {
+                    Ok(input) => {
+                        let method = input
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .strip_prefix("clear.")
+                            .unwrap_or("");
+                        let params = input.get("params").and_then(Value::as_array);
+                        let authenticated = params.and_then(|p| p.first()).and_then(Value::as_str)
+                            == Some(&format!("token:{secret}"));
+                        if !authenticated {
+                            json!({"error": {"message": "Unauthorized"}})
+                        } else {
+                            let user_params = params.map(|p| &p[1..]).unwrap_or(&[]);
+                            if method == "resolveMagnet" {
+                                if let Some(source) = user_params.first().and_then(Value::as_str) {
+                                    bt.resolve_magnet(request, source.to_string());
+                                    continue;
+                                }
+                            }
+                            if method == "resolveQuarkShareLink" {
+                                let params = user_params.to_vec();
+                                let state_dir = state_dir.clone();
+                                thread::spawn(move || {
+                                    let answer = match resolve_quark_share_url(&params, &state_dir)
+                                    {
+                                        Ok(url) => json!({"result": url}),
+                                        Err(message) => json!({"error": {"message": message}}),
+                                    };
+                                    respond_json(request, answer);
+                                });
+                                continue;
+                            }
+                            match rpc(
+                                method,
+                                user_params,
+                                &mut tasks,
+                                &mut bt,
+                                &state_dir,
+                                &http_limit,
+                                &mut queue,
+                            ) {
+                                Ok(result) => {
+                                    stop = method == "shutdown";
+                                    json!({"result": result})
+                                }
+                                Err(message) => json!({"error": {"message": message}}),
+                            }
+                        }
+                    }
+                    Err(_) => json!({"error": {"message": "Invalid JSON"}}),
+                }
+            };
+            respond_json(request, answer);
+            if stop {
+                break;
+            }
+        }
+        let elapsed = last_tick.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            for shared in tasks.values() {
+                if let Ok(mut t) = shared.lock() {
+                    if t.status == "active" {
+                        if let Some((generation, previous, sampled_at)) = t.speed_sample {
+                            if generation == t.generation {
+                                let now = Instant::now();
+                                t.speed = (t.completed.saturating_sub(previous) as f64
+                                    / now.duration_since(sampled_at).as_secs_f64().max(0.001)) as u64;
+                                t.speed_sample = Some((generation, t.completed, now));
+                            }
+                        }
+                    } else {
+                        t.speed = 0;
+                        t.speed_sample = None;
+                    }
+                    for d in t.diagnostics.values_mut() {
+                        d.speed = ((d.bytes.saturating_sub(d.previous_bytes)) as f64
+                            / elapsed.as_secs_f64()) as u64;
+                        d.peak_speed = d.peak_speed.max(d.speed);
+                        d.previous_bytes = d.bytes;
+                    }
+                    let _ = save(&t, &state_dir);
+                }
+            }
+            last_tick = Instant::now();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    #[test]
+    fn legacy_task_loads_and_diagnostics_are_transient() {
+        let mut task: Task = serde_json::from_value(json!({
+            "gid":"http-test", "source":"https://example.invalid/private", "dir":"test",
+            "connections":8, "status":"active", "filename":"file", "output_path":"file",
+            "part_path":"part", "total":100, "completed":0, "speed":0,
+            "range_supported":true, "validator":null, "segments":[], "error":""
+        }))
+        .unwrap();
+        assert!(task.diagnostics.is_empty());
+        task.diagnostics.insert(
+            0,
+            ConnectionDiagnostic {
+                segment: 0,
+                attempt: 2,
+                phase: "接收数据".into(),
+                http_status: Some(206),
+                header_wait_ms: Some(123),
+                bytes: 4096,
+                speed: 2048,
+                final_url: Some("https://example.invalid/final".into()),
+                remote_address: Some("127.0.0.1:80".into()),
+                protocol: Some("HTTP/1.1".into()),
+                peak_speed: 2048,
+                previous_bytes: 0,
+                written_bytes: 4096,
+                read_us: 100,
+                write_lock_wait_us: 2,
+                write_us: 10,
+                read_calls: 1,
+                phase_started: Instant::now(),
+                started: Instant::now(),
+                last_data: Instant::now(),
+            },
+        );
+        let snapshot = status(&task);
+        assert_eq!(snapshot["connectionDiagnostics"][0]["speed"], 2048);
+        assert_eq!(snapshot["connectionDiagnostics"][0]["http_status"], 206);
+        assert_eq!(snapshot["connectionDiagnostics"][0]["header_wait_ms"], 123);
+        assert!(snapshot["connectionDiagnostics"][0]["idleMs"].is_number());
+        assert_eq!(snapshot["addressStats"][0]["received_bytes"], 4096);
+        assert_eq!(
+            snapshot["addressStats"][0]["peak_sampled_connection_bps"],
+            2048
+        );
+        archive_interrupted(&mut task);
+        assert_eq!(address_report(&task)[0]["received_bytes"], 4096);
+        assert_eq!(address_report(&task)[0]["requests"], 1);
+        let saved = serde_json::to_value(&task).unwrap();
+        assert!(saved.get("diagnostics").is_none());
+        assert!(saved.get("recent_requests").is_none());
+    }
+    #[test]
+    fn github_default_branch_archive_uses_repository_name() {
+        assert_eq!(
+            filename("https://github.com/example/my-project/archive/HEAD.zip"),
+            "my-project.zip"
+        );
+        assert_eq!(
+            filename("https://example.com/example/my-project/archive/HEAD.zip"),
+            "HEAD.zip"
+        );
+    }
+    #[test]
+    fn throttled_blocks_yield_to_playback_more_often() {
+        let mib = 1024 * 1024;
+        assert_eq!(elastic_block_size(64 * mib, 2, mib, 0, 192 * 1024), 192 * 1024);
+        assert_eq!(elastic_block_size(64 * mib, 8, mib, 0, 1024), MIN_TAIL_BLOCK);
+        assert_eq!(elastic_block_size(123, 2, mib, 0, 192 * 1024), 123);
+    }
+
+    #[test]
+    fn elastic_blocks_follow_speed_and_shrink_at_tail() {
+        let mib = 1024 * 1024;
+        assert_eq!(elastic_block_size(64 * mib, 4, mib, 0, 0), mib);
+        assert_eq!(elastic_block_size(64 * mib, 4, mib, 2 * mib, 0), 5 * mib / 2);
+        assert_eq!(elastic_block_size(64 * mib, 4, mib, 100 * mib, 0), 4 * mib);
+        assert_eq!(elastic_block_size(mib, 4, mib, 2 * mib, 0), mib / 4);
+        assert_eq!(elastic_block_size(123, 4, mib, 2 * mib, 0), 123);
+    }
+}

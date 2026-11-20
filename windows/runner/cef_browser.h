@@ -1,0 +1,69 @@
+#ifndef RUNNER_CEF_BROWSER_H_
+#define RUNNER_CEF_BROWSER_H_
+
+#include "include/cef_app.h"
+#include "include/cef_browser.h"
+#include "include/cef_request_context.h"
+
+#include <functional>
+#include <string>
+
+CefRefPtr<CefApp> CreateCefApp();
+struct CefInitializationTiming {
+  ULONGLONG engine_start = 0;
+  ULONGLONG engine_end = 0;
+  ULONGLONG context_end = 0;
+  double main_thread_cpu_ms = -1;
+  double process_cpu_ms = -1;
+  ULONGLONG read_operations = 0;
+  ULONGLONG read_bytes = 0;
+  ULONGLONG write_operations = 0;
+  ULONGLONG write_bytes = 0;
+  bool io_measured = false;
+};
+bool InitializeCef(const CefMainArgs& args, CefRefPtr<CefApp> app, void* sandbox,
+                   CefInitializationTiming& timing);
+void DeferCefInitialization(std::function<bool()> initialize);
+bool IsCefInitialized();
+// Keeps Chromium's own password manager off before any browser process starts.
+void PrepareBrowserProfile();
+void ShutdownCef();
+CefRefPtr<CefRequestContext> BrowserContext(bool persistent);
+
+using NavigationFilter = std::function<bool(const CefString&)>;
+using BrowserMessage = std::function<void(std::string)>;
+using BrowserDownload = std::function<void(std::string, std::string)>;
+using BrowserCastCommand = std::function<void(
+    std::string frame_id, std::string page_url, std::string command)>;
+using DevToolsPopup = std::function<void(CefWindowInfo&, CefRefPtr<CefClient>&,
+                                         bool*)>;
+using BrowserState = std::function<void(CefRefPtr<CefBrowser>, const CefString* title,
+                                        const CefString* favicon, double progress,
+                                        const CefString& failed_url, int error_code)>;
+using BrowserLogin = std::function<void(CefRefPtr<CefBrowser>,
+                                        const std::string& username,
+                                        const std::string& password)>;
+CefRefPtr<CefBrowser> OpenCefBrowser(
+    HWND parent, const CefString& url, CefRefPtr<CefRequestContext> context,
+    NavigationFilter allow_navigation, bool redirect_popups = false,
+    const std::wstring& script = {}, BrowserMessage on_message = {},
+    BrowserState on_state = {}, BrowserDownload on_download = {},
+    DevToolsPopup on_devtools = {}, std::function<void()> on_open_passwords = {},
+    BrowserLogin on_login = {});
+bool OpenCefTabAsync(
+    HWND parent, CefRefPtr<CefRequestContext> context,
+    NavigationFilter allow_navigation, BrowserState on_state,
+    BrowserDownload on_download, BrowserCastCommand on_cast_command,
+    DevToolsPopup on_devtools,
+    std::function<void()> on_open_passwords, BrowserLogin on_login,
+    std::function<void(CefRefPtr<CefBrowser>)> on_created,
+    std::function<void(double)> on_first_paint,
+    std::function<void(CefRefPtr<CefBrowser>, bool)> on_audio_changed,
+    std::function<void(const CefString&)> on_view_source);
+void ClearCefSiteStorage(HWND parent, CefRefPtr<CefRequestContext> context,
+                         std::string origin, std::function<void(bool)> done);
+void ResizeCefBrowser(HWND parent, CefRefPtr<CefBrowser> browser);
+void DownloadSiteIcon(CefRefPtr<CefBrowser> browser, const CefString& url,
+                      std::function<void(CefString)> done);
+
+#endif

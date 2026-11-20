@@ -1,0 +1,22 @@
+name: clear_download
+description: A simple cross-platform download manager.
+publish_to: none
+version: 0.4.3+19
+environment:
+  sdk: '>=3.10.0 <4.0.0'
+dependencies:
+  cryptography: ^2.9.0
+  ffi: ^2.1.4
+  flutter:
+    sdk: flutter
+dev_dependencies:
+  flutter_lints: ^4.0.0
+  flutter_test:
+    sdk: flutter
+flutter:
+  uses-material-design: true
+  assets:
+    - pubspec.yaml
+    - assets/red-pony-swallow.png
+    - assets/file-icons/
+    - assets/douyin_video.js

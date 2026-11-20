@@ -1,0 +1,75 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:clear_download/cast_server.dart';
+
+void main() {
+  test('parses range headers', () {
+    expect(CastServer.parseRangeForTest(null, 1000), (0, 1000));
+    expect(CastServer.parseRangeForTest('bytes=0-99', 1000), (0, 100));
+    expect(CastServer.parseRangeForTest('bytes=10-', 1000), (10, 1000));
+    expect(CastServer.parseRangeForTest('bytes=-200', 1000), (800, 1000));
+    expect(CastServer.parseRangeForTest('bytes=999-', 1000), (999, 1000));
+    expect(CastServer.parseRangeForTest('bytes=1000-', 1000), isNull);
+    expect(CastServer.parseRangeForTest('bytes=0-1,4-5', 1000), isNull);
+  });
+
+  test('serves a local file with range requests', () async {
+    final directory = await Directory.systemTemp.createTemp('cast-test');
+    addTearDown(() => directory.delete(recursive: true));
+    final file = File('${directory.path}/video.mp4');
+    final bytes = List<int>.generate(1000, (index) => index % 256);
+    await file.writeAsBytes(bytes);
+
+    final server = await CastServer.start(
+      media: file.path,
+      page: '',
+      title: '测试视频',
+      host: '127.0.0.1',
+    );
+    addTearDown(server.close);
+
+    final client = HttpClient();
+    addTearDown(() => client.close(force: true));
+
+    final request = await client.getUrl(Uri.parse(server.playUrl));
+    request.headers.set(HttpHeaders.rangeHeader, 'bytes=10-19');
+    final response = await request.close();
+    expect(response.statusCode, 206);
+    expect(response.headers.value(HttpHeaders.contentRangeHeader), 'bytes 10-19/1000');
+    final body = await response.fold<List<int>>([], (acc, chunk) => acc..addAll(chunk));
+    expect(body, bytes.sublist(10, 20));
+  });
+
+  test('rewrites HLS playlist URIs through the proxy', () async {
+    final directory = await Directory.systemTemp.createTemp('cast-test');
+    addTearDown(() => directory.delete(recursive: true));
+    final file = File('${directory.path}/video.mp4');
+    await file.writeAsBytes(List<int>.filled(16, 0));
+
+    final server = await CastServer.start(
+      media: file.path,
+      page: '',
+      title: '测试视频',
+      host: '127.0.0.1',
+    );
+    addTearDown(server.close);
+
+    const playlist = '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key.bin"\n'
+        '#EXTINF:4.0,\nseg0.ts\n#EXTINF:4.0,\nseg1.ts\n';
+    final rewritten = server.rewritePlaylistForTest(
+      playlist,
+      Uri.parse('http://cdn.example.com/live/master.m3u8'),
+    );
+    final lines = const LineSplitter().convert(rewritten).toList();
+    expect(lines.first, '#EXTM3U');
+    expect(lines[1], startsWith('#EXT-X-KEY:METHOD=AES-128,URI="http://'));
+    expect(lines[1], contains('/proxy?u='));
+    expect(lines[2], '#EXTINF:4.0,');
+    expect(lines[3], contains(server.localAddress));
+    expect(lines[3], contains('/cast/'));
+    expect(lines[3], contains('/proxy?u='));
+  });
+}

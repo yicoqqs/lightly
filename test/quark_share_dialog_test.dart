@@ -1,0 +1,262 @@
+import 'package:clear_download/cloud_share.dart';
+import 'package:clear_download/quark_share.dart';
+import 'package:clear_download/quark_share_dialog.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+class PreviewClient extends QuarkShareClient {
+  @override
+  Future<QuarkShareSession> open(CloudShare share, {String? passcode}) async =>
+      QuarkShareSession(share.id, 'fixture', '资料分享');
+
+  @override
+  Future<List<QuarkShareEntry>> list(
+    QuarkShareSession session, {
+    String directory = '0',
+  }) async => const [
+    QuarkShareEntry(
+      id: 'one',
+      name: '资料.zip',
+      isDirectory: false,
+      size: 2048,
+      token: 'fixture',
+    ),
+  ];
+}
+
+class FolderPreviewClient extends PreviewClient {
+  @override
+  Future<List<QuarkShareEntry>> list(
+    QuarkShareSession session, {
+    String directory = '0',
+  }) async => switch (directory) {
+    '0' => const [
+      QuarkShareEntry(
+        id: 'folder',
+        name: '资料',
+        isDirectory: true,
+        size: 0,
+        token: '',
+      ),
+      QuarkShareEntry(
+        id: 'ignored',
+        name: '未选择.zip',
+        isDirectory: false,
+        size: 12,
+        token: 'fixture',
+      ),
+    ],
+    'folder' => const [
+      QuarkShareEntry(
+        id: 'nested',
+        name: '子目录',
+        isDirectory: true,
+        size: 0,
+        token: '',
+      ),
+      QuarkShareEntry(
+        id: 'file',
+        name: '文档.pdf',
+        isDirectory: false,
+        size: 24,
+        token: 'fixture',
+      ),
+    ],
+    'nested' => const [
+      QuarkShareEntry(
+        id: 'deep',
+        name: '图片.png',
+        isDirectory: false,
+        size: 48,
+        token: 'fixture',
+      ),
+      QuarkShareEntry(
+        id: 'missing',
+        name: '不可下载.txt',
+        isDirectory: false,
+        size: 1,
+        token: '',
+      ),
+    ],
+    _ => const [],
+  };
+}
+
+class ScrollingPreviewClient extends PreviewClient {
+  @override
+  Future<List<QuarkShareEntry>> list(
+    QuarkShareSession session, {
+    String directory = '0',
+  }) async => [
+    const QuarkShareEntry(
+      id: 'folder',
+      name: '唱片',
+      isDirectory: true,
+      size: 0,
+      token: '',
+    ),
+    const QuarkShareEntry(
+      id: 'unknown',
+      name: '备用文件.uncommon',
+      isDirectory: false,
+      size: 4096,
+      token: 'fixture',
+    ),
+    ...List.generate(
+      24,
+      (index) => QuarkShareEntry(
+        id: '$index',
+        name: '音轨 $index.WAV',
+        isDirectory: false,
+        size: 4096,
+        token: 'fixture',
+      ),
+    ),
+  ];
+}
+
+void main() {
+  testWidgets('scrolls only the file list and shows file type icons', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(420, 580));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final client = ScrollingPreviewClient();
+    addTearDown(client.close);
+    final share = CloudShare.parse('https://pan.quark.cn/s/Example')!;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: InkRipple.splashFactory),
+        home: Scaffold(
+          body: QuarkShareDialog(share: share, client: client),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    Finder iconAsset(String name) => find.byWidgetPredicate(
+      (widget) =>
+          widget is Image &&
+          widget.image is AssetImage &&
+          (widget.image as AssetImage).assetName ==
+              'assets/file-icons/$name.png',
+    );
+    expect(iconAsset('folder'), findsOneWidget);
+    expect(iconAsset('file'), findsOneWidget);
+    expect(iconAsset('file-audio'), findsWidgets);
+    final title = find.text('资料分享');
+    final directory = find.text('分享根目录');
+    final action = find.text('下载选中文件（0）');
+    final titlePosition = tester.getTopLeft(title);
+    final directoryPosition = tester.getTopLeft(directory);
+    final actionPosition = tester.getTopLeft(action);
+    final list = find.byType(ListView);
+    await tester.drag(list, const Offset(0, -450));
+    await tester.pumpAndSettle();
+    expect(tester.widget<ListView>(list).controller!.offset, greaterThan(0));
+    expect(tester.getTopLeft(title), titlePosition);
+    expect(tester.getTopLeft(directory), directoryPosition);
+    expect(tester.getTopLeft(action), actionPosition);
+  });
+
+  testWidgets(
+    'expands a selected folder and keeps nested paths without duplicates',
+    (tester) async {
+      final client = FolderPreviewClient();
+      addTearDown(client.close);
+      final share = CloudShare.parse('https://pan.quark.cn/s/Example')!;
+      QuarkSelection? selection;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(splashFactory: InkRipple.splashFactory),
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () async {
+                  selection = await showDialog<QuarkSelection>(
+                    context: context,
+                    builder: (_) =>
+                        QuarkShareDialog(share: share, client: client),
+                  );
+                },
+                child: const Text('打开预览'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('打开预览'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('下载整个文件夹'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('资料'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('文档.pdf'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('下载所选项目（2）'));
+      await tester.pumpAndSettle();
+      expect(selection!.skipped, 1);
+      expect(
+        {for (final item in selection!.files) item.entry.id: item.folders},
+        {
+          'file': ['资料'],
+          'deep': ['资料', '子目录'],
+        },
+      );
+      expect(selection!.files.length, 2);
+    },
+  );
+
+  testWidgets('copies a file link without selecting the file', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(360, 620));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    const address = 'https://pan.quark.cn/s/Example?pwd=abcd';
+    final share = CloudShare.parse('分享：$address')!;
+    final client = PreviewClient();
+    addTearDown(client.close);
+    String? copied;
+    String? resolvedFile;
+    const directLink = 'https://cdn.quark.cn/download?sign=fixture';
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied = (call.arguments as Map)['text'] as String;
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: InkRipple.splashFactory),
+        home: Scaffold(
+          body: QuarkShareDialog(
+            share: share,
+            client: client,
+            resolveLink: (session, file) async {
+              expect(session.id, 'Example');
+              resolvedFile = file.id;
+              return directLink;
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text(address), findsNothing);
+    expect(find.text('分享地址'), findsNothing);
+    expect(find.text('2.0 KB'), findsOneWidget);
+    await tester.tap(find.byTooltip('复制下载链接'));
+    await tester.pumpAndSettle();
+    expect(resolvedFile, 'one');
+    expect(copied, directLink);
+    expect(find.textContaining('已复制临时直链'), findsOneWidget);
+    expect(find.text('下载选中文件（0）'), findsOneWidget);
+
+    await tester.tap(find.text('资料.zip'));
+    await tester.pumpAndSettle();
+    expect(find.text('下载选中文件（1）'), findsOneWidget);
+  });
+}
