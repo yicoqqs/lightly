@@ -30,7 +30,7 @@ for component in "$bin/lightly" "$engine"; do
   fi
 done
 for framework in FlutterMacOS App; do
-  lipo -verify_arch x86_64 "$app/Contents/Frameworks/$framework.framework/$framework"
+  lipo "$app/Contents/Frameworks/$framework.framework/$framework" -verify_arch x86_64
 done
 
 codesign --force --sign - "$engine"
@@ -38,7 +38,7 @@ for specification in "${LIGHTLY_MACOS_FFMPEG:-}:ffmpeg" "${LIGHTLY_MACOS_YTDLP:-
   path=${specification%:*}
   name=${specification##*:}
   if [[ -n $path ]]; then
-    lipo -verify_arch x86_64 "$path"
+    lipo "$path" -verify_arch x86_64
     install -m 755 "$path" "$bin/$name"
     codesign --force --sign - "$bin/$name"
   fi
