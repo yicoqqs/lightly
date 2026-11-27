@@ -3,6 +3,9 @@
 #include "browser_passwords.h"
 #include "browser_login_fields.h"
 
+#include "../../native/cef_favicon_download.h"
+#include "../../native/cef_tab_media.h"
+
 #include <shlobj.h>
 #include <shellapi.h>
 
@@ -21,76 +24,9 @@
 #include "include/cef_task.h"
 
 namespace {
-class FaviconDownload final : public CefDownloadImageCallback {
- public:
-  explicit FaviconDownload(std::function<void(CefString)> done)
-      : done_(std::move(done)) {}
-
-  void OnDownloadImageFinished(const CefString&, int,
-                               CefRefPtr<CefImage> image) override {
-    if (!image || image->IsEmpty()) return;
-    int width = 0, height = 0;
-    auto png = image->GetAsPNG(1.0f, true, width, height);
-    if (!png || !png->GetSize() || png->GetSize() > 65536) return;
-    std::vector<uint8_t> bytes(png->GetSize());
-    if (png->GetData(bytes.data(), bytes.size(), 0) == bytes.size()) {
-      done_(CefBase64Encode(bytes.data(), bytes.size()));
-    }
-  }
-
- private:
-  std::function<void(CefString)> done_;
-  IMPLEMENT_REFCOUNTING(FaviconDownload);
-};
+using lightly::FaviconDownload;
 
 constexpr char kWorkPrefix[] = "https://www.douyin.com/video/";
-constexpr char kMediaMessage[] = "ClearDownload.TabMedia";
-constexpr char kMediaBinding[] = "reportTabMedia";
-constexpr char kMediaScript[] = R"JS(
-(() => {
-  const report = globalThis.reportTabMedia;
-  delete globalThis.reportTabMedia;
-  if (typeof report !== 'function') return;
-  let previous = false;
-  const refresh = () => {
-    const playing = Array.from(document.querySelectorAll('audio, video')).some(
-      media => !media.paused && !media.ended && !media.muted && media.volume > 0 &&
-        media.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
-        (media.tagName === 'AUDIO' || media.webkitAudioDecodedByteCount > 0 ||
-         media.srcObject?.getAudioTracks?.().some(track => track.enabled && !track.muted))
-    );
-    if (previous !== playing) {
-      previous = playing;
-      report(playing);
-    }
-  };
-  for (const event of ['playing', 'pause', 'ended', 'emptied', 'volumechange']) {
-    document.addEventListener(event, refresh, true);
-  }
-  window.addEventListener('pagehide', () => {
-    previous = false;
-    report(false);
-  });
-  setInterval(refresh, 1000);
-})()
-)JS";
-
-class MediaBridge final : public CefV8Handler {
- public:
-  bool Execute(const CefString&, CefRefPtr<CefV8Value>,
-               const CefV8ValueList& arguments, CefRefPtr<CefV8Value>&,
-               CefString&) override {
-    if (arguments.size() != 1 || !arguments[0]->IsBool()) return false;
-    const auto frame = CefV8Context::GetCurrentContext()->GetFrame();
-    auto message = CefProcessMessage::Create(kMediaMessage);
-    message->GetArgumentList()->SetBool(0, arguments[0]->GetBoolValue());
-    frame->SendProcessMessage(PID_BROWSER, message);
-    return true;
-  }
-
- private:
-  IMPLEMENT_REFCOUNTING(MediaBridge);
-};
 
 constexpr char kCastCommandMessage[] = "ClearDownload.CastCommand";
 class CastCommandBridge final : public CefV8Handler {
@@ -376,6 +312,7 @@ const std::string kPlayerDownloadButton = std::string(R"JS(
   };
   let currentPlayer;
   let currentVideo;
+  let castPanelVideo;
   let castingVideo;
   let castingDevice;
   let detach = () => {};
@@ -383,7 +320,8 @@ const std::string kPlayerDownloadButton = std::string(R"JS(
     let player;
     let video;
     if (!isLivePage()) {
-      video = castingVideo?.isConnected ? castingVideo : playingVideo();
+      video = castPanelVideo?.isConnected ? castPanelVideo
+          : playingVideo() || (castingVideo?.isConnected ? castingVideo : null);
       if (!video && bilibili && hasWork()) {
         const container = document.querySelector('#bilibili-player, .bpx-player-container');
         video = container?.querySelector('video, bwp-video');
@@ -405,37 +343,46 @@ const std::string kPlayerDownloadButton = std::string(R"JS(
       control.setAttribute('aria-label', label);
       control.style.cssText = 'display:grid;place-items:center;min-width:36px;' +
           'min-height:36px;white-space:nowrap;writing-mode:horizontal-tb;' +
-          'padding:0 8px;border:0;border-radius:999px;' +
-          'background:#202124b3;color:white;font:13px system-ui;cursor:pointer';
+          'padding:0 5px;border:0;border-radius:12px;' +
+          'background:transparent;color:white;font:13px system-ui;cursor:pointer';
       const icon = document.createElementNS(svgNamespace, 'svg');
-      icon.setAttribute('width', '20');
-      icon.setAttribute('height', '20');
+      icon.setAttribute('width', '25');
+      icon.setAttribute('height', '25');
       icon.setAttribute('viewBox', '0 0 24 24');
       icon.setAttribute('aria-hidden', 'true');
       const path = document.createElementNS(svgNamespace, 'path');
       path.setAttribute('d', shape);
       path.setAttribute('fill', 'none');
       path.setAttribute('stroke', 'currentColor');
-      path.setAttribute('stroke-width', '2');
+      path.setAttribute('stroke-width', '2.15');
       path.setAttribute('stroke-linecap', 'round');
       path.setAttribute('stroke-linejoin', 'round');
-      icon.append(path);
+      const contrast = path.cloneNode();
+      contrast.setAttribute('stroke', '#000');
+      contrast.setAttribute('stroke-opacity', '.5');
+      contrast.setAttribute('stroke-width', '3.9');
+      icon.append(contrast, path);
       control.append(icon);
       return [control, icon];
     };
     const toolbar = document.createElement('div');
     toolbar.dataset.clearDownloadButton = '';
     toolbar.style.cssText = 'position:fixed;top:0;left:0;z-index:2147483647;' +
-        'display:flex;gap:6px;width:max-content;align-items:center';
-    const [button, icon] = iconButton('\u4e0b\u8f7d\u5f53\u524d\u89c6\u9891', 'M12 3v12m-5-5 5 5 5-5M5 16v4h14v-4');
+        'display:flex;gap:6px;width:max-content;align-items:center;pointer-events:none';
+    const [button, icon] = iconButton('\u4e0b\u8f7d\u5f53\u524d\u89c6\u9891',
+        'M8.6 2.1H6.7Q2 2.1 2 6.8v10.3q0 4.7 4.7 4.7h10.6Q22 21.8 22 17.1V6.8q0-4.7-4.7-4.7h-1.9' +
+        'M12 6.9V16m-3.75-3.65L12 16l3.75-3.65');
 )JS") + R"JS(
-    const [cast] = iconButton('\u6295\u5c4f', 'M3 7V4h18v15h-8M3 11a8 8 0 0 1 8 8M3 15a4 4 0 0 1 4 4M3 19h.01');
+    const [cast] = iconButton('\u6295\u5c4f',
+        'M4.25 2.75h15.5A2.25 2.25 0 0 1 22 5v11a2.25 2.25 0 0 1-2.25 2.25h-15.5A2.25 2.25 0 0 1 2 16V5a2.25 2.25 0 0 1 2.25-2.25z' +
+        'M7.5 21.5h9M5.75 8.5h5.35M8.4 8.5v5.05M12.95 8.5l2.65 5.05 2.65-5.05');
+    button.style.pointerEvents = cast.style.pointerEvents = 'auto';
     cast.setAttribute('aria-expanded', 'false');
     cast.setAttribute('aria-haspopup', 'dialog');
     const panel = document.createElement('div');
     panel.setAttribute('role', 'dialog');
     panel.setAttribute('aria-label', '\u6295\u5c4f\u8bbe\u5907');
-    panel.style.cssText = 'display:none;position:absolute;top:calc(100% + 8px);' +
+    panel.style.cssText = 'display:none;pointer-events:auto;position:absolute;top:calc(100% + 8px);' +
         'left:50%;transform:translateX(-50%);box-sizing:border-box;' +
         'width:min(300px,var(--cast-panel-width,300px));max-height:var(--cast-panel-height,260px);' +
         'overflow:auto;overscroll-behavior:contain;padding:12px;border:1px solid #ffffff26;' +
@@ -464,14 +411,20 @@ const std::string kPlayerDownloadButton = std::string(R"JS(
     const actions = document.createElement('div');
     actions.style.cssText = 'display:flex;flex-wrap:wrap;gap:4px';
     const retry = actionButton('\u91cd\u65b0\u641c\u7d22');
+    const remote = actionButton('\u6295\u5c4f\u9065\u63a7');
+    remote.hidden = true;
     const windows = actionButton('Windows \u65e0\u7ebf\u663e\u793a');
     const devices = document.createElement('div');
-    actions.append(retry, windows);
+    actions.append(retry, remote, windows);
     panel.append(heading, status, devices, actions);
     toolbar.append(button, cast, panel);
 
     let panelOpen = false;
+    let selectingQuality = false;
     let casting = false;
+    let discoveryTimer;
+    let discoveryStage;
+    let deviceSelected = false;
     if (!castRequests.has(video)) {
       castRequests.set(video, castDocument + ':' + ++castRequestId);
     }
@@ -481,9 +434,11 @@ const std::string kPlayerDownloadButton = std::string(R"JS(
     const stopSearch = () => {
       if (panelOpen) command('close');
     };
-    const closePanel = () => {
-      stopSearch();
+    const closePanel = (notify = true) => {
+      clearTimeout(discoveryTimer);
+      if (notify) stopSearch();
       panelOpen = false;
+      if (castPanelVideo === video) castPanelVideo = undefined;
       panel.style.display = 'none';
       cast.setAttribute('aria-expanded', 'false');
     };
@@ -505,27 +460,38 @@ const std::string kPlayerDownloadButton = std::string(R"JS(
       const url = source ? new URL(source, document.baseURI) : null;
       const playlist = url && /^https?:$/.test(url.protocol) && /\.(m3u8|mpd)$/i.test(url.pathname)
           ? url.href
-          : (!url || url.protocol === 'blob:') ? Array.from(recentPlaylists).pop() : null;
+          : (!douyin && (!url || url.protocol === 'blob:')) ? Array.from(recentPlaylists).pop() : null;
       if (playlist) return playlist;
       return url && /^https?:$/.test(url.protocol) ? url.href : null;
     };
     const discover = () => {
+      clearTimeout(discoveryTimer);
+      deviceSelected = false;
+      discoveryStage = 0;
       devices.replaceChildren();
       status.textContent = '\u6b63\u5728\u641c\u7d22\u9644\u8fd1\u8bbe\u5907\u2026';
+      const searching = status.textContent;
+      discoveryTimer = setTimeout(() => {
+        if (panelOpen && status.textContent === searching) {
+          const messages = [
+            '\u6d4f\u89c8\u5668\u672a\u786e\u8ba4\u6295\u5c4f\u8bf7\u6c42',
+            '\u5e94\u7528\u672a\u8fd4\u56de\u6295\u5c4f\u72b6\u6001',
+            '\u6295\u5c4f\u641c\u7d22\u672a\u8fd4\u56de\u6700\u7ec8\u7ed3\u679c',
+          ];
+          status.textContent = messages[discoveryStage];
+        }
+      }, 15000);
       command('discover');
     };
     cast.addEventListener('click', event => {
       if (!event.isTrusted || !video.isConnected) return;
       event.stopPropagation();
-      if (casting) {
-        command('remote');
-        return;
-      }
       if (panelOpen) {
         closePanel();
         return;
       }
       panelOpen = true;
+      castPanelVideo = video;
       panel.style.display = 'block';
       cast.setAttribute('aria-expanded', 'true');
       if (sendCast) discover();
@@ -535,10 +501,16 @@ const std::string kPlayerDownloadButton = std::string(R"JS(
       }
       updatePosition();
     });
-    window.__clearDownloadCastState = state => {
+    remote.addEventListener('click', event => {
+      if (event.isTrusted) {
+        closePanel();
+        command('remote');
+      }
+    });
+    const applyCastState = state => {
       if (state?.requestId !== requestId || !video.isConnected) return;
+      if (typeof state.activeCast === 'boolean') remote.hidden = !state.activeCast;
       if (typeof state.casting === 'boolean') {
-        const started = state.casting && !casting;
         casting = state.casting;
         if (casting) {
           castingVideo = video;
@@ -550,7 +522,7 @@ const std::string kPlayerDownloadButton = std::string(R"JS(
         cast.title = casting ? '\u6295\u5c4f\u4e2d\uff1a' + state.device : '\u6295\u5c4f';
         cast.setAttribute('aria-label', cast.title);
         cast.style.color = casting ? '#8ab4f8' : '';
-        if (started && !state.otherVideo) {
+        if (casting && !state.otherVideo) {
           closePanel();
           video.pause();
         }
@@ -559,29 +531,60 @@ const std::string kPlayerDownloadButton = std::string(R"JS(
         }
         if (state.resume) video.play().catch(() => {});
       }
-      if (typeof state.message === 'string') status.textContent = state.message;
+      if (typeof state.message === 'string' &&
+          (!deviceSelected || !Array.isArray(state.devices))) {
+        if (!Array.isArray(state.devices)) selectingQuality = false;
+        status.textContent = state.message;
+      }
       if (Array.isArray(state.devices)) {
+        discoveryStage = 2;
         devices.replaceChildren(...state.devices.map(device => {
-          const item = actionButton(device.name + (device.recent ? ' \u00b7 \u4e0a\u6b21\u4f7f\u7528' : ''), true);
+          const item = actionButton(device.name + (device.recent
+              ? ' \u00b7 \u4e0a\u6b21\u4f7f\u7528' : ''), true);
           item.style.cssText += ';display:block;margin-bottom:5px;max-width:100%;overflow-wrap:anywhere';
           item.addEventListener('click', event => {
-            if (!event.isTrusted) return;
-            const url = castTarget();
-            if (!url || /\.mpd$/i.test(new URL(url).pathname)) {
+            if (!event.isTrusted || selectingQuality) return;
+            deviceSelected = true;
+            clearTimeout(discoveryTimer);
+            const workId = douyin && !video.mediaKeys
+                ? (/^\/video\/(\d{8,30})\/?$/.exec(location.pathname)?.[1] ||
+                   (hasWork() ? new URLSearchParams(location.search).get('modal_id') : cardWorkId(video)))
+                : null;
+            const chooseQuality = Boolean(workId || (bilibili && hasWork() && !video.mediaKeys));
+            const url = chooseQuality ? null : castTarget();
+            const direct = url && !/\.mpd$/i.test(new URL(url).pathname);
+            if (!direct && !chooseQuality) {
               status.textContent = '\u5f53\u524d\u89c6\u9891\u6682\u4e0d\u652f\u6301\u6295\u5c4f';
               return;
             }
-            status.textContent = '\u6b63\u5728\u8fde\u63a5 ' + device.name + '\u2026';
+            selectingQuality = chooseQuality;
+            status.textContent = chooseQuality
+                ? '\u6b63\u5728\u6253\u5f00\u6e05\u6670\u5ea6\u9009\u62e9\u2026'
+                : '\u6b63\u5728\u8fde\u63a5 ' + device.name + '\u2026';
             const title = (navigator.mediaSession?.metadata?.title || document.title).slice(0, 160);
-            command('start', {device:device.index, url, title,
+            command('start', {device:device.index, url:direct ? url : null, workId, chooseQuality, title,
               position:Number.isFinite(video.currentTime) ? video.currentTime : 0});
           });
           return item;
         }));
       }
     };
+    const receiveCastState = event => {
+      const state = event.detail;
+      if (state?.requestId !== requestId && state?.casting === false &&
+          state.requestId === castRequests.get(castingVideo)) {
+        castingVideo = undefined;
+        castingDevice = undefined;
+      }
+      applyCastState(state);
+    };
+    document.addEventListener('clear-download-cast-state', receiveCastState);
+    const acknowledgeCast = () => {
+      if (panelOpen && discoveryStage === 0) discoveryStage = 1;
+    };
+    document.addEventListener('clear-download-cast-received', acknowledgeCast);
     if (castingVideo === video) {
-      window.__clearDownloadCastState({
+      applyCastState({
         requestId, casting:true, device:castingDevice, otherVideo:true
       });
     }
@@ -603,9 +606,11 @@ const std::string kPlayerDownloadButton = std::string(R"JS(
     let messageTimer;
     const showMessage = message => {
       button.textContent = message;
+      button.style.backgroundColor = '#202124b3';
       clearTimeout(messageTimer);
       messageTimer = setTimeout(() => {
         button.replaceChildren(icon);
+        button.style.backgroundColor = 'transparent';
         updatePosition();
       }, 2500);
       updatePosition();
@@ -652,9 +657,11 @@ const std::string kPlayerDownloadButton = std::string(R"JS(
       }
       location.href = '/.clear-download/direct-video?url=' + encodeURIComponent(url.href);
     });
+)JS" + R"JS(
     const fullscreen = document.fullscreenElement;
-    const overlay = fullscreen?.contains(video) && fullscreen !== video
-        ? fullscreen : document.body;
+    const fullscreenPlayer = fullscreen?.contains(video) ? fullscreen : null;
+    const overlay = fullscreenPlayer && fullscreenPlayer !== video
+        ? fullscreenPlayer : document.body;
     overlay.append(toolbar);
     const updatePosition = () => {
       const bounds = video.getBoundingClientRect();
@@ -675,6 +682,20 @@ const std::string kPlayerDownloadButton = std::string(R"JS(
       detach();
       attach();
     };
+    let controlsTimer;
+    const activityEvents = ['pointermove', 'pointerdown', 'keydown', 'wheel'];
+    const showControls = () => {
+      clearTimeout(controlsTimer);
+      button.style.visibility = '';
+      cast.style.visibility = '';
+      controlsTimer = setTimeout(() => {
+        button.style.visibility = 'hidden';
+        cast.style.visibility = 'hidden';
+      }, 2500);
+    };
+    for (const type of activityEvents) {
+      document.addEventListener(type, showControls, true);
+    }
     const resize = new ResizeObserver(updatePosition);
     resize.observe(player);
     resize.observe(video);
@@ -683,16 +704,22 @@ const std::string kPlayerDownloadButton = std::string(R"JS(
     document.addEventListener('fullscreenchange', refreshFullscreen);
     detach = () => {
       clearTimeout(messageTimer);
-      closePanel();
+      clearTimeout(controlsTimer);
+      for (const type of activityEvents) {
+        document.removeEventListener(type, showControls, true);
+      }
+      closePanel(!selectingQuality);
       document.removeEventListener('pointerdown', dismissOutside, true);
       document.removeEventListener('keydown', dismissOnEscape, true);
+      document.removeEventListener('clear-download-cast-received', acknowledgeCast);
       resize.disconnect();
       window.removeEventListener('scroll', updatePosition, true);
       window.removeEventListener('resize', updatePosition);
       document.removeEventListener('fullscreenchange', refreshFullscreen);
-      delete window.__clearDownloadCastState;
+      document.removeEventListener('clear-download-cast-state', receiveCastState);
       toolbar.remove();
     };
+    showControls();
     updatePosition();
   };
   window.__clearDownloadPlayer = attach;
@@ -816,6 +843,16 @@ bool IsPasswordManagerUrl(const CefString& url) {
          CefString(&parts.username).empty() &&
          CefString(&parts.password).empty() &&
          CefString(&parts.port).empty();
+}
+
+bool IsPanSouAdRedirect(const CefString& source, const CefString& target) {
+  CefURLParts destination;
+  if (!CefParseURL(target, destination) ||
+      CefString(&destination.host) != "ri1.xlfn.cc") return false;
+  CefURLParts origin;
+  if (!CefParseURL(source, origin)) return false;
+  const CefString host(&origin.host);
+  return host == "pansou.app" || host == "www.pansou.app";
 }
 
 class CloseChromeTabTask final : public CefTask {
@@ -1031,7 +1068,7 @@ class BrowserApp final : public CefApp,
 
   void OnBrowserCreated(CefRefPtr<CefBrowser> browser,
                         CefRefPtr<CefDictionaryValue> extra_info) override {
-    if (extra_info && extra_info->GetBool("monitorTabMedia")) {
+    if (extra_info && extra_info->GetBool(lightly::kTabMediaOption)) {
       media_browsers_.insert(browser->GetIdentifier());
     }
     if (extra_info && extra_info->HasKey("workScript")) {
@@ -1047,12 +1084,7 @@ class BrowserApp final : public CefApp,
   void OnContextCreated(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                         CefRefPtr<CefV8Context> context) override {
     if (media_browsers_.contains(browser->GetIdentifier())) {
-      context->GetGlobal()->SetValue(
-          kMediaBinding, CefV8Value::CreateFunction(kMediaBinding, new MediaBridge),
-          V8_PROPERTY_ATTRIBUTE_NONE);
-      CefRefPtr<CefV8Value> value;
-      CefRefPtr<CefV8Exception> exception;
-      context->Eval(kMediaScript, frame->GetURL(), 1, value, exception);
+      lightly::InstallTabMedia(frame, context);
       const auto address = frame->GetURL().ToString();
       if (address.starts_with("http://") || address.starts_with("https://")) {
         context->GetGlobal()->SetValue(
@@ -1065,6 +1097,8 @@ class BrowserApp final : public CefApp,
             "}; if (document.documentElement) install(); "
             "else addEventListener('DOMContentLoaded', install, {once:true}); "
             "})(globalThis.clearDownloadCastCommand);";
+        CefRefPtr<CefV8Value> value;
+        CefRefPtr<CefV8Exception> exception;
         context->Eval(script, frame->GetURL(), 1, value, exception);
       }
     }
@@ -1261,21 +1295,26 @@ class NavigationFailureObserver final : public CefDevToolsMessageObserver {
       if (!frame || frame->HasKey("parentId")) return;
       const auto unreachable = frame->GetString("unreachableUrl");
       const auto loader = frame->GetString("loaderId").ToString();
-      const auto response = server_errors_.find(loader);
-      if (response != server_errors_.end()) {
-        report_(browser, response->second.first, response->second.second);
-      } else if (!unreachable.empty()) {
+      // A committed HTTP error document can contain a site-provided recovery
+      // or verification page. Only replace an unreachable navigation.
+      if (!unreachable.empty()) {
+        const auto address = unreachable.ToString();
         int code = 0;
         for (const auto& [id, failure] : failures_) {
-          if (id == loader || failure.first == unreachable.ToString()) {
+          if (id == loader || failure.first == address) {
             code = failure.second;
             if (id == loader) break;
           }
         }
-        for (const auto& [id, saved_response] : server_errors_) {
-          if (saved_response.first == unreachable.ToString()) {
-            code = saved_response.second;
-            break;
+        const auto response = server_errors_.find(loader);
+        if (response != server_errors_.end() && response->second.first == address) {
+          code = response->second.second;
+        } else {
+          for (const auto& [id, saved_response] : server_errors_) {
+            if (saved_response.first == address) {
+              code = saved_response.second;
+              break;
+            }
           }
         }
         report_(browser, unreachable, code);
@@ -1336,6 +1375,7 @@ class BrowserClient final : public CefClient,
                             public CefLoadHandler,
                             public CefLifeSpanHandler,
                             public CefRequestHandler,
+                            public CefContextMenuHandler,
                             public CefPermissionHandler,
                             public CefCommandHandler,
                             public CefKeyboardHandler,
@@ -1349,7 +1389,10 @@ class BrowserClient final : public CefClient,
                 std::function<void(CefRefPtr<CefBrowser>)> on_created = {},
                 std::function<void(double)> on_first_paint = {},
                 std::function<void(CefRefPtr<CefBrowser>, bool)> on_audio_changed = {},
-                std::function<void(const CefString&)> on_view_source = {})
+                std::function<void(const CefString&)> on_view_source = {},
+                std::function<void(CefRefPtr<CefBrowser>, bool)> on_fullscreen = {},
+                BrowserOpenLink on_open_link = {},
+                std::function<void(int)> on_closed = {})
       : filter_(std::move(filter)), redirect_popups_(redirect_popups),
         on_message_(std::move(on_message)), on_state_(std::move(on_state)),
         on_download_(std::move(on_download)),
@@ -1360,7 +1403,9 @@ class BrowserClient final : public CefClient,
         on_created_(std::move(on_created)),
         on_first_paint_(std::move(on_first_paint)),
         on_audio_changed_(std::move(on_audio_changed)),
-        on_view_source_(std::move(on_view_source)) {}
+        on_view_source_(std::move(on_view_source)),
+        on_fullscreen_(std::move(on_fullscreen)),
+        on_open_link_(std::move(on_open_link)), on_closed_(std::move(on_closed)) {}
 
   CefRefPtr<CefFrameHandler> GetFrameHandler() override {
     return on_audio_changed_ ? this : nullptr;
@@ -1373,7 +1418,14 @@ class BrowserClient final : public CefClient,
 
   void OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                    TransitionType) override {
-    if (frame->IsMain()) HideBrowserLoginSuggestions(browser);
+    if (frame->IsMain()) {
+      HideBrowserLoginSuggestions(browser);
+      if (!failed_url_.empty() && filter_(frame->GetURL())) {
+        failed_url_.clear();
+        failed_error_ = 0;
+        PublishState(browser);
+      }
+    }
     UpdateMediaState(browser, frame, false);
   }
 
@@ -1392,6 +1444,11 @@ class BrowserClient final : public CefClient,
 
   bool OnPreKeyEvent(CefRefPtr<CefBrowser> browser, const CefKeyEvent& event,
                      CefEventHandle, bool*) override {
+    if (on_fullscreen_ && event.type == KEYEVENT_RAWKEYDOWN &&
+        event.windows_key_code == VK_ESCAPE && browser->GetHost()->IsFullscreen()) {
+      browser->GetHost()->ExitFullscreen(true);
+      return true;
+    }
     if (on_devtools_ && event.type == KEYEVENT_RAWKEYDOWN &&
         event.windows_key_code == VK_F12 &&
         !(event.modifiers & (EVENTFLAG_CONTROL_DOWN | EVENTFLAG_SHIFT_DOWN |
@@ -1415,26 +1472,20 @@ class BrowserClient final : public CefClient,
       return false;
     }
     if (!(event.modifiers & EVENTFLAG_IS_REPEAT)) {
-      if (key == 'N') {
-        PostThreadMessageW(GetCurrentThreadId(), FlutterWindow::kNewWindow, 0, 0);
-      } else {
-        const auto window = GetAncestor(browser->GetHost()->GetWindowHandle(), GA_ROOT);
-        PostMessageW(window, FlutterWindow::kBrowserShortcut, key, 0);
-      }
+      const auto window = GetAncestor(browser->GetHost()->GetWindowHandle(), GA_ROOT);
+      PostMessageW(window, FlutterWindow::kBrowserShortcut, key, 0);
     }
     return true;
+  }
+
+  void OnFullscreenModeChange(CefRefPtr<CefBrowser> browser,
+                              bool fullscreen) override {
+    if (on_fullscreen_) on_fullscreen_(browser, fullscreen);
   }
 
   void OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                  int status) override {
     const auto url = frame->GetURL();
-    if (frame->IsMain() && status >= 500 && status <= 599 && filter_(url)) {
-      ReportNavigationFailure(browser, url, status);
-    } else if (frame->IsMain() && status > 0 && !failed_url_.empty() && filter_(url)) {
-      failed_url_.clear();
-      failed_error_ = 0;
-      PublishState(browser);
-    }
     if (login_observer_ && frame->IsMain() && status >= 200 && status < 400) {
       const auto address = url.ToString();
       if (address.starts_with("http://") || address.starts_with("https://")) {
@@ -1478,7 +1529,9 @@ class BrowserClient final : public CefClient,
     if (!on_state_) return;
     PublishState(browser);
     if (loading || !failed_url_.empty()) return;
-    const auto page = browser->GetMainFrame()->GetURL();
+    const auto frame = GetLiveBrowserMainFrame(browser);
+    if (!frame) return;
+    const auto page = frame->GetURL();
     CefURLParts parts;
     if (!CefParseURL(page, parts)) return;
     const auto origin = CefString(&parts.origin).ToString();
@@ -1501,13 +1554,15 @@ class BrowserClient final : public CefClient,
       }
     }
     if (favicon.empty()) return;
-    const auto page = browser->GetMainFrame()->GetURL();
+    const auto frame = GetLiveBrowserMainFrame(browser);
+    if (!frame) return;
+    const auto page = frame->GetURL();
     favicon_page_ = page;
     const auto request = ++favicon_request_;
     browser->GetHost()->DownloadImage(favicon, true, 32, false,
         new FaviconDownload([browser, page, request, self = CefRefPtr<BrowserClient>(this)](CefString png) {
-          if (request == self->favicon_request_ && browser->IsValid() &&
-              browser->GetMainFrame()->GetURL() == page) {
+          const auto current = GetLiveBrowserMainFrame(browser);
+          if (request == self->favicon_request_ && current && current->GetURL() == page) {
             CacheBrowserLoginIcon(browser, page, png);
             self->PublishState(browser, nullptr, &png);
           }
@@ -1546,11 +1601,12 @@ class BrowserClient final : public CefClient,
     if (auto created = std::exchange(on_created_, {})) created(browser);
   }
 
-  void OnBeforeClose(CefRefPtr<CefBrowser>) override {
+  void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
     navigation_failure_registration_ = nullptr;
     login_registration_ = nullptr;
     login_observer_ = nullptr;
     --browser_count;
+    if (auto closed = std::exchange(on_closed_, {})) closed(browser->GetIdentifier());
   }
   bool OnChromeCommand(CefRefPtr<CefBrowser> browser, int command,
                        cef_window_open_disposition_t) override {
@@ -1577,8 +1633,13 @@ class BrowserClient final : public CefClient,
   bool OnBeforeBrowse(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                       CefRefPtr<CefRequest> request, bool user_gesture,
                       bool is_redirect) override {
+    if (!frame || !request) return false;
     const auto url = request->GetURL();
     const auto address = url.ToString();
+    if (on_open_link_ && frame->IsMain() &&
+        (is_redirect || (request->GetTransitionType() & TT_SOURCE_MASK) != TT_EXPLICIT) &&
+        (IsPanSouAdRedirect(frame->GetURL(), url) ||
+         IsPanSouAdRedirect(request->GetReferrerURL(), url))) return true;
     if (on_download_ && address == kYouTubeVideoAction) {
       const auto page = frame->GetURL().ToString();
       if (frame->IsMain() && user_gesture && !is_redirect &&
@@ -1679,28 +1740,73 @@ class BrowserClient final : public CefClient,
     return false;
   }
 
-  bool OnOpenURLFromTab(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+  bool OnOpenURLFromTab(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,
                         const CefString& target_url, cef_window_open_disposition_t disposition,
                         bool user_gesture) override {
     if (OpenPasswordsForUrl(target_url)) return true;
+    if (on_open_link_) {
+      if (frame && IsPanSouAdRedirect(frame->GetURL(), target_url)) return true;
+      switch (disposition) {
+        case CEF_WOD_NEW_BACKGROUND_TAB:
+        case CEF_WOD_NEW_FOREGROUND_TAB:
+        case CEF_WOD_NEW_WINDOW:
+        case CEF_WOD_NEW_POPUP:
+        case CEF_WOD_OFF_THE_RECORD:
+          if (user_gesture && filter_(target_url)) on_open_link_(target_url, disposition);
+          return true;
+        default:
+          return false;
+      }
+    }
     return !(on_download_ && user_gesture &&
              disposition == CEF_WOD_NEW_PICTURE_IN_PICTURE);
   }
 
-  bool OnBeforePopup(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>, int,
+  bool OnBeforePopup(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int,
                      const CefString& target_url, const CefString&,
                      cef_window_open_disposition_t disposition, bool user_gesture,
                      const CefPopupFeatures&,
                      CefWindowInfo&, CefRefPtr<CefClient>&, CefBrowserSettings&,
                      CefRefPtr<CefDictionaryValue>&, bool*) override {
     if (OpenPasswordsForUrl(target_url)) return true;
+    if (on_open_link_ && frame && IsPanSouAdRedirect(frame->GetURL(), target_url)) return true;
     if (on_download_ && user_gesture &&
         disposition == CEF_WOD_NEW_PICTURE_IN_PICTURE) {
       return false;
     }
-    if (redirect_popups_ && filter_(target_url)) {
-      browser->GetMainFrame()->LoadURL(target_url);
+    if (on_open_link_) {
+      if (user_gesture && filter_(target_url)) on_open_link_(target_url, disposition);
+      return true;
     }
+    if (redirect_popups_ && filter_(target_url)) {
+      if (auto main_frame = GetLiveBrowserMainFrame(browser)) main_frame->LoadURL(target_url);
+    }
+    return true;
+  }
+
+  CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override {
+    return on_open_link_ ? this : nullptr;
+  }
+
+  bool OnContextMenuCommand(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+                            CefRefPtr<CefContextMenuParams> params,
+                            int command_id, EventFlags) override {
+    if (!on_open_link_) return false;
+    CEF_DECLARE_COMMAND_ID(IDC_CONTENT_CONTEXT_OPENLINKNEWTAB);
+    CEF_DECLARE_COMMAND_ID(IDC_CONTENT_CONTEXT_OPENLINKNEWWINDOW);
+    CEF_DECLARE_COMMAND_ID(IDC_CONTENT_CONTEXT_OPENLINKOFFTHERECORD);
+    cef_window_open_disposition_t disposition;
+    if (command_id == IDC_CONTENT_CONTEXT_OPENLINKNEWTAB) {
+      disposition = CEF_WOD_NEW_BACKGROUND_TAB;
+    } else if (command_id == IDC_CONTENT_CONTEXT_OPENLINKNEWWINDOW) {
+      disposition = CEF_WOD_NEW_WINDOW;
+    } else if (command_id == IDC_CONTENT_CONTEXT_OPENLINKOFFTHERECORD) {
+      disposition = CEF_WOD_OFF_THE_RECORD;
+    } else {
+      return false;
+    }
+    const auto url = params->GetLinkUrl();
+    if (filter_(url)) on_open_link_(url, disposition);
     return true;
   }
 
@@ -1772,7 +1878,7 @@ class BrowserClient final : public CefClient,
 
   bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
       CefProcessId source, CefRefPtr<CefProcessMessage> message) override {
-    if (message->GetName() == kMediaMessage && source == PID_RENDERER) {
+    if (message->GetName() == lightly::kTabMediaMessage && source == PID_RENDERER) {
       UpdateMediaState(browser, frame, message->GetArgumentList()->GetBool(0));
       return true;
     }
@@ -1782,6 +1888,9 @@ class BrowserClient final : public CefClient,
         const auto command = message->GetArgumentList()->GetString(0);
         if ((page.starts_with("http://") || page.starts_with("https://")) &&
             !command.empty() && command.length() < 32768) {
+          frame->ExecuteJavaScript(
+              "document.dispatchEvent(new Event('clear-download-cast-received'));",
+              page, 1);
           on_cast_command_(frame->GetIdentifier().ToString(), page,
                            command.ToString());
         }
@@ -1852,6 +1961,9 @@ class BrowserClient final : public CefClient,
   const std::function<void(double)> on_first_paint_;
   const std::function<void(CefRefPtr<CefBrowser>, bool)> on_audio_changed_;
   const std::function<void(const CefString&)> on_view_source_;
+  const std::function<void(CefRefPtr<CefBrowser>, bool)> on_fullscreen_;
+  const BrowserOpenLink on_open_link_;
+  std::function<void(int)> on_closed_;
   std::set<std::string> playing_frames_;
   std::string page_title_;
   CefRefPtr<LoginCaptureObserver> login_observer_;
@@ -1864,6 +1976,13 @@ class BrowserClient final : public CefClient,
   IMPLEMENT_REFCOUNTING(BrowserClient);
 };
 }  // namespace
+
+CefRefPtr<CefFrame> GetLiveBrowserMainFrame(const CefRefPtr<CefBrowser>& browser) {
+  // Chrome can detach the main frame before notifying the embedder of closure.
+  if (!browser || !browser->IsValid()) return nullptr;
+  auto frame = browser->GetMainFrame();
+  return frame && frame->IsValid() ? frame : nullptr;
+}
 
 void DownloadSiteIcon(CefRefPtr<CefBrowser> browser, const CefString& url,
                       std::function<void(CefString)> done) {
@@ -1952,7 +2071,10 @@ bool OpenCefTabAsync(
     std::function<void(CefRefPtr<CefBrowser>)> on_created,
     std::function<void(double)> on_first_paint,
     std::function<void(CefRefPtr<CefBrowser>, bool)> on_audio_changed,
-    std::function<void(const CefString&)> on_view_source) {
+    std::function<void(const CefString&)> on_view_source,
+    std::function<void(CefRefPtr<CefBrowser>, bool)> on_fullscreen,
+    BrowserOpenLink on_open_link,
+    std::function<void(int)> on_closed) {
   if (!context || !IsWindow(parent)) return false;
   CefWindowInfo info;
   // Chrome can show the child before OnAfterCreated, even without WS_VISIBLE.
@@ -1970,9 +2092,10 @@ bool OpenCefTabAsync(
         --pending_browser_count;
         created(browser);
       }, std::move(on_first_paint), std::move(on_audio_changed),
-      std::move(on_view_source));
+      std::move(on_view_source), std::move(on_fullscreen), std::move(on_open_link),
+      std::move(on_closed));
   auto extra_info = CefDictionaryValue::Create();
-  extra_info->SetBool("monitorTabMedia", true);
+  extra_info->SetBool(lightly::kTabMediaOption, true);
   if (!CefBrowserHost::CreateBrowser(info, client, CefString(),
                                      CefBrowserSettings(), extra_info, context)) {
     return false;

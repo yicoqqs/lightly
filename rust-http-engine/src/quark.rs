@@ -38,9 +38,20 @@ pub fn share_id(source: &str) -> Option<String> {
 pub struct Download {
     url: Url,
     pub cookie: Option<String>,
+    user_agent: &'static str,
+    referer: String,
 }
 
 impl Download {
+    pub(crate) fn with_headers(
+        url: Url,
+        cookie: Option<String>,
+        user_agent: &'static str,
+        referer: String,
+    ) -> Self {
+        Self { url, cookie, user_agent, referer }
+    }
+
     pub fn url(&self) -> &str {
         self.url.as_str()
     }
@@ -48,8 +59,8 @@ impl Download {
     pub fn request(&self, http: &Client) -> RequestBuilder {
         let request = http
             .get(self.url.clone())
-            .header(USER_AGENT, USER_AGENT_VALUE)
-            .header(REFERER, "https://pan.quark.cn/");
+            .header(USER_AGENT, self.user_agent)
+            .header(REFERER, self.referer.as_str());
         match &self.cookie {
             Some(cookie) => request.header(COOKIE, cookie.as_str()),
             None => request,
@@ -173,7 +184,7 @@ fn parse_download(
             .map(|(name, value)| format!("{name}={value}"))
             .next(),
     };
-    Ok(Download { url, cookie })
+    Ok(Download::with_headers(url, cookie, USER_AGENT_VALUE, "https://pan.quark.cn/".into()))
 }
 
 #[cfg(test)]

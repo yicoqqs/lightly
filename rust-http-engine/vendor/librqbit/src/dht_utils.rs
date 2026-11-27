@@ -1,4 +1,11 @@
-use std::{collections::HashSet, net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use anyhow::Context;
 use buffers::ByteBufOwned;
@@ -11,6 +18,14 @@ use crate::{
     stream_connect::StreamConnector,
 };
 use librqbit_core::hash_id::Id20;
+
+#[derive(Debug, Default)]
+pub struct MagnetPeerStats {
+    pub dht_addresses: AtomicUsize,
+    pub tracker_addresses: AtomicUsize,
+    pub unique_addresses: AtomicUsize,
+    pub failed_metadata_requests: AtomicUsize,
+}
 
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
@@ -35,6 +50,7 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
     peer_connection_options: Option<PeerConnectionOptions>,
     connector: Arc<StreamConnector>,
     client_name_and_version: String,
+    stats: Option<&MagnetPeerStats>,
 ) -> ReadMetainfoResult<A> {
     let mut seen = HashSet::<SocketAddr>::new();
     let mut addrs = addrs_stream;
@@ -85,6 +101,9 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
                 match done {
                     Some(Ok((info, info_bytes))) => return ReadMetainfoResult::Found { info, info_bytes, seen, rx: addrs },
                     Some(Err(e)) => {
+                        if let Some(stats) = stats {
+                            stats.failed_metadata_requests.fetch_add(1, Ordering::Relaxed);
+                        }
                         debug!("{:#}", e);
                     },
                     None => unreachable!()
@@ -95,6 +114,9 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
                 match next_addr {
                     Some(addr) => {
                         if seen.insert(addr) {
+                            if let Some(stats) = stats {
+                                stats.unique_addresses.fetch_add(1, Ordering::Relaxed);
+                            }
                             unordered.push(read_info_guarded(addr));
                         }
                         continue;
@@ -146,6 +168,7 @@ mod tests {
             None,
             Arc::new(StreamConnector::new(Default::default()).await.unwrap()),
             crate::client_name_and_version().to_owned(),
+            None,
         )
         .await
         {

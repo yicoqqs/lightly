@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Destination)
+﻿param([Parameter(Mandatory)][string]$Destination)
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent

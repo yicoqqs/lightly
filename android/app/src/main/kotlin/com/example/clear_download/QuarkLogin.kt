@@ -26,12 +26,28 @@ import javax.crypto.spec.GCMParameterSpec
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 
-internal class QuarkLogin(private val activity: Activity) {
-    private val accountFile = AtomicFile(File(activity.noBackupFilesDir, "quark-account.bin"))
-    private val alias = "clear-download.quark-account"
+internal class QuarkLogin(private val activity: Activity, private val isUc: Boolean = false) {
+    private val provider = if (isUc) "uc" else "quark"
+    private val label = if (isUc) "UC 网盘" else "夸克网盘"
+    private val loginUrl = if (isUc) "https://drive.uc.cn/" else "https://pan.quark.cn/"
+    private val accountFile = AtomicFile(File(activity.noBackupFilesDir, "$provider-account.bin"))
+    private val alias = "clear-download.$provider-account"
     private var dialog: Dialog? = null
+    private var uc: QuarkLogin? = null
 
     fun handle(call: MethodCall, result: MethodChannel.Result) {
+        val ucMethod = when (call.method) {
+            "openUc" -> "open"
+            "readUcAccount" -> "readSyncAccount"
+            "saveUcAccount" -> "save"
+            "clearUcAccount" -> "clear"
+            else -> null
+        }
+        if (!isUc && ucMethod != null) {
+            val handler = uc ?: QuarkLogin(activity, isUc = true).also { uc = it }
+            handler.handle(MethodCall(ucMethod, call.arguments), result)
+            return
+        }
         if (call.method == "open") {
             open(result)
             return
@@ -40,27 +56,59 @@ internal class QuarkLogin(private val activity: Activity) {
             when (call.method) {
                 "account" -> result.success(readAccount()?.getString("name"))
                 "previewCookie" -> result.success(readAccount()?.getString("cookie"))
+                "readSyncAccount" -> result.success(syncAccount())
+                "replaceSyncAccount" -> {
+                    val expected = call.argument<Map<String, String>>("expected")
+                    val next = call.argument<Map<String, String>>("next")
+                    if (syncAccount() != expected) {
+                        result.success(false)
+                    } else {
+                        if (next == null) clearAccount()
+                        else saveAccount(next.getValue("nickname"), next.getValue("cookie"))
+                        result.success(true)
+                    }
+                }
                 "save" -> {
                     val name = requireNotNull(call.argument<String>("name"))
                     val cookie = requireNotNull(call.argument<String>("cookie"))
-                    require(name.isNotBlank() && cookie.isNotBlank() && cookie.length <= 16384)
-                    writeAccount(JSONObject().put("name", name).put("cookie", cookie))
+                    saveAccount(name, cookie)
                     result.success(null)
                 }
                 "clear" -> {
-                    accountFile.delete()
-                    keyStore().deleteEntry(alias)
+                    clearAccount()
                     result.success(null)
                 }
                 else -> result.notImplemented()
             }
         } catch (_: Exception) {
-            result.error("account_storage_failed", "无法读取或保存本机夸克会话", null)
+            result.error("account_storage_failed", "无法读取或保存本机${label}会话", null)
         }
     }
 
     fun close() {
         dialog?.dismiss()
+        uc?.close()
+    }
+
+    private fun syncAccount() = readAccount()?.let {
+        mapOf("nickname" to it.getString("name"), "cookie" to it.getString("cookie"))
+    }
+
+    private fun saveAccount(name: String, cookie: String) {
+        require(name.isNotBlank() && cookie.isNotBlank() && cookie.length <= 16384)
+        writeAccount(JSONObject().put("name", name).put("cookie", cookie))
+        markAccountChange()
+    }
+
+    private fun clearAccount() {
+        accountFile.delete()
+        keyStore().deleteEntry(alias)
+        markAccountChange()
+    }
+
+    private fun markAccountChange() {
+        if (isUc) return
+        runCatching { File(activity.filesDir, "quark-session-changed").writeText(System.nanoTime().toString()) }
     }
 
     private fun open(result: MethodChannel.Result) {
@@ -86,9 +134,9 @@ internal class QuarkLogin(private val activity: Activity) {
         dialog = window
         val root = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         val header = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val label = TextView(activity).apply { text = "请在网页中登录夸克网盘" }
+        val title = TextView(activity).apply { text = "请在网页中登录${label}" }
         val cancel = Button(activity).apply { text = "取消" }
-        header.addView(label, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(title, LinearLayout.LayoutParams(0, -2, 1f))
         header.addView(cancel)
         root.addView(header)
         root.addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -112,7 +160,7 @@ internal class QuarkLogin(private val activity: Activity) {
         val poll = object : Runnable {
             override fun run() {
                 if (!window.isShowing) return
-                val cookie = cookies.getCookie("https://pan.quark.cn/account/info")
+                val cookie = cookies.getCookie("${loginUrl}account/info")
                 val fields = cookie.orEmpty().split(';')
                     .map { it.trim() }
                     .filter { it.substringAfter('=', "").isNotEmpty() }
@@ -131,27 +179,19 @@ internal class QuarkLogin(private val activity: Activity) {
             web.stopLoading()
             root.removeView(web)
             web.destroy()
-            // This app's Android WebView is dedicated to Quark login.
-            cookies.removeAllCookies {
-                cookies.flush()
-                if (dialog === window) dialog = null
-                result.success(selected)
-            }
+            cookies.flush()
+            if (dialog === window) dialog = null
+            result.success(selected)
         }
         window.show()
-        // Start fresh even if Android terminated a previous login window.
-        cookies.removeAllCookies {
-            if (window.isShowing) {
-                web.loadUrl("https://pan.quark.cn/")
-                web.post(poll)
-            }
-        }
+        web.loadUrl(loginUrl)
+        web.post(poll)
     }
 
     private fun allowed(uri: Uri): Boolean {
         val host = uri.host?.lowercase() ?: return false
-        return uri.scheme == "https" &&
-            listOf("quark.cn", "uc.cn").any { host == it || host.endsWith(".$it") }
+        val domains = if (isUc) listOf("uc.cn") else listOf("quark.cn", "uc.cn")
+        return uri.scheme == "https" && domains.any { host == it || host.endsWith(".$it") }
     }
 
     private fun keyStore(): KeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

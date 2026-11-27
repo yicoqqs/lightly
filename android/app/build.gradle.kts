@@ -27,6 +27,7 @@ android {
         // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        ndk.abiFilters.add("arm64-v8a")
     }
 
     buildTypes {
@@ -36,6 +37,9 @@ android {
             signingConfig = signingConfigs.getByName("debug")
         }
     }
+
+    sourceSets.getByName("main").jniLibs.srcDir(rootProject.layout.projectDirectory.dir("../build/android-engine"))
+    packaging.jniLibs.useLegacyPackaging = true
 }
 
 kotlin {

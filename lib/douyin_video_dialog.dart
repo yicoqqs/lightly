@@ -7,9 +7,14 @@ import 'douyin_video.dart';
 import 'video_download_dialog.dart';
 
 class DouyinVideoDialog extends StatefulWidget {
-  const DouyinVideoDialog({super.key, required this.link});
+  const DouyinVideoDialog({
+    super.key,
+    required this.link,
+    this.forCasting = false,
+  });
 
   final DouyinLink link;
+  final bool forCasting;
 
   @override
   State<DouyinVideoDialog> createState() => _DouyinVideoDialogState();
@@ -22,13 +27,13 @@ class _DouyinVideoDialogState extends State<DouyinVideoDialog> {
   var _readingWork = false;
   var _signingIn = false;
   bool? _signedIn;
-  var _resolving = false;
+  String? _requestId;
   String? _loginError;
 
   @override
   void initState() {
     super.initState();
-    if (Platform.isWindows) _readSession();
+    if (Platform.isWindows || Platform.isAndroid || Platform.isMacOS) _readSession();
     _resolve();
   }
 
@@ -47,12 +52,14 @@ class _DouyinVideoDialogState extends State<DouyinVideoDialog> {
 
   void _resolve() {
     final attempt = ++_attempt;
+    final requestId = DouyinVideo.newRequestId();
+    _requestId = requestId;
     _selected = 0;
     _readingWork = !widget.link.isShortLink;
-    _resolving = true;
     _pending =
         DouyinVideo.resolve(
             widget.link,
+            requestId: requestId,
             cancelled: () => !mounted || attempt != _attempt,
             onReadingWork: () {
               if (mounted && attempt == _attempt && !_readingWork) {
@@ -60,19 +67,22 @@ class _DouyinVideoDialogState extends State<DouyinVideoDialog> {
               }
             },
           ).whenComplete(() {
-            if (attempt == _attempt) _resolving = false;
+            if (attempt == _attempt) {
+              _requestId = null;
+            }
           })
           ..ignore();
   }
 
   Future<void> _signIn() async {
+    final requestId = _requestId;
     setState(() {
       _signingIn = true;
       _loginError = null;
       _attempt++;
     });
     try {
-      await DouyinVideo.cancel();
+      if (requestId != null) await DouyinVideo.cancel(requestId);
       if (!mounted) return;
       final signedIn = await DouyinVideo.signIn();
       if (mounted && signedIn) _signedIn = true;
@@ -92,7 +102,8 @@ class _DouyinVideoDialogState extends State<DouyinVideoDialog> {
   @override
   void dispose() {
     _attempt++;
-    if (_resolving && !_signingIn) DouyinVideo.cancel().ignore();
+    final requestId = _requestId;
+    if (requestId != null && !_signingIn) DouyinVideo.cancel(requestId).ignore();
     super.dispose();
   }
 
@@ -106,6 +117,7 @@ class _DouyinVideoDialogState extends State<DouyinVideoDialog> {
       final error = ready ? snapshot.error : null;
       return VideoDownloadDialog(
         site: '抖音',
+        forCasting: widget.forCasting,
         selection: video == null
             ? null
             : (
@@ -114,7 +126,7 @@ class _DouyinVideoDialogState extends State<DouyinVideoDialog> {
                 title: video.title,
               ),
         children: [
-          if (Platform.isWindows)
+          if (Platform.isWindows || Platform.isAndroid || Platform.isMacOS)
             Wrap(
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [

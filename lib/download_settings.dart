@@ -1,11 +1,34 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'android_storage.dart';
+import 'bookmark_store.dart';
+import 'desktop_paths.dart';
+import 'download_name_sort.dart';
+
 bool isValidDownloadDirectory(String path) {
   if (path.trim().isEmpty) return false;
   if (!Platform.isWindows) return path.startsWith('/');
-  return RegExp(r'^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)').hasMatch(path);
+  return _windowsDirectory(path);
 }
+
+bool _windowsDirectory(String path) =>
+    RegExp(r'^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)').hasMatch(path);
+
+enum CompletedSort {
+  completionTime('按完成时间'),
+  nameAscending('名称升序'),
+  nameDescending('名称降序');
+
+  const CompletedSort(this.label);
+  final String label;
+
+  int compareNames(String a, String b) => this == nameDescending
+      ? compareDownloadNames(b, a)
+      : compareDownloadNames(a, b);
+}
+
+typedef CompletedView = ({CompletedSort sort, bool byFolder});
 
 class DownloadSettings {
   const DownloadSettings({
@@ -21,7 +44,19 @@ class DownloadSettings {
   final int taskLimit;
 
   factory DownloadSettings.defaults() {
-    final home = Platform.environment['USERPROFILE'];
+    if (Platform.isAndroid) {
+      return DownloadSettings(
+        directory: AndroidStorage.downloads,
+        connections: 8,
+      );
+    }
+    final linuxDirectory = Platform.isLinux
+        ? Platform.environment['CLEAR_DOWNLOAD_DEFAULT_DIR']
+        : null;
+    if (linuxDirectory != null) {
+      return DownloadSettings(directory: linuxDirectory, connections: 8);
+    }
+    final home = Platform.environment[Platform.isMacOS ? 'HOME' : 'USERPROFILE'];
     final directory = home == null
         ? Directory.current.path
         : '$home${Platform.pathSeparator}Downloads'
@@ -36,7 +71,8 @@ class DownloadSettings {
     final limit = data['httpLimitKiB'];
     final taskLimit = data['taskLimit'] ?? data['httpTaskLimit'];
     return DownloadSettings(
-      directory: directory is String && directory.isNotEmpty
+      directory:
+          !Platform.isAndroid && directory is String && directory.isNotEmpty
           ? directory
           : defaults.directory,
       connections: connections is int && connections >= 1 && connections <= 32
@@ -63,14 +99,26 @@ class DownloadSettingsStore {
 
   final File? file;
   DownloadSettings? _memory;
+  static const _defaultCompletedView = (
+    sort: CompletedSort.completionTime,
+    byFolder: true,
+  );
+  CompletedView _memoryCompletedView = _defaultCompletedView;
+
+  File? get _completedViewFile =>
+      file == null ? null : File('${file!.parent.path}/completed-view.json');
 
   factory DownloadSettingsStore.forCurrentUser() {
-    final local = Platform.environment['LOCALAPPDATA'];
+    if (Platform.isAndroid) {
+      return DownloadSettingsStore(
+        File('${AndroidStorage.files}/settings.json'),
+      );
+    }
+    final local = desktopDataPath;
     if (local == null) return DownloadSettingsStore.memory();
     return DownloadSettingsStore(
       File(
-        '$local${Platform.pathSeparator}ClearDownload'
-        '${Platform.pathSeparator}settings.json',
+        '$local${Platform.pathSeparator}settings.json',
       ),
     );
   }
@@ -83,14 +131,101 @@ class DownloadSettingsStore {
     return DownloadSettings.fromJson(Map<String, dynamic>.from(decoded));
   }
 
+  CompletedView loadCompletedView() {
+    final target = _completedViewFile;
+    if (target == null) return _memoryCompletedView;
+    try {
+      return _readCompletedView(target);
+    } on FileSystemException {
+      return _defaultCompletedView;
+    }
+  }
+
+  CompletedView saveCompletedView({CompletedSort? sort, bool? byFolder}) {
+    final target = _completedViewFile;
+    return withProfileFileWriteLock(target, () {
+      final saved = target == null
+          ? _memoryCompletedView
+          : _readCompletedView(target);
+      final updated = (
+        sort: sort ?? saved.sort,
+        byFolder: byFolder ?? saved.byFolder,
+      );
+      if (target == null) {
+        _memoryCompletedView = updated;
+      } else if (saved != updated) {
+        _write(target, {'sort': updated.sort.name, 'byFolder': updated.byFolder});
+      }
+      return updated;
+    });
+  }
+
+  CompletedView _readCompletedView(File target) {
+    final data = _readDocument(target);
+    final byFolder = data['byFolder'];
+    return (
+      sort: CompletedSort.values.firstWhere(
+        (sort) => sort.name == data['sort'],
+        orElse: () => _defaultCompletedView.sort,
+      ),
+      byFolder: byFolder is bool ? byFolder : _defaultCompletedView.byFolder,
+    );
+  }
+
   void save(DownloadSettings settings) {
-    if (file == null) {
+    final target = file;
+    if (target == null) {
       _memory = settings;
       return;
     }
-    file!.parent.createSync(recursive: true);
-    final temporary = File('${file!.path}.tmp');
-    temporary.writeAsStringSync(jsonEncode(settings.toJson()), flush: true);
-    temporary.renameSync(file!.path);
+    withProfileFileWriteLock(target, () {
+      final data = settings.toJson();
+      if (!Platform.isAndroid) {
+        _write(target, data);
+        return;
+      }
+      // Preserve the other platform's path and any settings this version does
+      // not edit. Android always saves downloads in its own application folder.
+      final saved = _readDocument(target);
+      data.remove('directory');
+      _removeAndroidPath(saved);
+      _write(target, {...saved, ...data});
+    });
+  }
+
+  /// Older Android builds stored their app-specific path in settings.json.
+  void migrateAndroidDirectory() {
+    final target = file;
+    if (target == null || !target.existsSync()) return;
+    withProfileFileWriteLock(target, () {
+      if (!target.existsSync()) return;
+      final data = _readDocument(target);
+      if (_removeAndroidPath(data)) {
+        _write(target, data);
+      }
+    });
+  }
+
+  Map<String, dynamic> _readDocument(File target) {
+    if (!target.existsSync()) return {};
+    try {
+      final data = jsonDecode(target.readAsStringSync());
+      return data is Map<String, dynamic> ? data : {};
+    } on FormatException {
+      return {};
+    }
+  }
+
+  bool _removeAndroidPath(Map<String, dynamic> data) {
+    final directory = data['directory'];
+    if (directory is! String || _windowsDirectory(directory)) return false;
+    data.remove('directory');
+    return true;
+  }
+
+  void _write(File target, Map<String, dynamic> data) {
+    final temporary = File('${target.path}.tmp');
+    temporary.writeAsStringSync(jsonEncode(data), flush: true);
+    temporary.renameSync(target.path);
   }
 }

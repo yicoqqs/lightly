@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:clear_download/cloud_session_row.dart';
 import 'package:clear_download/main.dart';
 import 'package:clear_download/douyin_video.dart';
 import 'package:clear_download/douyin_video_dialog.dart';
@@ -12,7 +13,25 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+class _RealHttpOverrides extends HttpOverrides {}
+
 void main() {
+  test('keeps history for retired browser downloads', () {
+    final record = <String, dynamic>{
+      'source': 'https://example.test/share',
+      'browserSharePage': 'https://example.test/share',
+      'filename': 'archive.zip',
+      'outputPath': 'archive.zip',
+    };
+    final interrupted = DownloadTask.fromRecord({...record, 'state': 'active'});
+    final completed = DownloadTask.fromRecord({...record, 'state': 'complete'});
+
+    expect(interrupted.state, 'error');
+    expect(interrupted.errorMessage, '此分享下载任务已停止支持');
+    expect(completed.state, 'complete');
+    expect(completed.toRecord()['outputPath'], 'archive.zip');
+  });
+
   final newTaskFields = find.descendant(
     of: find.byType(Dialog),
     matching: find.byType(TextField),
@@ -28,6 +47,19 @@ void main() {
   DownloadSettingsStore testSettings() => DownloadSettingsStore.memory()
     ..save(DownloadSettings(directory: downloadDirectory.path, connections: 8));
 
+  Future<void> verifyTaskSelection(WidgetTester tester, int taskCount) async {
+    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+      expect(find.text('批量操作'), findsNothing);
+      expect(find.text('退出批量操作'), findsNothing);
+    } else {
+      await tester.tap(find.text('批量操作'));
+      await tester.pumpAndSettle();
+    }
+    expect(find.byType(Checkbox), findsNWidgets(taskCount));
+    expect(find.text('全选'), findsOneWidget);
+    expect(find.text('已选 0 项'), findsOneWidget);
+  }
+
   testWidgets('retries pending recovery and persists each task once', (
     tester,
   ) async {
@@ -35,6 +67,15 @@ void main() {
     const gid = 'http-recovered';
     final engine = FakeDownloadEngine();
     final history = TaskHistoryStore.memory();
+    final settings = DownloadSettingsStore.memory()
+      ..save(
+        DownloadSettings(
+          directory: downloadDirectory.path,
+          connections: 8,
+          httpLimitKiB: 512,
+          taskLimit: 2,
+        ),
+      );
     var attempts = 0;
     var available = false;
     engine.pendingResponse = () {
@@ -48,12 +89,14 @@ void main() {
         home: DownloadHome(
           downloadEngine: engine,
           historyStore: history,
-          settingsStore: testSettings(),
+          settingsStore: settings,
         ),
       ),
     );
     await tester.pumpAndSettle();
     expect(attempts, 1);
+    expect(engine.taskLimit, 2);
+    expect(engine.httpLimitKiB, 512);
     expect(history.load(), isEmpty);
     await tester.pump(const Duration(seconds: 1));
     expect(attempts, 1);
@@ -86,6 +129,82 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('粘贴下载链接，每行一个。'), findsOneWidget);
     expect(newTaskFields, findsNWidgets(2));
+  });
+
+  testWidgets('routes a signed M3U8 link to the HLS quality dialog', (
+    tester,
+  ) async {
+    final engine = FakeDownloadEngine();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: InkRipple.splashFactory),
+        home: DownloadHome(
+          downloadEngine: engine,
+          historyStore: TaskHistoryStore.memory(),
+          settingsStore: testSettings(),
+        ),
+      ),
+    );
+    await tester.tap(find.text('新建下载').first);
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      newTaskFields.first,
+      'https://example.com/master.M3U8?signature=example',
+    );
+    await tester.pump();
+    await tester.tap(find.text('立即下载'));
+    await tester.pumpAndSettle();
+    expect(find.text('HLS 视频下载'), findsOneWidget);
+    expect(engine.submittedHttpUrls, isEmpty);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+  }, skip: !Platform.isWindows);
+
+  testWidgets('opens a pasted Xunlei share with its extraction code', (
+    tester,
+  ) async {
+    final engine = FakeDownloadEngine();
+    final history = TaskHistoryStore.memory();
+    final calls = <MethodCall>[];
+    final messenger = TestDefaultBinaryMessengerBinding
+        .instance
+        .defaultBinaryMessenger;
+    final channel = MethodChannel(
+      Platform.isWindows
+          ? 'clear_download/explorer'
+          : 'clear_download/android_downloads',
+    );
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: InkRipple.splashFactory),
+        home: DownloadHome(
+          downloadEngine: engine,
+          historyStore: history,
+          settingsStore: testSettings(),
+        ),
+      ),
+    );
+    await tester.tap(find.text('新建下载').first);
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      newTaskFields.first,
+      '链接：https://pan.xunlei.com/s/example_1\n提取码：a1b2',
+    );
+    await tester.pump();
+    await tester.tap(find.text('预览迅雷分享'));
+    await tester.pumpAndSettle();
+    expect(calls, isEmpty);
+    await tester.tap(find.text('打开分享页'));
+    await tester.pumpAndSettle();
+    expect(calls.single.method, 'openXunleiShare');
+    expect(calls.single.arguments, {'id': 'example_1', 'passcode': 'a1b2'});
+    expect(engine.submittedHttpUrls, isEmpty);
+    expect(history.load(), isEmpty);
   });
 
   testWidgets('submitting multiple HTTP links skips duplicates', (
@@ -176,8 +295,13 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     await tester.pumpAndSettle();
     expect(find.text('总下载速度 72.6 KB/s'), findsOneWidget);
-    await tester.tap(find.text('批量操作'));
-    await tester.pumpAndSettle();
+    await verifyTaskSelection(tester, 2);
+    for (final label in ['开始下载', '暂停', '删除']) {
+      final button = tester.widget<TextButton>(
+        find.widgetWithText(TextButton, label),
+      );
+      expect(button.onPressed, isNull);
+    }
     await tester.tap(find.text('全选'));
     await tester.pumpAndSettle();
     expect(find.text('已选 2 项'), findsOneWidget);
@@ -199,6 +323,136 @@ void main() {
     await tester.pumpAndSettle();
     expect(engine.removedTasks, ['http-test-1', 'http-test-2']);
     expect(find.text('总下载速度 0 B/s'), findsOneWidget);
+  });
+
+  testWidgets('batch deletes a downloading and a paused HLS task', (
+    tester,
+  ) async {
+    final directory = downloadDirectory.createTempSync('hls-batch-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final started = <String>{};
+    late final Completer<void> allStarted;
+    final server = (await tester.runAsync(() async {
+      allStarted = Completer<void>();
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((request) async {
+        final path = request.uri.path;
+        if (path.endsWith('.m3u8')) {
+          request.response.write(
+            '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n'
+            '${path.replaceFirst('.m3u8', '.ts')}\n#EXT-X-ENDLIST\n',
+          );
+          await request.response.close();
+        } else {
+          started.add(path);
+          if (started.length == 2 && !allStarted.isCompleted) {
+            allStarted.complete();
+          }
+          // Keep the segment requests open until the app pauses or cancels.
+        }
+      });
+      return server;
+    }))!;
+    addTearDown(() => server.close(force: true));
+    final base = 'http://127.0.0.1:${server.port}';
+    final history = TaskHistoryStore.memory()
+      ..save([
+        for (final index in [1, 2])
+          {
+            'source': '$base/episode-$index.m3u8',
+            'kind': 'HLS 视频',
+            'filename': 'episode-$index.mp4',
+            'state': 'paused',
+            'hlsPage': '$base/player',
+            'downloadDirectory': directory.path,
+            'connections': 1,
+          },
+      ]);
+
+    Future<void> waitForHistory(bool Function() ready) async {
+      final elapsed = Stopwatch()..start();
+      while (!ready() && elapsed.elapsed < const Duration(seconds: 5)) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(ready(), isTrue);
+    }
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: InkRipple.splashFactory),
+        home: DownloadHome(
+          downloadEngine: FakeDownloadEngine(),
+          historyStore: history,
+          settingsStore: testSettings(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await verifyTaskSelection(tester, 2);
+    await tester.tap(find.text('全选'));
+    await tester.pumpAndSettle();
+
+    final start = tester.widget<TextButton>(
+      find.widgetWithText(TextButton, '开始下载'),
+    );
+    await tester.runAsync(
+      () => HttpOverrides.runWithHttpOverrides(() async {
+        start.onPressed!();
+        await allStarted.future.timeout(
+          const Duration(seconds: 5),
+          onTimeout: () => fail('Started HLS segments: $started'),
+        );
+      }, _RealHttpOverrides()),
+    );
+    await tester.pump();
+    expect(find.text('已选 2 项'), findsOneWidget);
+    expect(
+      tester.widget<TextButton>(find.widgetWithText(TextButton, '暂停')).onPressed,
+      isNotNull,
+    );
+
+    final firstRow = find.ancestor(
+      of: find.text('episode-1.mp4'),
+      matching: find.byType(InkWell),
+    ).first;
+    final pause = tester.widget<IconButton>(
+      find.descendant(
+        of: firstRow,
+        matching: find.byWidgetPredicate(
+          (widget) => widget is IconButton && widget.tooltip == '暂停',
+        ),
+      ),
+    );
+    await tester.runAsync(() async {
+      pause.onPressed!();
+      await waitForHistory(
+        () => history.load().any(
+          (task) => task['filename'] == 'episode-1.mp4' &&
+              task['state'] == 'paused',
+        ),
+      );
+    });
+    await tester.pump();
+    expect(history.load().map((task) => task['state']), ['paused', 'active']);
+    final delete = tester.widget<TextButton>(
+      find.widgetWithText(TextButton, '删除'),
+    );
+    await tester.runAsync(() async {
+      delete.onPressed!();
+    });
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('删除这 2 个任务？'), findsOneWidget);
+    final confirm = tester.widget<FilledButton>(
+      find.widgetWithText(FilledButton, '删除'),
+    );
+    await tester.runAsync(() async {
+      confirm.onPressed!();
+      await waitForHistory(() => history.load().isEmpty);
+    });
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(directory.listSync(), isEmpty);
+    expect(find.text('episode-1.mp4'), findsNothing);
+    expect(find.text('episode-2.mp4'), findsNothing);
   });
 
   testWidgets('recognizes Douyin share text and confirms before downloading', (
@@ -461,6 +715,42 @@ void main() {
     expect(engine.submittedFileIndices, [2]);
   });
 
+  testWidgets('cancelling magnet preview leaves no queued task or history', (
+    tester,
+  ) async {
+    final engine = FakeDownloadEngine();
+    final history = TaskHistoryStore.memory();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: InkRipple.splashFactory),
+        home: DownloadHome(
+          downloadEngine: engine,
+          historyStore: history,
+          settingsStore: testSettings(),
+        ),
+      ),
+    );
+    await tester.tap(find.text('新建下载').first);
+    await tester.pumpAndSettle();
+    const magnet =
+        'magnet:?xt=urn:btih:0123456789012345678901234567890123456789';
+    await tester.enterText(newTaskFields.first, magnet);
+    await tester.ensureVisible(find.text('立即下载'));
+    await tester.pump();
+    await tester.tap(find.text('立即下载'));
+    await tester.pumpAndSettle();
+    expect(find.text('选择磁力链接中的文件'), findsOneWidget);
+    expect(engine.resolvedMagnet, magnet);
+    expect(history.load(), isEmpty);
+
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(find.text('正在提交'), findsNothing);
+    expect(find.text('正在获取磁力资源信息'), findsNothing);
+    expect(engine.submittedUrl, isNull);
+    expect(history.load(), isEmpty);
+  });
+
   testWidgets('double-click pauses and resumes a download', (tester) async {
     final engine = FakeDownloadEngine();
     await tester.pumpWidget(
@@ -585,11 +875,72 @@ void main() {
       buttons: kSecondaryMouseButton,
     );
     await tester.pumpAndSettle();
-    expect(find.text('打开所在文件夹'), findsOneWidget);
+    final folderAction = find.widgetWithText(
+      PopupMenuItem<String>,
+      '打开所在文件夹',
+    );
+    expect(folderAction, findsOneWidget);
+    if (Platform.isLinux || Platform.isWindows) {
+      expect(tester.widget<PopupMenuItem<String>>(folderAction).enabled, isTrue);
+    }
     await tester.tap(find.text('复制下载链接'));
     await tester.pump();
     expect(copied, url);
   });
+
+  testWidgets('puts TV casting directly below play for completed videos', (
+    tester,
+  ) async {
+    final history = TaskHistoryStore.memory()
+      ..save([
+        {
+          'filename': '找不到的视频.mp4',
+          'outputPath': '找不到的视频.mp4',
+          'state': 'complete',
+          'completedAt': 2000,
+        },
+        {
+          'filename': 'report.zip',
+          'outputPath': 'report.zip',
+          'state': 'complete',
+          'completedAt': 1000,
+        },
+      ]);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: InkRipple.splashFactory),
+        home: DownloadHome(
+          downloadEngine: FakeDownloadEngine(),
+          historyStore: history,
+          settingsStore: testSettings(),
+        ),
+      ),
+    );
+    await tester.tap(find.text('已完成').first);
+    await tester.pumpAndSettle();
+    await tester.tapAt(
+      tester.getCenter(find.text('找不到的视频.mp4')),
+      kind: PointerDeviceKind.mouse,
+      buttons: kSecondaryMouseButton,
+    );
+    await tester.pumpAndSettle();
+    final actions = tester
+        .widgetList<PopupMenuItem<String>>(find.byType(PopupMenuItem<String>))
+        .map((item) => item.value)
+        .toList();
+    expect(actions.take(3), ['play', 'cast', 'folder']);
+    await tester.tap(find.text('投屏到电视'));
+    await tester.pumpAndSettle();
+    expect(find.text('找不到下载的视频'), findsOneWidget);
+
+    await tester.tapAt(
+      tester.getCenter(find.text('report.zip')),
+      kind: PointerDeviceKind.mouse,
+      buttons: kSecondaryMouseButton,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('投屏到电视'), findsNothing);
+  }, skip: !Platform.isWindows);
 
   testWidgets('completed task remains in history after reopening', (
     tester,
@@ -637,6 +988,303 @@ void main() {
   });
 
   testWidgets(
+    'opens completed folders on double-click and navigates back by breadcrumb',
+    (tester) async {
+      final history = TaskHistoryStore.memory()
+        ..save([
+          {
+            'filename': 'report.zip',
+            'outputPath': r'Projects\report.zip',
+            'state': 'complete',
+            'completedAt': 3000,
+          },
+          {
+            'filename': 'clip.zip',
+            'outputPath':
+                '${downloadDirectory.path}\\PROJECTS\\Media\\clip.zip',
+            'state': 'complete',
+            'completedAt': 2000,
+          },
+          {
+            'filename': 'archive.zip',
+            'outputPath': r'Projects Archive\archive.zip',
+            'state': 'complete',
+            'completedAt': 1000,
+          },
+        ]);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(splashFactory: InkRipple.splashFactory),
+          home: DownloadHome(
+            downloadEngine: FakeDownloadEngine(),
+            historyStore: history,
+            settingsStore: testSettings(),
+          ),
+        ),
+      );
+      await tester.tap(find.text('已完成').first);
+      await tester.pumpAndSettle();
+
+      Future<void> doubleClick(String name) async {
+        final row = find.text(name);
+        await tester.tap(row, kind: PointerDeviceKind.mouse);
+        await tester.pump(kDoubleTapMinTime);
+        await tester.tap(row, kind: PointerDeviceKind.mouse);
+        await tester.pumpAndSettle();
+      }
+
+      await tester.tap(find.text('Projects'), kind: PointerDeviceKind.mouse);
+      await tester.pumpAndSettle(kDoubleTapTimeout);
+      expect(find.text('report.zip'), findsNothing);
+
+      await doubleClick('Projects');
+      expect(find.text('report.zip'), findsOneWidget);
+      expect(find.text('Projects Archive'), findsNothing);
+      expect(find.text('clip.zip'), findsNothing);
+      expect(find.byType(Checkbox), findsNWidgets(2));
+      await tester.tap(find.text('全选'));
+      await tester.pumpAndSettle();
+      expect(find.text('已选 2 项'), findsOneWidget);
+
+      final search = find.widgetWithText(TextField, '搜索任务名称或链接');
+      await tester.enterText(search, 'archive.zip');
+      await tester.pumpAndSettle();
+      expect(find.text('没有匹配的下载任务'), findsOneWidget);
+      await tester.tap(find.byTooltip('清除搜索'));
+      await tester.pumpAndSettle();
+
+      await doubleClick('Media');
+      expect(find.text('clip.zip'), findsOneWidget);
+      expect(find.text('report.zip'), findsNothing);
+      await tester.tap(find.widgetWithText(TextButton, 'Projects'));
+      await tester.pumpAndSettle();
+      expect(find.text('report.zip'), findsOneWidget);
+
+      await doubleClick('Media');
+      await tester.tap(find.widgetWithText(TextButton, '已完成'));
+      await tester.pumpAndSettle();
+      expect(find.text('Projects Archive'), findsOneWidget);
+      expect(find.text('clip.zip'), findsNothing);
+    },
+    skip: !Platform.isWindows,
+  );
+
+  testWidgets(
+    'reveals and deletes a completed folder from its desktop context menu',
+    (tester) async {
+      final directory = downloadDirectory.createTempSync('folder-menu-');
+      addTearDown(() => directory.deleteSync(recursive: true));
+      File fixture(String path) {
+        final file = File.fromUri(directory.uri.resolve(path));
+        file.parent.createSync(recursive: true);
+        return file..writeAsStringSync('test fixture');
+      }
+
+      final report = fixture('Projects/report.zip');
+      final clip = fixture('Projects/Media/clip.mp4');
+      final archive = fixture('Projects Archive/archive.zip');
+      final differentCase = Platform.isLinux ? fixture('projects/keep.zip') : null;
+      final keptFiles = [archive, if (differentCase != null) differentCase];
+      final history = TaskHistoryStore.memory()
+        ..save([
+          for (final file in [report, clip, ...keptFiles])
+            {
+              'filename': file.uri.pathSegments.last,
+              'outputPath': Platform.isLinux && file == clip
+                  ? 'Projects/Media/clip.mp4'
+                  : file.path,
+              'state': 'complete',
+            },
+        ]);
+      const explorer = MethodChannel('clear_download/explorer');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      String? selectedPath;
+      messenger.setMockMethodCallHandler(explorer, (call) async {
+        expect(call.method, 'select');
+        selectedPath = call.arguments as String;
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(explorer, null));
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(splashFactory: InkRipple.splashFactory),
+          home: DownloadHome(
+            downloadEngine: FakeDownloadEngine(),
+            historyStore: history,
+            settingsStore: DownloadSettingsStore.memory()
+              ..save(DownloadSettings(directory: directory.path, connections: 8)),
+          ),
+        ),
+      );
+      await tester.tap(find.text('已完成').first);
+      await tester.pumpAndSettle();
+
+      Future<void> rightClickFolder() async {
+        await tester.runAsync(() async {
+          await tester.tap(
+            find.text('Projects'),
+            kind: PointerDeviceKind.mouse,
+            buttons: kSecondaryMouseButton,
+          );
+        });
+        await tester.pumpAndSettle();
+      }
+
+      await rightClickFolder();
+      expect(find.byType(PopupMenuItem<String>), findsNWidgets(2));
+      await tester.runAsync(() => tester.tap(find.text('打开文件夹所在位置')));
+      final revealTimer = Stopwatch()..start();
+      do {
+        await tester.pumpAndSettle();
+        if (selectedPath != null) break;
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+      } while (revealTimer.elapsed < const Duration(seconds: 5));
+      expect(selectedPath, report.parent.absolute.path);
+
+      final search = find.widgetWithText(TextField, '搜索任务名称或链接');
+      await tester.enterText(search, 'report.zip');
+      await tester.pumpAndSettle();
+      expect(find.text('clip.mp4'), findsNothing);
+      await rightClickFolder();
+      await tester.runAsync(() => tester.tap(find.text('删除任务文件夹')));
+      await tester.pumpAndSettle();
+      expect(find.text('删除“Projects”中的 2 个任务？'), findsOneWidget);
+      expect(
+        tester.widget<CheckboxListTile>(find.byType(CheckboxListTile)).value,
+        isTrue,
+      );
+      final confirm = tester.widget<FilledButton>(
+        find.widgetWithText(FilledButton, '删除'),
+      );
+      await tester.runAsync(() async {
+        confirm.onPressed!();
+        final elapsed = Stopwatch()..start();
+        while (history.load().length > keptFiles.length &&
+            elapsed.elapsed < const Duration(seconds: 5)) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      });
+      await tester.pumpAndSettle();
+      expect(
+        history.load().map((task) => task['filename']),
+        unorderedEquals(keptFiles.map((file) => file.uri.pathSegments.last)),
+      );
+      expect(report.parent.existsSync(), isFalse);
+      for (final file in keptFiles) {
+        expect(file.existsSync(), isTrue);
+      }
+    },
+    skip: !(Platform.isWindows || Platform.isLinux),
+  );
+
+  testWidgets(
+    'deletes selected completed folders when their tracked files leave them empty',
+    (tester) async {
+      final directory = downloadDirectory.createTempSync('folder-delete-');
+      addTearDown(() => directory.deleteSync(recursive: true));
+      File fixture(String relativePath) {
+        final file = File.fromUri(directory.uri.resolve(relativePath));
+        file.parent.createSync(recursive: true);
+        return file..writeAsStringSync('test fixture');
+      }
+
+      final report = fixture('Projects/report.zip');
+      final clip = fixture('Projects/Media/clip.mp4');
+      final archive = fixture('Projects Archive/archive.zip');
+      final untracked = fixture('Projects/keep.txt');
+      final export = fixture('Exports/2026/results.zip');
+      final history = TaskHistoryStore.memory()
+        ..save([
+          for (final file in [report, clip, archive, export])
+            {
+              'filename': file.uri.pathSegments.last,
+              'outputPath': file.path,
+              'state': 'complete',
+            },
+        ]);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(splashFactory: InkRipple.splashFactory),
+          home: DownloadHome(
+            downloadEngine: FakeDownloadEngine(),
+            historyStore: history,
+            settingsStore: DownloadSettingsStore.memory()
+              ..save(DownloadSettings(directory: directory.path, connections: 8)),
+          ),
+        ),
+      );
+      await tester.tap(find.text('已完成').first);
+      await tester.pumpAndSettle();
+
+      Finder checkbox(String label) => find.byWidgetPredicate(
+        (widget) => widget is Checkbox && widget.semanticLabel == label,
+      );
+      final folder = checkbox('选择文件夹 Projects');
+      expect(find.text('2 个已完成任务'), findsOneWidget);
+      expect(tester.widget<Checkbox>(folder).value, false);
+      await tester.tap(folder);
+      await tester.pumpAndSettle();
+      expect(tester.widget<Checkbox>(folder).value, true);
+      expect(find.text('已选 2 项'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('进入 Projects'));
+      await tester.pumpAndSettle(kDoubleTapTimeout);
+      final reportCheckbox = checkbox('选择 report.zip');
+      expect(tester.widget<Checkbox>(reportCheckbox).value, true);
+      expect(
+        tester.widget<Checkbox>(checkbox('选择文件夹 Media')).value,
+        true,
+      );
+      await tester.tap(reportCheckbox);
+      await tester.pumpAndSettle(kDoubleTapTimeout);
+      await tester.tap(find.widgetWithText(TextButton, '已完成'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<Checkbox>(folder).value, isNull);
+      await tester.tap(folder);
+      await tester.tap(checkbox('选择文件夹 Exports'));
+      await tester.pumpAndSettle();
+
+      final delete = tester.widget<TextButton>(
+        find.widgetWithText(TextButton, '删除'),
+      );
+      await tester.runAsync(() async {
+        delete.onPressed!();
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('删除这 3 个任务？'), findsOneWidget);
+      await tester.tap(find.text('同时删除本地文件'));
+      await tester.pumpAndSettle();
+      final confirm = tester.widget<FilledButton>(
+        find.widgetWithText(FilledButton, '删除'),
+      );
+      await tester.runAsync(() async {
+        confirm.onPressed!();
+        final elapsed = Stopwatch()..start();
+        while (history.load().length > 1 &&
+            elapsed.elapsed < const Duration(seconds: 5)) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      });
+      await tester.pumpAndSettle();
+      expect(history.load().single['filename'], 'archive.zip');
+      expect(report.existsSync(), isFalse);
+      expect(clip.existsSync(), isFalse);
+      expect(clip.parent.existsSync(), isFalse);
+      expect(export.existsSync(), isFalse);
+      expect(export.parent.parent.existsSync(), isFalse);
+      expect(directory.existsSync(), isTrue);
+      expect(archive.existsSync(), isTrue);
+      expect(untracked.existsSync(), isTrue);
+      expect(find.text('Projects'), findsNothing);
+      expect(find.text('Projects Archive'), findsOneWidget);
+    },
+    skip: !(Platform.isWindows || Platform.isLinux),
+  );
+
+  testWidgets(
     'orders completed tasks by completion and batch deletes history',
     (tester) async {
       final history = TaskHistoryStore.memory()
@@ -660,8 +1308,7 @@ void main() {
         tester.getTopLeft(find.text('new.zip')).dy,
         lessThan(tester.getTopLeft(find.text('old.zip')).dy),
       );
-      await tester.tap(find.text('批量操作'));
-      await tester.pumpAndSettle();
+      await verifyTaskSelection(tester, 2);
       await tester.tap(find.text('全选'));
       await tester.pumpAndSettle();
       expect(find.text('已选 2 项'), findsOneWidget);
@@ -677,6 +1324,116 @@ void main() {
       expect(history.load(), isEmpty);
     },
   );
+
+  testWidgets('restores the completed sort and file view after reopening', (
+    tester,
+  ) async {
+    final profile = Directory.systemTemp.createTempSync('completed_view_page_');
+    addTearDown(() => profile.deleteSync(recursive: true));
+    final settingsFile = File('${profile.path}/settings.json');
+    DownloadSettingsStore(settingsFile).save(
+      DownloadSettings(directory: downloadDirectory.path, connections: 8),
+    );
+    final history = TaskHistoryStore.memory()
+      ..save([
+        {
+          'filename': 'a.zip',
+          'outputPath': r'Media\a.zip',
+          'state': 'complete',
+          'completedAt': 3000,
+        },
+        {
+          'filename': 'z.zip',
+          'outputPath': r'Media\z.zip',
+          'state': 'complete',
+          'completedAt': 2000,
+        },
+      ]);
+
+    Future<void> openCompleted() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(splashFactory: InkRipple.splashFactory),
+          home: DownloadHome(
+            downloadEngine: FakeDownloadEngine(),
+            historyStore: history,
+            settingsStore: DownloadSettingsStore(settingsFile),
+          ),
+        ),
+      );
+      await tester.tap(find.text('已完成').first);
+      await tester.pumpAndSettle();
+    }
+
+    await openCompleted();
+    expect(find.text('Media'), findsOneWidget);
+    await tester.tap(find.byTooltip('排序方式'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('名称降序'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('文件夹视图'));
+    await tester.pumpAndSettle();
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await openCompleted();
+    expect(find.text('名称降序 ▾'), findsOneWidget);
+    expect(find.text('文件列表'), findsOneWidget);
+    expect(find.text('Media'), findsNothing);
+    expect(
+      tester.getTopLeft(find.text('z.zip')).dy,
+      lessThan(tester.getTopLeft(find.text('a.zip')).dy),
+    );
+  }, skip: !Platform.isWindows);
+
+  testWidgets('download settings show and clear the saved Quark session', (
+    tester,
+  ) async {
+    final engine = _QuarkSessionEngine();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: InkRipple.splashFactory),
+        home: DownloadHome(
+          downloadEngine: engine,
+          historyStore: TaskHistoryStore.memory(),
+          settingsStore: testSettings(),
+        ),
+      ),
+    );
+    await tester.tap(find.text('下载设置').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ListTile, '网盘登录会话'));
+    await tester.pumpAndSettle();
+    expect(find.text('已保存登录会话'), findsOneWidget);
+    expect(find.text('测试夸克账号'), findsOneWidget);
+    final quarkGuestStatus = find.descendant(
+      of: find.ancestor(
+        of: find.text('夸克网盘'),
+        matching: find.byType(CloudSessionRow),
+      ),
+      matching: find.text('游客模式'),
+    );
+
+    await tester.ensureVisible(find.text('清除会话'));
+    await tester.tap(find.text('清除会话'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(engine.nickname, '测试夸克账号');
+
+    await tester.tap(find.text('清除会话'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '清除'));
+    await tester.pumpAndSettle();
+    expect(engine.nickname, isNull);
+    expect(quarkGuestStatus, findsOneWidget);
+    expect(find.text('清除会话'), findsNothing);
+
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ListTile, '网盘登录会话'));
+    await tester.pumpAndSettle();
+    expect(quarkGuestStatus, findsOneWidget);
+  }, skip: !Platform.isWindows);
 
   testWidgets('saved settings become the next task defaults', (tester) async {
     final settingsStore = DownloadSettingsStore.memory();
@@ -737,6 +1494,18 @@ void main() {
     expect(engine.submittedDirectory, directory.path);
     expect(engine.submittedConnections, 12);
   });
+}
+
+class _QuarkSessionEngine extends FakeDownloadEngine {
+  String? nickname = '测试夸克账号';
+
+  @override
+  Future<String?> quarkAccount() async => nickname;
+
+  @override
+  Future<void> clearQuarkAccount() async {
+    nickname = null;
+  }
 }
 
 class FakeDownloadEngine extends DownloadEngine {

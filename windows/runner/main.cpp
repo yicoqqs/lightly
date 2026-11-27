@@ -20,7 +20,7 @@ HWND FindExistingWindow() {
   return ::FindWindowW(kWindowClass, L"\u8F7B\u4E0B\u8F7D");
 }
 
-void FocusExistingWindow() {
+void FocusExistingWindow(const wchar_t* video_path) {
   // The first instance may still be creating its Flutter window.
   for (int attempt = 0; attempt < 50; ++attempt) {
     HWND window = FindExistingWindow();
@@ -29,6 +29,14 @@ void FocusExistingWindow() {
       ::GetWindowThreadProcessId(window, &process_id);
       if (process_id) ::AllowSetForegroundWindow(process_id);
       ::PostMessageW(window, FlutterWindow::kActivateWindow, 0, 0);
+      if (video_path) {
+        COPYDATASTRUCT data{FlutterWindow::kOpenVideoCopyData,
+                            static_cast<DWORD>((wcslen(video_path) + 1) * sizeof(wchar_t)),
+                            const_cast<wchar_t*>(video_path)};
+        ::SendMessageTimeoutW(window, WM_COPYDATA, 0,
+                             reinterpret_cast<LPARAM>(&data),
+                             SMTO_ABORTIFHUNG | SMTO_BLOCK, 5000, nullptr);
+      }
       return;
     }
     ::Sleep(100);
@@ -78,7 +86,13 @@ int RunWinMain(HINSTANCE instance, LPWSTR, int, void* sandbox,
                     L"\u53e6\u4e00\u4e2a\u5b89\u88c5\u76ee\u5f55\u4e2d\u7684\u8f7b\u6b63\u5728\u8fd0\u884c\u3002\u8bf7\u5148\u9000\u51fa\u65e7\u7a97\u53e3\uff0c\u518d\u6253\u5f00\u5f53\u524d\u7248\u672c\u3002\u672a\u5b8c\u6210\u4efb\u52a1\u4f1a\u4fdd\u7559\u3002",
                     L"\u8f7b\u5df2\u6709\u8fd0\u884c\u5b9e\u4f8b", MB_OK | MB_ICONINFORMATION);
     } else {
-      FocusExistingWindow();
+      const auto video = std::find(command_line_arguments.begin(),
+                                   command_line_arguments.end(), "--open-video");
+      const auto path = video != command_line_arguments.end() &&
+                                std::next(video) != command_line_arguments.end()
+                            ? CefString(*std::next(video)).ToWString()
+                            : std::wstring();
+      FocusExistingWindow(path.empty() ? nullptr : path.c_str());
     }
     ::CloseHandle(single_instance_mutex);
     return EXIT_SUCCESS;
@@ -142,11 +156,22 @@ int RunWinMain(HINSTANCE instance, LPWSTR, int, void* sandbox,
         break;
       }
       if (msg.message == FlutterWindow::kNewWindow) {
+        const std::unique_ptr<std::string> address(
+            reinterpret_cast<std::string*>(msg.lParam));
+        const bool private_window = msg.wParam != 0;
         auto browser_project = project;
-        browser_project.set_dart_entrypoint_arguments({"--browser-window"});
-        auto secondary = std::make_unique<FlutterWindow>(browser_project);
+        std::vector<std::string> arguments{"--browser-window"};
+        if (private_window) arguments.emplace_back("--private-window");
+        if (address) {
+          arguments.emplace_back("--open-url");
+          arguments.push_back(*address);
+        }
+        browser_project.set_dart_entrypoint_arguments(std::move(arguments));
+        auto secondary = std::make_unique<FlutterWindow>(browser_project, false,
+                                                         private_window);
         const auto offset = 32u + static_cast<unsigned>(secondary_windows.size() % 8) * 24u;
-        if (secondary->Create(kWindowTitle, {offset, offset}, size)) {
+        if (secondary->Create(private_window ? L"\u8F7B - \u9690\u8EAB\u7A97\u53E3" : kWindowTitle,
+                              {offset, offset}, size)) {
           secondary_windows.push_back(std::move(secondary));
         }
         continue;

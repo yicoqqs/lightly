@@ -1,13 +1,12 @@
 ﻿param(
-    [ValidatePattern('^clear-download-[a-z0-9.-]+$')]
-    [string]$StageName = 'clear-download-0.4.3-cef-windows',
+    [ValidatePattern('^(?:lightly|clear-download)-[a-z0-9.-]+$')]
+    [string]$StageName = 'lightly-0.4.3-cef-windows',
     [switch]$UseLocalBuild
 )
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent
-$buildVersion = & (Join-Path $PSScriptRoot 'windows-build-version.ps1')
-$release = Join-Path $projectRoot $(if ($UseLocalBuild) { "build/windows/$buildVersion" } else { 'build/windows/x64/runner/Release' })
+$release = Join-Path $projectRoot $(if ($UseLocalBuild) { 'build/windows/local-run' } else { 'build/windows/x64/runner/Release' })
 $cargo = Join-Path $projectRoot '.tools/cargo-home/bin/cargo.exe'
 $rustManifest = Join-Path $projectRoot 'rust-http-engine/Cargo.toml'
 $rustBinary = if ($UseLocalBuild) {
@@ -16,7 +15,7 @@ $rustBinary = if ($UseLocalBuild) {
     Join-Path $projectRoot 'rust-http-engine/target/release/clear_http_engine.exe'
 }
 $package = Join-Path (Join-Path $projectRoot 'dist') $StageName
-foreach ($file in 'clear_download.exe', 'clear_download.dll', 'clear_download_cleanup.exe', 'flutter_windows.dll', 'data/app.so', 'data/icudtl.dat', 'libcef.dll', 'icudtl.dat', 'resources.pak', 'locales/en-US.pak', 'CEF-LICENSE.txt', 'CEF-CREDITS.html') {
+foreach ($file in 'lightly.exe', 'lightly.dll', 'lightly_cleanup.exe', 'flutter_windows.dll', 'data/app.so', 'data/icudtl.dat', 'libcef.dll', 'icudtl.dat', 'resources.pak', 'locales/en-US.pak', 'CEF-LICENSE.txt', 'CEF-CREDITS.html') {
     if (!(Test-Path -LiteralPath (Join-Path $release $file))) {
         throw "Missing Windows CEF build output: $file"
     }
@@ -34,15 +33,16 @@ if (Test-Path $package) {
 } else {
     New-Item -ItemType Directory -Force -Path $package | Out-Null
 }
-$legacyGopeedFiles = 'gopeed.exe', 'Gopeed-SOURCE.txt', 'Gopeed-LICENSE.txt'
-foreach ($file in $legacyGopeedFiles) {
+$obsoleteFiles = 'gopeed.exe', 'Gopeed-SOURCE.txt', 'Gopeed-LICENSE.txt',
+    'clear_download.exe', 'clear_download.dll', 'clear_download_cleanup.exe'
+foreach ($file in $obsoleteFiles) {
     $staleFile = Join-Path $package $file
     if (Test-Path -LiteralPath $staleFile -PathType Leaf) {
         Remove-Item -LiteralPath $staleFile
     }
 }
 $releaseFiles = Get-ChildItem -LiteralPath $release -Force | Where-Object {
-    $_.Name -notin $legacyGopeedFiles -and
+    $_.Name -notin $obsoleteFiles -and
     $_.Name -notin 'webview2-runtime', 'amule',
         'ffmpeg.exe', 'FFmpeg-LICENSE.txt', 'FFmpeg-SOURCE.txt', 'set_bootstrap_icon.exe', 'windows_cleanup_test.exe' -and
         $_.Name -notlike '*.previous-*' -and $_.Name -notlike '*.pdb'

@@ -2,7 +2,7 @@
 
 交互卸载在开始前显示「同时删除此设备的用户数据（不可恢复）」复选框，默认未勾选。取消不会执行清理。静默卸载默认保留数据；升级安装不会调用清理工具。
 
-勾选后，在卸载程序文件之前运行独立的 `clear_download_cleanup.exe --purge-user-data`。它只依赖 Windows 系统 DLL，使用当前用户的 Known Folder 定位 `%LOCALAPPDATA%/ClearDownload`，不接受任意清理路径，也不会连接云端。
+勾选后，在卸载程序文件之前运行独立的 `lightly_cleanup.exe --purge-user-data`。它只依赖 Windows 系统 DLL，使用当前用户的 Known Folder 定位 `%LOCALAPPDATA%/ClearDownload`，不接受任意清理路径，也不会连接云端。
 
 清理范围：
 

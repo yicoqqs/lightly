@@ -51,7 +51,7 @@ target_compile_options(clear_video_player PRIVATE /W4 /WX /wd4191 /utf-8 /EHsc)
 set_property(TARGET clear_video_player PROPERTY
   MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 target_link_libraries(clear_video_player PRIVATE user32 gdi32 comctl32 dwmapi)
-add_dependencies(clear_download_runtime clear_video_player)
+add_dependencies(${BINARY_NAME}_runtime clear_video_player)
 install(TARGETS clear_video_player RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
   COMPONENT Runtime)
 
@@ -75,14 +75,14 @@ if(EXISTS "${LIBMPV_RUNTIME}")
 endif()
 
 # Uninstall cleanup must work without Flutter/CEF or a separately installed CRT.
-add_executable(clear_download_cleanup WIN32 cleanup_main.cpp uninstall_cleanup.cpp)
-target_compile_features(clear_download_cleanup PRIVATE cxx_std_17)
-target_compile_options(clear_download_cleanup PRIVATE /W4 /WX /utf-8 /EHsc)
-target_compile_definitions(clear_download_cleanup PRIVATE UNICODE _UNICODE NOMINMAX)
-set_property(TARGET clear_download_cleanup PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-target_link_libraries(clear_download_cleanup PRIVATE shell32 ole32 advapi32)
-add_dependencies(clear_download_runtime clear_download_cleanup)
-install(TARGETS clear_download_cleanup RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}" COMPONENT Runtime)
+add_executable(lightly_cleanup WIN32 cleanup_main.cpp uninstall_cleanup.cpp)
+target_compile_features(lightly_cleanup PRIVATE cxx_std_17)
+target_compile_options(lightly_cleanup PRIVATE /W4 /WX /utf-8 /EHsc)
+target_compile_definitions(lightly_cleanup PRIVATE UNICODE _UNICODE NOMINMAX)
+set_property(TARGET lightly_cleanup PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+target_link_libraries(lightly_cleanup PRIVATE shell32 ole32 advapi32)
+add_dependencies(${BINARY_NAME}_runtime lightly_cleanup)
+install(TARGETS lightly_cleanup RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}" COMPONENT Runtime)
 
 add_executable(windows_cleanup_test EXCLUDE_FROM_ALL ../../test/windows_cleanup_test.cpp uninstall_cleanup.cpp)
 target_compile_features(windows_cleanup_test PRIVATE cxx_std_17)

@@ -29,10 +29,12 @@ bool IsCefInitialized();
 void PrepareBrowserProfile();
 void ShutdownCef();
 CefRefPtr<CefRequestContext> BrowserContext(bool persistent);
+CefRefPtr<CefFrame> GetLiveBrowserMainFrame(const CefRefPtr<CefBrowser>& browser);
 
 using NavigationFilter = std::function<bool(const CefString&)>;
 using BrowserMessage = std::function<void(std::string)>;
 using BrowserDownload = std::function<void(std::string, std::string)>;
+using BrowserOpenLink = std::function<void(const CefString&, cef_window_open_disposition_t)>;
 using BrowserCastCommand = std::function<void(
     std::string frame_id, std::string page_url, std::string command)>;
 using DevToolsPopup = std::function<void(CefWindowInfo&, CefRefPtr<CefClient>&,
@@ -59,7 +61,10 @@ bool OpenCefTabAsync(
     std::function<void(CefRefPtr<CefBrowser>)> on_created,
     std::function<void(double)> on_first_paint,
     std::function<void(CefRefPtr<CefBrowser>, bool)> on_audio_changed,
-    std::function<void(const CefString&)> on_view_source);
+    std::function<void(const CefString&)> on_view_source,
+    std::function<void(CefRefPtr<CefBrowser>, bool)> on_fullscreen,
+    BrowserOpenLink on_open_link,
+    std::function<void(int)> on_closed);
 void ClearCefSiteStorage(HWND parent, CefRefPtr<CefRequestContext> context,
                          std::string origin, std::function<void(bool)> done);
 void ResizeCefBrowser(HWND parent, CefRefPtr<CefBrowser> browser);

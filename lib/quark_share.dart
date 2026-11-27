@@ -27,6 +27,7 @@ class QuarkShareEntry {
     required this.isDirectory,
     required this.size,
     required this.token,
+    this.parentId = '0',
   });
 
   final String id;
@@ -34,11 +35,21 @@ class QuarkShareEntry {
   final bool isDirectory;
   final int size;
   final String token;
+  final String parentId;
 }
 
 typedef QuarkQuota = ({int used, int total});
 
-class QuarkShareClient {
+abstract interface class SharePreviewClient {
+  Future<QuarkShareSession> open(CloudShare share, {String? passcode});
+  Future<List<QuarkShareEntry>> list(
+    QuarkShareSession session, {
+    String directory = '0',
+  });
+  void close();
+}
+
+class QuarkShareClient implements SharePreviewClient {
   QuarkShareClient({Uri? endpoint, this.cookie})
     : _endpoint = endpoint ?? Uri.https('drive-pc.quark.cn');
 
@@ -47,6 +58,7 @@ class QuarkShareClient {
   final String? cookie;
   final _http = HttpClient()..connectionTimeout = _timeout;
 
+  @override
   void close() => _http.close(force: true);
 
   Future<QuarkQuota> quota() async {
@@ -81,6 +93,7 @@ class QuarkShareClient {
     return nickname.trim();
   }
 
+  @override
   Future<QuarkShareSession> open(CloudShare share, {String? passcode}) async {
     if (share.platform != CloudPlatform.quark) {
       throw ArgumentError('分享链接必须来自夸克网盘');
@@ -101,6 +114,7 @@ class QuarkShareClient {
     return QuarkShareSession(share.id, token, title is String ? title : '');
   }
 
+  @override
   Future<List<QuarkShareEntry>> list(
     QuarkShareSession session, {
     String directory = '0',

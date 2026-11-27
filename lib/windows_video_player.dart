@@ -4,7 +4,10 @@ import 'dart:ffi' hide Size;
 import 'dart:io';
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderAbstractViewport;
+import 'package:flutter/services.dart';
 
 typedef _OpenNative = Int32 Function(Pointer<Utf8>, Pointer<Utf8>);
 typedef _OpenDart = int Function(Pointer<Utf8>, Pointer<Utf8>);
@@ -25,12 +28,48 @@ typedef VideoTrackPreference = ({
   int? subtitle,
   String? externalSubtitle,
 });
+typedef VideoPlaybackHistory = ({
+  int Function() resumePosition,
+  VideoTrackPreference? Function() savedTracks,
+  ValueChanged<int> onProgress,
+  ValueChanged<VideoTrackPreference> onTracks,
+});
+
+abstract interface class DesktopVideoTab {
+  String get media;
+  String get title;
+  int get fullscreenFlags;
+  int get speedIndex;
+  Duration? get currentPosition;
+  Map<String, dynamic>? get timelineData;
+  bool get isPlaying;
+  set reportPlaybackProgress(bool enabled);
+
+  void place(Rect bounds, {int clipBottom = 0, Rect popup = Rect.zero, bool? fullscreen});
+  void hide();
+  void exitFullscreen();
+  void toggleFullscreen();
+  void selectSpeed(int index);
+  String? trackSnapshot();
+  String? timelineSnapshot();
+  void setPaused(bool paused);
+  void seekTo(double seconds);
+  void selectTrack({required bool subtitle, required int id});
+  void addSubtitle(String path);
+  void setVolume(int level);
+  void toggleMute();
+  void adjustVolume({required bool louder});
+  void togglePause();
+  void skip({required bool forward});
+  void saveProgress();
+  void dispose();
+}
 typedef _PositionNative = Int64 Function(Int32);
 typedef _PositionDart = int Function(int);
 
 typedef _BoundsNative =
-    Void Function(Int32, Int32, Int32, Int32, Int32, Int32, Int32);
-typedef _BoundsDart = void Function(int, int, int, int, int, int, int);
+    Void Function(Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32);
+typedef _BoundsDart = void Function(int, int, int, int, int, int, int, int, int, int, int);
 typedef _CloseNative = Void Function(Int32);
 typedef _CloseDart = void Function(int);
 typedef _KeyNative = Void Function(Int32, Int32);
@@ -88,7 +127,7 @@ class WindowsVideoPlayer {
       'clear_video_tab_position',
     );
     final bounds = library.lookupFunction<_BoundsNative, _BoundsDart>(
-      'clear_video_tab_geometry_for_mode',
+      'clear_video_tab_geometry_with_popup',
     );
     final close = library.lookupFunction<_CloseNative, _CloseDart>(
       'clear_video_close_tab',
@@ -116,6 +155,7 @@ class WindowsVideoPlayer {
     if (id <= 0) _throwError(-id);
     return WindowsVideoTab._(
       id,
+      media,
       title,
       bounds,
       close,
@@ -139,6 +179,7 @@ class WindowsVideoPlayer {
       ),
       library.lookupFunction<_SeekNative, _SeekDart>('clear_video_seek_tab'),
       library.lookupFunction<_KeyNative, _KeyDart>('clear_video_tab_volume'),
+      library.lookupFunction<_KeyNative, _KeyDart>('clear_video_tab_set_paused'),
       library.lookupFunction<_ReadSpeedNative, _ReadSpeedDart>(
         'clear_video_tab_fullscreen',
       ),
@@ -169,9 +210,10 @@ class WindowsVideoPlayer {
   }
 }
 
-class WindowsVideoTab {
+class WindowsVideoTab implements DesktopVideoTab {
   WindowsVideoTab._(
     this._id,
+    this.media,
     this.title,
     this._bounds,
     this._close,
@@ -187,6 +229,7 @@ class WindowsVideoTab {
     this._readTimeline,
     this._seek,
     this._setVolume,
+    this._setPaused,
     this._fullscreenFlags,
   ) {
     _progressTimer = Timer.periodic(
@@ -198,6 +241,9 @@ class WindowsVideoTab {
   static const speedLabels = ['0.75×', '1×', '1.25×', '1.5×', '2×'];
 
   final int _id;
+  @override
+  final String media;
+  @override
   final String title;
   final _BoundsDart _bounds;
   final _CloseDart _close;
@@ -213,24 +259,36 @@ class WindowsVideoTab {
   final _TracksDart _readTimeline;
   final _SeekDart _seek;
   final _KeyDart _setVolume;
+  final _KeyDart _setPaused;
   final _ReadSpeedDart _fullscreenFlags;
   late final Timer _progressTimer;
+  @override
+  bool reportPlaybackProgress = true;
   int _lastSavedPosition = -1;
   VideoTrackPreference? _lastSavedTracks;
   Rect _lastBounds = Rect.zero;
   int _lastClipBottom = 0;
+  Rect _lastPopup = Rect.zero;
   bool? _lastFullscreenMode;
   bool _disposed = false;
 
-  void place(Rect bounds, {int clipBottom = 0, bool? fullscreen}) {
+  @override
+  void place(
+    Rect bounds, {
+    int clipBottom = 0,
+    Rect popup = Rect.zero,
+    bool? fullscreen,
+  }) {
     if (_disposed ||
         (bounds == _lastBounds &&
             clipBottom == _lastClipBottom &&
+            popup == _lastPopup &&
             fullscreen == _lastFullscreenMode)) {
       return;
     }
     _lastBounds = bounds;
     _lastClipBottom = clipBottom;
+    _lastPopup = popup;
     _lastFullscreenMode = fullscreen;
     _bounds(
       _id,
@@ -240,31 +298,62 @@ class WindowsVideoTab {
       bounds.height.round(),
       clipBottom,
       fullscreen == null ? -1 : (fullscreen ? 1 : 0),
+      popup.left.floor(),
+      popup.top.floor(),
+      popup.right.ceil(),
+      popup.bottom.ceil(),
     );
   }
 
+  @override
   void hide() => place(Rect.zero);
 
+  @override
   int get fullscreenFlags => _disposed ? 0 : _fullscreenFlags(_id);
 
+  @override
   void exitFullscreen() {
     if (!_disposed) _key(_id, 0x1b);
   }
 
+  @override
   void toggleFullscreen() {
     if (!_disposed) _key(_id, 0x7a);
   }
 
+  @override
   int get speedIndex => _disposed ? 1 : _readSpeed(_id);
 
+  @override
   void selectSpeed(int index) {
     if (!_disposed) _setSpeed(_id, index);
   }
 
+  @override
   String? trackSnapshot() => _readSnapshot(_readTracks);
 
+  @override
   String? timelineSnapshot() => _readSnapshot(_readTimeline);
 
+  @override
+  Duration? get currentPosition {
+    final milliseconds = _disposed ? -1 : _readPosition(_id);
+    return milliseconds < 0 ? null : Duration(milliseconds: milliseconds);
+  }
+
+  @override
+  Map<String, dynamic>? get timelineData =>
+      jsonDecode(timelineSnapshot() ?? 'null') as Map<String, dynamic>?;
+
+  @override
+  bool get isPlaying => timelineData?['paused'] == false;
+
+  @override
+  void setPaused(bool paused) {
+    if (!_disposed) _setPaused(_id, paused ? 1 : 0);
+  }
+
+  @override
   void seekTo(double seconds) {
     if (!_disposed) _seek(_id, (seconds * 1000).round());
   }
@@ -292,36 +381,48 @@ class WindowsVideoTab {
     return null;
   }
 
+  @override
   void selectTrack({required bool subtitle, required int id}) {
     if (!_disposed) _selectTrack(_id, subtitle ? 1 : 0, id);
   }
 
+  @override
   void addSubtitle(String path) {
     if (!_disposed) {
       using((arena) => _addSubtitle(_id, path.toNativeUtf8(allocator: arena)));
     }
   }
 
+  @override
   void setVolume(int level) {
     if (!_disposed) _setVolume(_id, level.clamp(0, 100));
   }
 
+  @override
   void toggleMute() {
     if (!_disposed) _setVolume(_id, -1);
   }
 
+  @override
+  void adjustVolume({required bool louder}) {
+    if (!_disposed) _key(_id, louder ? 0x26 : 0x28);
+  }
+
+  @override
   void togglePause() {
     if (!_disposed) _key(_id, 0x20);
   }
 
+  @override
   void skip({required bool forward}) {
     if (!_disposed) _key(_id, forward ? 0x27 : 0x25);
   }
 
+  @override
   void saveProgress() {
     if (_disposed) return;
     final position = _readPosition(_id);
-    if (position >= 0 && position != _lastSavedPosition) {
+    if (reportPlaybackProgress && position >= 0 && position != _lastSavedPosition) {
       _lastSavedPosition = position;
       _onProgress(position);
     }
@@ -352,6 +453,7 @@ class WindowsVideoTab {
     }
   }
 
+  @override
   void dispose() {
     if (_disposed) return;
     _progressTimer.cancel();
@@ -367,13 +469,23 @@ class WindowsVideoSurface extends StatefulWidget {
     required this.tab,
     required this.visible,
     this.overlay,
+    this.overlayVisible = true,
+    this.popup,
+    this.playlist,
+    this.popupRight = 8,
     this.fullscreen = false,
+    this.onFullscreenDockProximity,
   });
 
-  final WindowsVideoTab tab;
+  final DesktopVideoTab tab;
   final bool visible;
   final Widget? overlay;
+  final bool overlayVisible;
+  final Widget? popup;
+  final Widget? playlist;
+  final double popupRight;
   final bool fullscreen;
+  final ValueChanged<bool>? onFullscreenDockProximity;
 
   @override
   State<WindowsVideoSurface> createState() => _WindowsVideoSurfaceState();
@@ -381,7 +493,19 @@ class WindowsVideoSurface extends StatefulWidget {
 
 class _WindowsVideoSurfaceState extends State<WindowsVideoSurface> {
   final _overlayKey = GlobalKey();
+  final _popupKey = GlobalKey();
+  Widget? _leavingPlaylist;
   bool _geometryScheduled = false;
+
+  @override
+  void didUpdateWidget(covariant WindowsVideoSurface oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.playlist != null || widget.popup != null || !widget.visible) {
+      _leavingPlaylist = null;
+    } else if (oldWidget.playlist != null) {
+      _leavingPlaylist = oldWidget.playlist;
+    }
+  }
 
   void _reportGeometry() {
     if (_geometryScheduled) return;
@@ -397,10 +521,9 @@ class _WindowsVideoSurfaceState extends State<WindowsVideoSurface> {
       if (surface is! RenderBox || !surface.hasSize) return;
       final scale = MediaQuery.devicePixelRatioOf(context);
       final origin = surface.localToGlobal(Offset.zero);
-      final overlay = _overlayKey.currentContext?.findRenderObject();
-      final clip = overlay is RenderBox && overlay.hasSize
-          ? (overlay.size.height * scale).ceil()
-          : 0;
+      final viewport = Offset.zero & surface.size;
+      final overlay = _visibleBounds(_overlayKey, origin, viewport);
+      final popup = _visibleBounds(_popupKey, origin, viewport);
       widget.tab.place(
         Rect.fromLTWH(
           origin.dx * scale,
@@ -408,42 +531,252 @@ class _WindowsVideoSurfaceState extends State<WindowsVideoSurface> {
           surface.size.width * scale,
           surface.size.height * scale,
         ),
-        clipBottom: clip,
+        clipBottom: (overlay.height * scale).ceil(),
+        popup: Rect.fromLTRB(
+          popup.left * scale,
+          popup.top * scale,
+          popup.right * scale,
+          popup.bottom * scale,
+        ),
         fullscreen: widget.fullscreen,
       );
     });
   }
 
+  Rect _visibleBounds(GlobalKey key, Offset origin, Rect viewport) {
+    final box = key.currentContext?.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return Rect.zero;
+    final bounds = (box.localToGlobal(Offset.zero) - origin) & box.size;
+    final visible = bounds.intersect(viewport);
+    return visible.isEmpty ? Rect.zero : visible;
+  }
+
+  Widget _drawerContent({
+    required bool open,
+    required Widget child,
+  }) => IgnorePointer(
+    ignoring: !open,
+    child: ExcludeFocus(
+      excluding: !open,
+      child: ExcludeSemantics(excluding: !open, child: child),
+    ),
+  );
+
+  Widget _trackPopup(Widget popup) =>
+      SizeChangedLayoutNotifier(key: _popupKey, child: popup);
+
+  Widget _buildPopup(Duration duration) {
+    final menu = widget.popup;
+    final playlist = widget.playlist ?? _leavingPlaylist;
+    final open = widget.playlist != null;
+    return Align(
+      alignment: Alignment.bottomRight,
+      child: menu != null
+          ? Padding(
+              padding: EdgeInsets.only(right: widget.popupRight),
+              child: _trackPopup(menu),
+            )
+          : TweenAnimationBuilder<double>(
+              tween: Tween(begin: 0, end: open ? 1 : 0),
+              duration: duration,
+              curve: Curves.easeInOutCubic,
+              onEnd: () {
+                final leaving = _leavingPlaylist;
+                if (leaving == null) return;
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted && identical(leaving, _leavingPlaylist)) {
+                    setState(() => _leavingPlaylist = null);
+                  }
+                });
+              },
+              child: playlist == null
+                  ? null
+                  : _trackPopup(
+                      SizedBox(height: double.infinity, child: playlist),
+                    ),
+              builder: (context, value, child) {
+                if (child == null) return const SizedBox.shrink();
+                _reportGeometry();
+                return FractionalTranslation(
+                  translation: Offset(1 - value, 0),
+                  child: _drawerContent(open: open, child: child),
+                );
+              },
+            ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     MediaQuery.devicePixelRatioOf(context);
+    final duration = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 220);
     return LayoutBuilder(
       builder: (context, constraints) {
         _reportGeometry();
-        return Stack(
-          fit: StackFit.expand,
-          children: [
-            const ColoredBox(color: Color(0xff000000)),
-            if (widget.overlay case final overlay?)
-              Positioned(
-                left: 0,
-                right: 0,
-                bottom: 0,
+        final surface = ClipRect(
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              GestureDetector(
+                supportedDevices: const {PointerDeviceKind.mouse},
+                behavior: HitTestBehavior.opaque,
+                onTap: widget.visible ? widget.tab.togglePause : null,
+                onDoubleTap: widget.visible ? widget.tab.toggleFullscreen : null,
+                child: const ColoredBox(color: Colors.black),
+              ),
+              Positioned.fill(
                 child: NotificationListener<SizeChangedLayoutNotification>(
                   onNotification: (_) {
                     _reportGeometry();
                     return false;
                   },
-                  child: SizeChangedLayoutNotifier(
-                    key: _overlayKey,
-                    child: overlay,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(child: _buildPopup(duration)),
+                      if (widget.overlay case final overlay?)
+                        TweenAnimationBuilder<double>(
+                          tween: Tween(end: widget.overlayVisible ? 1 : 0),
+                          duration: duration,
+                          curve: Curves.easeInOutCubic,
+                          child: SizedBox(
+                            width: double.infinity,
+                            child: overlay,
+                          ),
+                          builder: (context, value, child) {
+                            _reportGeometry();
+                            return SizeChangedLayoutNotifier(
+                              key: _overlayKey,
+                              child: Align(
+                                alignment: Alignment.topCenter,
+                                heightFactor: value,
+                                child: _drawerContent(
+                                  open: widget.overlayVisible,
+                                  child: child!,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                    ],
                   ),
                 ),
               ),
-          ],
+            ],
+          ),
+        );
+        final updateDock = widget.onFullscreenDockProximity;
+        if (updateDock == null) return surface;
+        return MouseRegion(
+          onEnter: (event) => updateDock(
+            event.localPosition.dy >= constraints.maxHeight - 12,
+          ),
+          onHover: (event) {
+            final overlay = _overlayKey.currentContext?.findRenderObject();
+            final height = overlay is RenderBox && overlay.hasSize
+                ? overlay.size.height
+                : 0.0;
+            updateDock(event.localPosition.dy >= constraints.maxHeight - height - 12);
+          },
+          onExit: (_) => updateDock(false),
+          child: surface,
         );
       },
     );
+  }
+}
+
+class VideoMenuOption extends StatelessWidget {
+  const VideoMenuOption({
+    super.key,
+    required this.label,
+    required this.onTap,
+    this.selected = false,
+    this.icon,
+    this.onOpenFolder,
+  });
+
+  final String label;
+  final VoidCallback? onTap;
+  final bool selected;
+  final IconData? icon;
+  final VoidCallback? onOpenFolder;
+
+  Future<void> _showFolderMenu(BuildContext context, Offset position) async {
+    final ancestor = RenderAbstractViewport.maybeOf(context.findRenderObject());
+    final viewport = switch (ancestor) {
+      final RenderBox box => box,
+      _ => null,
+    };
+    final overlay = Navigator.of(context).overlay?.context.findRenderObject();
+    if (viewport == null || overlay is! RenderBox) return;
+
+    // The native video window covers Flutter outside the playlist viewport.
+    final origin = overlay.globalToLocal(viewport.localToGlobal(Offset.zero));
+    final area = (origin & viewport.size).intersect(
+      (Offset.zero & overlay.size).deflate(8),
+    );
+    const width = 204.0;
+    const height = 40.0;
+    if (area.width < width || area.height < height) return;
+    final anchor = overlay.globalToLocal(position);
+    final menu = Rect.fromLTWH(
+      anchor.dx.clamp(area.left, area.right - width),
+      anchor.dy.clamp(area.top, area.bottom - height),
+      width,
+      0,
+    );
+    final open = await showMenu<bool>(
+      context: context,
+      position: RelativeRect.fromSize(menu, overlay.size),
+      constraints: const BoxConstraints.tightFor(width: width),
+      menuPadding: EdgeInsets.zero,
+      color: Theme.of(context).colorScheme.surfaceContainerHigh,
+      items: const [
+        PopupMenuItem(
+          value: true,
+          height: height,
+          child: Row(
+            children: [
+              Icon(Icons.folder_open_outlined, size: 18),
+              SizedBox(width: 10),
+              Text('打开所在文件夹'),
+            ],
+          ),
+        ),
+      ],
+    );
+    if (open == true && context.mounted) onOpenFolder?.call();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final tile = Tooltip(
+      message: label,
+      child: ListTile(
+        dense: true,
+        minTileHeight: 34,
+        visualDensity: VisualDensity.compact,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+        leading: icon == null ? null : Icon(icon, size: 17),
+        title: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+        trailing: selected ? const Icon(Icons.check, size: 17) : null,
+        selected: selected,
+        selectedColor: colors.onPrimaryContainer,
+        selectedTileColor: colors.primaryContainer,
+        onTap: onTap,
+      ),
+    );
+    return onOpenFolder == null
+        ? tile
+        : GestureDetector(
+            onSecondaryTapUp: (details) =>
+                unawaited(_showFolderMenu(context, details.globalPosition)),
+            child: tile,
+          );
   }
 }
 
@@ -452,10 +785,12 @@ class WindowsVideoTrackPanel extends StatefulWidget {
     super.key,
     required this.tab,
     required this.subtitles,
+    required this.onSelected,
   });
 
-  final WindowsVideoTab tab;
+  final DesktopVideoTab tab;
   final bool subtitles;
+  final VoidCallback onSelected;
 
   @override
   State<WindowsVideoTrackPanel> createState() => _WindowsVideoTrackPanelState();
@@ -485,6 +820,12 @@ class _WindowsVideoTrackPanelState extends State<WindowsVideoTrackPanel> {
   Future<void> _chooseSubtitle() async {
     setState(() => _choosing = true);
     try {
+      if (Platform.isLinux) {
+        final path = await const MethodChannel('clear_download/linux_files')
+            .invokeMethod<String>('subtitle');
+        if (mounted && path != null) widget.tab.addSubtitle(path);
+        return;
+      }
       const script = r"""
 Add-Type -AssemblyName System.Windows.Forms
 $dialog = New-Object System.Windows.Forms.OpenFileDialog
@@ -524,57 +865,54 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     return language.isEmpty ? name : '$name · $language';
   }
 
+  void _select(int id) {
+    widget.tab.selectTrack(subtitle: widget.subtitles, id: id);
+    widget.onSelected();
+  }
+
   @override
   Widget build(BuildContext context) {
     final data = jsonDecode(_snapshot ?? 'null') as Map<String, dynamic>?;
     if (data == null) {
       return const Padding(
-        padding: EdgeInsets.fromLTRB(12, 0, 12, 8),
-        child: Text('正在读取媒体轨道…', textAlign: TextAlign.right),
+        padding: EdgeInsets.all(12),
+        child: Text('正在读取媒体轨道…'),
       );
     }
     final tracks = (data['tracks'] as List<dynamic>)
         .cast<Map<String, dynamic>>()
         .where((track) => track['type'] == (widget.subtitles ? 'sub' : 'audio'))
         .toList();
-    return ConstrainedBox(
-      constraints: const BoxConstraints(maxHeight: 144),
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-        child: Wrap(
-          alignment: WrapAlignment.end,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: 8,
-          runSpacing: 4,
-          children: [
-            if (widget.subtitles)
-              ChoiceChip(
-                label: const Text('关闭字幕'),
-                selected: !tracks.any((track) => track['selected'] == true),
-                onSelected: (_) =>
-                    widget.tab.selectTrack(subtitle: true, id: 0),
-              ),
-            for (final track in tracks)
-              ChoiceChip(
-                label: Text(_label(track), overflow: TextOverflow.ellipsis),
-                selected: track['selected'] == true,
-                onSelected: (_) => widget.tab.selectTrack(
-                  subtitle: widget.subtitles,
-                  id: track['id'] as int,
-                ),
-              ),
-            if (widget.subtitles)
-              TextButton.icon(
-                onPressed: _choosing ? null : _chooseSubtitle,
-                icon: const Icon(Icons.file_open_outlined),
-                label: const Text('加载字幕文件'),
-              ),
-            if (widget.subtitles && data['subtitleError'] == true)
-              const Text('无法加载所选字幕'),
-            if (!widget.subtitles && tracks.isEmpty) const Text('暂无可选音轨'),
-          ],
-        ),
-      ),
+    return ListView(
+      shrinkWrap: true,
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      children: [
+        if (widget.subtitles)
+          VideoMenuOption(
+            label: '关闭字幕',
+            selected: !tracks.any((track) => track['selected'] == true),
+            onTap: () => _select(0),
+          ),
+        for (final track in tracks)
+          VideoMenuOption(
+            label: _label(track),
+            selected: track['selected'] == true,
+            onTap: () => _select(track['id'] as int),
+          ),
+        if (widget.subtitles)
+          VideoMenuOption(
+            label: '加载字幕文件',
+            icon: Icons.file_open_outlined,
+            onTap: _choosing ? null : _chooseSubtitle,
+          ),
+        if (widget.subtitles && data['subtitleError'] == true)
+          const Padding(
+            padding: EdgeInsets.all(12),
+            child: Text('无法加载所选字幕'),
+          ),
+        if (!widget.subtitles && tracks.isEmpty)
+          const Padding(padding: EdgeInsets.all(12), child: Text('暂无可选音轨')),
+      ],
     );
   }
 }
@@ -586,12 +924,18 @@ class WindowsVideoTimeline extends StatefulWidget {
     required this.onRetry,
     required this.canStartOver,
     required this.actions,
+    this.showEpisodeControls = false,
+    this.onPrevious,
+    this.onNext,
   });
 
-  final WindowsVideoTab tab;
+  final DesktopVideoTab tab;
   final Future<void> Function(bool startOver)? onRetry;
   final bool canStartOver;
   final Widget actions;
+  final bool showEpisodeControls;
+  final VoidCallback? onPrevious;
+  final VoidCallback? onNext;
 
   @override
   State<WindowsVideoTimeline> createState() => _WindowsVideoTimelineState();
@@ -600,7 +944,10 @@ class WindowsVideoTimeline extends StatefulWidget {
 class _WindowsVideoTimelineState extends State<WindowsVideoTimeline> {
   late final Timer _timer;
   String? _snapshot;
+  Map<String, dynamic>? _timeline;
   double? _dragPosition;
+  ({double position, int? revision})? _requestedSeek;
+  Timer? _seekConfirmation;
   double? _hoverFraction;
   double? _volumeDrag;
   bool _retrying = false;
@@ -608,16 +955,32 @@ class _WindowsVideoTimelineState extends State<WindowsVideoTimeline> {
   @override
   void initState() {
     super.initState();
-    _snapshot = widget.tab.timelineSnapshot();
+    _readTimeline(widget.tab.timelineSnapshot());
     _timer = Timer.periodic(const Duration(milliseconds: 300), (_) {
       final next = widget.tab.timelineSnapshot();
-      if (_snapshot != next) setState(() => _snapshot = next);
+      if (_snapshot != next) setState(() => _readTimeline(next));
     });
+  }
+
+  void _readTimeline(String? snapshot) {
+    _snapshot = snapshot;
+    _timeline = jsonDecode(snapshot ?? 'null') as Map<String, dynamic>?;
+    if (_requestedSeek case final request?) {
+      final acknowledgedTarget = _timeline?['seekTarget'];
+      if (_timeline?['duration'] == null ||
+          (_timeline?['seekRevision'] != request.revision &&
+              acknowledgedTarget is num &&
+              (acknowledgedTarget - request.position).abs() < 0.01)) {
+        _seekConfirmation?.cancel();
+        _requestedSeek = null;
+      }
+    }
   }
 
   @override
   void dispose() {
     _timer.cancel();
+    _seekConfirmation?.cancel();
     super.dispose();
   }
 
@@ -668,85 +1031,129 @@ class _WindowsVideoTimelineState extends State<WindowsVideoTimeline> {
 
   String _time(double position) {
     final seconds = position.toInt();
-    final minutes = (seconds ~/ 60).toString().padLeft(2, '0');
+    final hours = seconds ~/ 3600;
+    final minutes = ((seconds ~/ 60) % 60).toString().padLeft(2, '0');
     final remainder = (seconds % 60).toString().padLeft(2, '0');
-    return '$minutes:$remainder';
+    return hours == 0 ? '$minutes:$remainder' : '$hours:$minutes:$remainder';
   }
+
+  List<Widget> _playbackButtons({bool? paused}) => [
+    if (widget.showEpisodeControls)
+      IconButton(
+        tooltip: '上一集',
+        onPressed: widget.onPrevious,
+        icon: const Icon(Icons.skip_previous_rounded),
+      ),
+    if (paused != null)
+      IconButton(
+        tooltip: paused ? '播放（空格）' : '暂停（空格）',
+        onPressed: widget.tab.togglePause,
+        icon: Icon(paused ? Icons.play_arrow_rounded : Icons.pause_rounded),
+      ),
+    if (widget.showEpisodeControls)
+      IconButton(
+        tooltip: '下一集',
+        onPressed: widget.onNext,
+        icon: const Icon(Icons.skip_next_rounded),
+      ),
+  ];
 
   @override
   Widget build(BuildContext context) {
-    final data = jsonDecode(_snapshot ?? 'null') as Map<String, dynamic>?;
+    final data = _timeline;
     if (data == null || data['duration'] == null) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           _playbackMessage(data),
-          Align(alignment: Alignment.centerRight, child: widget.actions),
+          Wrap(
+            alignment: widget.showEpisodeControls
+                ? WrapAlignment.spaceBetween
+                : WrapAlignment.end,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (widget.showEpisodeControls)
+                Row(mainAxisSize: MainAxisSize.min, children: _playbackButtons()),
+              widget.actions,
+            ],
+          ),
         ],
       );
     }
     final duration = (data['duration'] as num).toDouble();
-    final position = (_dragPosition ?? (data['position'] as num).toDouble())
+    final position = (_dragPosition ??
+            _requestedSeek?.position ??
+            (data['position'] as num).toDouble())
         .clamp(0.0, duration);
     final colors = Theme.of(context).colorScheme;
     final ranges = (data['ranges'] as List<dynamic>).cast<List<dynamic>>();
     final paused = data['paused'] == true;
     final muted = data['muted'] == true;
     final volume = _volumeDrag ?? (data['volume'] as num? ?? 100).toDouble();
-    final status = switch (data['phase']) {
+    final status = switch (_requestedSeek != null ? 'seeking' : data['phase']) {
       'fetching' => '正在获取视频数据…',
       'buffering' => '缓冲中…',
       'seeking' => '正在跳转…',
+      'seek-failed' => '跳转未完成，可重试',
       _ => '',
     };
-    final hoverTime = _hoverFraction;
+    final previewTime = _dragPosition ??
+        (_hoverFraction == null ? null : _hoverFraction! * duration);
     return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 4, 14, 6),
+      padding: const EdgeInsets.fromLTRB(14, 0, 14, 3),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           LayoutBuilder(
             builder: (context, constraints) {
               const inset = 12.0;
+              const labelWidth = 76.0;
               final trackWidth = (constraints.maxWidth - 2 * inset).clamp(
                 1.0,
                 double.infinity,
               );
               return MouseRegion(
-                onHover: (event) => setState(() {
-                  _hoverFraction =
-                      ((event.localPosition.dx - inset) / trackWidth).clamp(
-                        0.0,
-                        1.0,
-                      );
-                }),
-                onExit: (_) => setState(() => _hoverFraction = null),
+                onHover: (event) {
+                  final fraction =
+                      ((event.localPosition.dx - inset) / trackWidth).clamp(0.0, 1.0);
+                  if (_hoverFraction != fraction) {
+                    setState(() => _hoverFraction = fraction);
+                  }
+                },
+                onExit: (_) {
+                  if (_hoverFraction != null) {
+                    setState(() => _hoverFraction = null);
+                  }
+                },
                 child: SizedBox(
-                  height: 38,
+                  height: 30,
                   child: Stack(
                     children: [
-                      if (hoverTime != null)
+                      if (previewTime != null && duration > 0)
                         Positioned(
-                          left: (inset + hoverTime * trackWidth - 28).clamp(
+                          left: (inset + (previewTime / duration) * trackWidth -
+                                  labelWidth / 2).clamp(
                             0.0,
-                            (constraints.maxWidth - 56).clamp(
+                            (constraints.maxWidth - labelWidth).clamp(
                               0.0,
                               double.infinity,
                             ),
                           ),
                           top: 0,
-                          width: 56,
-                          child: Text(
-                            _time(hoverTime * duration),
-                            textAlign: TextAlign.center,
-                            style: Theme.of(context).textTheme.labelSmall,
+                          width: labelWidth,
+                          child: IgnorePointer(
+                            child: Text(
+                              _time(previewTime),
+                              textAlign: TextAlign.center,
+                              style: Theme.of(context).textTheme.labelSmall,
+                            ),
                           ),
                         ),
                       Positioned(
                         left: inset,
                         right: inset,
-                        bottom: 10,
-                        height: 5,
+                        bottom: 8,
+                        height: 4,
                         child: CustomPaint(
                           painter: _BufferedTimelinePainter(
                             ranges,
@@ -759,11 +1166,19 @@ class _WindowsVideoTimelineState extends State<WindowsVideoTimeline> {
                         ),
                       ),
                       Positioned.fill(
-                        top: 12,
+                        top: 10,
                         child: SliderTheme(
                           data: SliderTheme.of(
                             context,
-                          ).copyWith(trackHeight: 0),
+                          ).copyWith(
+                            trackHeight: 0,
+                            thumbShape: const RoundSliderThumbShape(
+                              enabledThumbRadius: 6,
+                            ),
+                            overlayShape: const RoundSliderOverlayShape(
+                              overlayRadius: 12,
+                            ),
+                          ),
                           child: Slider(
                             padding: const EdgeInsets.symmetric(
                               horizontal: inset,
@@ -774,15 +1189,19 @@ class _WindowsVideoTimelineState extends State<WindowsVideoTimeline> {
                             onChanged: (target) =>
                                 setState(() => _dragPosition = target),
                             onChangeEnd: (target) {
+                              _seekConfirmation?.cancel();
                               widget.tab.seekTo(target);
                               setState(() {
                                 _dragPosition = null;
-                                _snapshot = jsonEncode({
-                                  ...data,
-                                  'position': target,
-                                  'phase': 'seeking',
-                                });
+                                _requestedSeek = (
+                                  position: target,
+                                  revision: _timeline?['seekRevision'] as int?,
+                                );
                               });
+                              _seekConfirmation = Timer(
+                                const Duration(seconds: 2),
+                                () => setState(() => _requestedSeek = null),
+                              );
                             },
                           ),
                         ),
@@ -798,31 +1217,24 @@ class _WindowsVideoTimelineState extends State<WindowsVideoTimeline> {
             crossAxisAlignment: WrapCrossAlignment.center,
             runSpacing: 2,
             children: [
-              Row(
-                mainAxisSize: MainAxisSize.min,
+              Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 4,
                 children: [
-                  IconButton(
-                    tooltip: paused ? '播放' : '暂停',
-                    onPressed: widget.tab.togglePause,
-                    icon: Icon(
-                      paused ? Icons.play_arrow_rounded : Icons.pause_rounded,
-                    ),
-                  ),
+                  ..._playbackButtons(paused: paused),
                   Text('${_time(position)} / ${_time(duration)}'),
-                  if (status.isNotEmpty) ...[
-                    const SizedBox(width: 12),
+                  if (status.isNotEmpty)
                     Text(
                       status,
                       style: TextStyle(color: colors.onSurfaceVariant),
                     ),
-                  ],
                 ],
               ),
               Wrap(
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   IconButton(
-                    tooltip: muted ? '取消静音' : '静音',
+                    tooltip: muted ? '取消静音（M）' : '静音（M）',
                     onPressed: widget.tab.toggleMute,
                     icon: Icon(
                       muted
@@ -832,6 +1244,7 @@ class _WindowsVideoTimelineState extends State<WindowsVideoTimeline> {
                   ),
                   SizedBox(
                     width: 78,
+                    height: 32,
                     child: Slider(
                       padding: const EdgeInsets.symmetric(horizontal: 6),
                       max: 100,
@@ -839,10 +1252,19 @@ class _WindowsVideoTimelineState extends State<WindowsVideoTimeline> {
                       label: '${volume.round()}%',
                       semanticFormatterCallback: (value) => '${value.round()}%',
                       onChanged: (value) {
-                        setState(() => _volumeDrag = value);
-                        widget.tab.setVolume(value.round());
+                        final level = value.round();
+                        if (level == (_volumeDrag ?? volume).round()) return;
+                        setState(() => _volumeDrag = level.toDouble());
+                        widget.tab.setVolume(level);
                       },
-                      onChangeEnd: (_) => setState(() => _volumeDrag = null),
+                      onChangeEnd: (value) {
+                        if (_volumeDrag == null) return;
+                        setState(() {
+                          _volumeDrag = null;
+                          _snapshot = null;
+                          _timeline = {...?_timeline, 'volume': value.round()};
+                        });
+                      },
                     ),
                   ),
                   widget.actions,
@@ -877,6 +1299,7 @@ class _BufferedTimelinePainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final paint = Paint()..color = background;
     canvas.drawRect(Offset.zero & size, paint);
+    if (duration <= 0) return;
     paint.color = buffered;
     for (final range in ranges) {
       final start = ((range[0] as num) / duration).clamp(0.0, 1.0);

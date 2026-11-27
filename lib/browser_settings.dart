@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 
+import 'bookmark_store.dart';
 import 'browser_passwords.dart';
 import 'browser_sync.dart';
 import 'browser_sync_page.dart';
@@ -54,17 +55,28 @@ class BrowserPreferences {
 
   void save(File? file) {
     if (file == null) return;
-    file.parent.createSync(recursive: true);
-    final temporary = File('${file.path}.$pid.tmp');
-    temporary.writeAsStringSync(
-      jsonEncode({
-        'homeUrl': homeUrl,
-        'openHomeInNewTabs': openHomeInNewTabs,
-        'recordHistory': recordHistory,
-      }),
-      flush: true,
-    );
-    temporary.renameSync(file.path);
+    withProfileFileWriteLock(file, () {
+      Map<String, dynamic> previous = {};
+      try {
+        final data = jsonDecode(file.readAsStringSync());
+        if (data is Map<String, dynamic>) previous = data;
+      } on PathNotFoundException {
+        // First save on this device.
+      } on FormatException {
+        // Allow the settings page to repair invalid JSON.
+      }
+      final temporary = File('${file.path}.$pid.tmp');
+      temporary.writeAsStringSync(
+        jsonEncode({
+          ...previous,
+          'homeUrl': homeUrl,
+          'openHomeInNewTabs': openHomeInNewTabs,
+          'recordHistory': recordHistory,
+        }),
+        flush: true,
+      );
+      temporary.renameSync(file.path);
+    });
   }
 }
 

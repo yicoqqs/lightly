@@ -1,0 +1,269 @@
+import 'package:clear_download/windows_video_player.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+class _VideoTab implements WindowsVideoTab {
+  late Rect bounds;
+  late Rect popupBounds;
+  late int dockHeight;
+  int pauseToggles = 0;
+  int fullscreenToggles = 0;
+
+  @override
+  void togglePause() => pauseToggles++;
+
+  @override
+  void toggleFullscreen() => fullscreenToggles++;
+
+  @override
+  String timelineSnapshot() =>
+      '{"position":1,"duration":20,"paused":true,"ranges":[],"volume":100}';
+
+  @override
+  void place(
+    Rect bounds, {
+    int clipBottom = 0,
+    Rect popup = Rect.zero,
+    bool? fullscreen,
+  }) {
+    this.bounds = bounds;
+    popupBounds = popup;
+    dockHeight = clipBottom;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+void main() {
+  testWidgets('single and double clicks on the video surface are exclusive', (
+    tester,
+  ) async {
+    final tab = _VideoTab();
+    await tester.pumpWidget(
+      MaterialApp(home: WindowsVideoSurface(tab: tab, visible: true)),
+    );
+    final surface = find.byType(WindowsVideoSurface);
+    Future<void> click() => tester.tap(surface, kind: PointerDeviceKind.mouse);
+
+    await click();
+    await tester.pump(kDoubleTapTimeout);
+    expect(tab.pauseToggles, 1);
+    expect(tab.fullscreenToggles, 0);
+
+    await click();
+    await tester.pump(kDoubleTapMinTime);
+    await click();
+    await tester.pump(kDoubleTapTimeout);
+    expect(tab.pauseToggles, 1);
+    expect(tab.fullscreenToggles, 1);
+  });
+
+  testWidgets('episode controls sit beside play and respect list boundaries', (
+    tester,
+  ) async {
+    var nextPressed = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: InkRipple.splashFactory),
+        home: Material(
+          child: WindowsVideoTimeline(
+            tab: _VideoTab(),
+            actions: const SizedBox.shrink(),
+            onRetry: null,
+            canStartOver: false,
+            showEpisodeControls: true,
+            onNext: () => nextPressed = true,
+          ),
+        ),
+      ),
+    );
+
+    final previous = find.byTooltip('上一集');
+    final play = find.byTooltip('播放（空格）');
+    final next = find.byTooltip('下一集');
+    expect(
+      tester
+          .widget<IconButton>(
+            find.ancestor(
+              of: find.byIcon(Icons.skip_previous_rounded),
+              matching: find.byType(IconButton),
+            ),
+          )
+          .onPressed,
+      isNull,
+    );
+    expect(tester.getCenter(previous).dx, lessThan(tester.getCenter(play).dx));
+    expect(tester.getCenter(play).dx, lessThan(tester.getCenter(next).dx));
+    await tester.tap(next);
+    expect(nextPressed, isTrue);
+  });
+
+  testWidgets('fullscreen drawers update the native cutouts as they slide', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final tab = _VideoTab();
+
+    Future<void> showDrawers(bool open, {bool? dockOpen}) => tester.pumpWidget(
+      MaterialApp(
+        home: Align(
+          alignment: Alignment.topLeft,
+          child: SizedBox(
+            width: 600,
+            height: 400,
+            child: WindowsVideoSurface(
+              tab: tab,
+              visible: true,
+              fullscreen: true,
+              overlay: const SizedBox(height: 60),
+              overlayVisible: dockOpen ?? open,
+              playlist: open ? const SizedBox(width: 240) : null,
+              popupRight: 10,
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await showDrawers(false);
+    final originalBounds = tab.bounds;
+    expect(tab.dockHeight, 0);
+    expect(tab.popupBounds, Rect.zero);
+
+    await showDrawers(true);
+    await tester.pump(const Duration(milliseconds: 110));
+    expect(tab.dockHeight, allOf(greaterThan(0), lessThan(60)));
+    expect(tab.popupBounds.left, allOf(greaterThan(360), lessThan(600)));
+    expect(tab.popupBounds.top, 0);
+    expect(tab.popupBounds.right, 600);
+    await tester.pumpAndSettle();
+    expect(tab.dockHeight, 60);
+    expect(tab.popupBounds, const Rect.fromLTWH(360, 0, 240, 340));
+
+    await showDrawers(false);
+    await tester.pump(const Duration(milliseconds: 110));
+    expect(tab.dockHeight, allOf(greaterThan(0), lessThan(60)));
+    expect(tab.popupBounds.left, allOf(greaterThan(360), lessThan(600)));
+    final closingPopup = tab.popupBounds;
+
+    await showDrawers(true);
+    expect(tab.popupBounds, closingPopup);
+    await tester.pumpAndSettle();
+    expect(tab.popupBounds, const Rect.fromLTWH(360, 0, 240, 340));
+
+    await showDrawers(true, dockOpen: false);
+    await tester.pumpAndSettle();
+    expect(tab.dockHeight, 0);
+    expect(tab.popupBounds, const Rect.fromLTWH(360, 0, 240, 400));
+
+    await showDrawers(false);
+    await tester.pumpAndSettle();
+    expect(tab.dockHeight, 0);
+    expect(tab.popupBounds, Rect.zero);
+    expect(tab.bounds, originalBounds);
+  });
+
+  testWidgets('playlist right-click opens the chosen folder without playing', (
+    tester,
+  ) async {
+    int? played;
+    int? revealed;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: InkRipple.splashFactory),
+        home: Align(
+          alignment: Alignment.topRight,
+          child: SizedBox(
+            width: 320,
+            height: 150,
+            child: Material(
+              child: ListView(
+                children: [
+                  for (var episode = 1; episode <= 4; episode++)
+                    VideoMenuOption(
+                      label: 'Episode $episode.mp4',
+                      onTap: () => played = episode,
+                      onOpenFolder: () => revealed = episode,
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    final last = find.widgetWithText(ListTile, 'Episode 4.mp4');
+    final viewport = tester.getRect(find.byType(ListView));
+    await tester.tapAt(
+      tester.getBottomRight(last) - const Offset(2, 8),
+      kind: PointerDeviceKind.mouse,
+      buttons: kSecondaryMouseButton,
+    );
+    await tester.pumpAndSettle();
+
+    final action = find.widgetWithText(PopupMenuItem<bool>, '打开所在文件夹');
+    final menuBounds = tester.getRect(action);
+    expect(menuBounds.left, greaterThanOrEqualTo(viewport.left));
+    expect(menuBounds.right, lessThanOrEqualTo(viewport.right));
+    expect(menuBounds.bottom, lessThanOrEqualTo(viewport.bottom));
+    expect(played, isNull);
+    expect(revealed, isNull);
+
+    await tester.tap(action);
+    await tester.pumpAndSettle();
+    expect(revealed, 4);
+    expect(played, isNull);
+    await tester.tap(last);
+    expect(played, 4);
+  });
+
+  for (final fullscreen in [false, true]) {
+    testWidgets(
+      'Video menu preserves player bounds (fullscreen: $fullscreen)',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final tab = _VideoTab();
+
+        Future<void> showPlayer({required bool menuOpen}) => tester.pumpWidget(
+          MaterialApp(
+            home: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(
+                width: 600,
+                height: 400,
+                child: WindowsVideoSurface(
+                  tab: tab,
+                  visible: true,
+                  fullscreen: fullscreen,
+                  overlay: fullscreen ? const SizedBox(height: 60) : null,
+                  popup: menuOpen
+                      ? const SizedBox(width: 240, height: 170)
+                      : null,
+                  popupRight: 10,
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await showPlayer(menuOpen: false);
+        final originalBounds = tab.bounds;
+        await showPlayer(menuOpen: true);
+        expect(tab.bounds, originalBounds);
+        expect(tab.dockHeight, fullscreen ? 60 : 0);
+        expect(
+          tab.popupBounds,
+          Rect.fromLTWH(350, fullscreen ? 170 : 230, 240, 170),
+        );
+        await showPlayer(menuOpen: false);
+        expect(tab.bounds, originalBounds);
+        expect(tab.popupBounds, Rect.zero);
+      },
+    );
+  }
+}

@@ -25,6 +25,19 @@ class PreviewClient extends QuarkShareClient {
   ];
 }
 
+class ProtectedPreviewClient extends PreviewClient {
+  @override
+  Future<QuarkShareSession> open(CloudShare share, {String? passcode}) async {
+    if (passcode == null || passcode.isEmpty) {
+      throw const QuarkShareException('需要提取码');
+    }
+    if (passcode != 'b7K9') {
+      throw const QuarkShareException('提取码错误');
+    }
+    return super.open(share, passcode: passcode);
+  }
+}
+
 class FolderPreviewClient extends PreviewClient {
   @override
   Future<List<QuarkShareEntry>> list(
@@ -117,6 +130,42 @@ class ScrollingPreviewClient extends PreviewClient {
 }
 
 void main() {
+  testWidgets('extracts a protected share with the button next to the code', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(360, 620));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final client = ProtectedPreviewClient();
+    addTearDown(client.close);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: InkRipple.splashFactory),
+        home: Scaffold(
+          body: QuarkShareDialog(
+            share: CloudShare.parse('https://pan.quark.cn/s/Example')!,
+            client: client,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final code = find.widgetWithText(TextField, '提取码');
+    final extract = find.widgetWithText(FilledButton, '提取');
+    expect(find.text('需要提取码'), findsOneWidget);
+    expect(tester.getRect(extract).left, greaterThan(tester.getRect(code).right));
+    await tester.enterText(code, 'abcd');
+    await tester.tap(extract);
+    await tester.pumpAndSettle();
+    expect(find.text('提取码错误'), findsOneWidget);
+
+    await tester.enterText(code, ' b7K9 ');
+    await tester.tap(extract);
+    await tester.pumpAndSettle();
+    expect(find.text('资料.zip'), findsOneWidget);
+    expect(extract, findsNothing);
+  });
+
   testWidgets('scrolls only the file list and shows file type icons', (
     tester,
   ) async {

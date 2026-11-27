@@ -7,7 +7,7 @@
 
 #include <memory>
 
-enum class LoginSite { Quark, Bilibili, Douyin };
+enum class LoginSite { Quark, Uc, Bilibili, Douyin };
 void ReadDouyinBrowserSession(
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
 void ReadBilibiliBrowserSession(

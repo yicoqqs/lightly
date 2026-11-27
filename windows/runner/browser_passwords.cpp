@@ -199,7 +199,7 @@ void DrawLoginSuggestion(const LoginMenuStyle& style, HDC dc, const RECT& row,
     return;
   }
   const auto app_icon = static_cast<HICON>(LoadImageW(
-      GetModuleHandleW(L"clear_download.dll"), MAKEINTRESOURCEW(IDI_APP_ICON),
+      GetModuleHandleW(L"lightly.dll"), MAKEINTRESOURCEW(IDI_APP_ICON),
       IMAGE_ICON, style.Scale(22), style.Scale(22), LR_SHARED));
   if (app_icon) {
     DrawIconEx(dc, x - style.Scale(11), y - style.Scale(11), app_icon,
@@ -659,7 +659,7 @@ void ShowBrowserLoginSuggestions(CefRefPtr<CefBrowser> browser,
     InvalidateRect(existing, nullptr, FALSE);
     return;
   }
-  const auto module = GetModuleHandleW(L"clear_download.dll");
+  const auto module = GetModuleHandleW(L"lightly.dll");
   WNDCLASSW cls{};
   cls.hInstance = module;
   cls.lpfnWndProc = LoginSuggestionsProc;

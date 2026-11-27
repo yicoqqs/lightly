@@ -4,10 +4,12 @@
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
 
+#include <cstdint>
 #include <memory>
 #include <map>
 #include <optional>
 
+#include <flutter/encodable_value.h>
 #include <flutter/method_channel.h>
 #include "cef_browser.h"
 
@@ -23,14 +25,16 @@ class FlutterWindow : public Win32Window {
   static constexpr UINT kBrowserShortcut = WM_APP + 80;
   static constexpr UINT kShowDownloads = WM_APP + 33;
   static constexpr UINT kBrowserDownload = WM_APP + 34;
+  static constexpr UINT kRefreshBrowserPane = WM_APP + 83;
   static constexpr UINT kBrowserCastCommand = WM_APP + 35;
   static constexpr UINT kOpenPasswords = WM_APP + 81;
   static constexpr UINT kActivateWindow = WM_APP + 82;
+  static constexpr ULONG_PTR kOpenVideoCopyData = 0x43445631;
   static inline HWND download_window = nullptr;
   static inline HWND last_active_window = nullptr;
   // Creates a new FlutterWindow hosting a Flutter view running |project|.
   explicit FlutterWindow(const flutter::DartProject& project,
-                         bool start_maximized = false);
+                         bool start_maximized = false, bool private_window = false);
   virtual ~FlutterWindow();
   bool DismissBookmarkMenuForInput(const MSG& message);
   void TraceCefInitializationResources(const CefInitializationTiming& timing);
@@ -49,7 +53,13 @@ class FlutterWindow : public Win32Window {
   std::vector<std::pair<std::string, std::string>> pending_downloads_;
   void ConfigureBrowserTabs();
   bool CreateBrowserTab(int32_t id, std::string url);
+  std::pair<FlutterWindow*, double> TabDropTarget(double x, double y);
+  void ClearTabDragTarget();
+  bool MoveBrowserTab(int32_t id, FlutterWindow& target, double x,
+                      const flutter::EncodableMap& snapshot);
   void LayoutBrowserTab();
+  CefRefPtr<CefRequestContext> GetBrowserContext();
+  void SetBrowserFullscreen(bool fullscreen);
   int BrowserContentTop();
   void ConfigureDevToolsPopup(int32_t id, CefWindowInfo& info,
                               CefRefPtr<CefClient>& client);
@@ -72,8 +82,16 @@ class FlutterWindow : public Win32Window {
     int corner_diameter;
   };
   bool SetTabPreviewRegion(const std::vector<BrowserCutout>& cutouts);
+  struct BrowserTabRoute {
+    FlutterWindow* owner;
+    int32_t id;
+    std::weak_ptr<int> lifetime;
+
+    FlutterWindow* Window() const { return lifetime.expired() ? nullptr : owner; }
+  };
   struct BrowserTab {
     CefRefPtr<CefBrowser> browser;
+    std::shared_ptr<BrowserTabRoute> route;
     bool site_panel_visible = false;
     bool has_navigation = false;
     std::string title;
@@ -84,6 +102,7 @@ class FlutterWindow : public Win32Window {
     bool https_upgrade_failed = false;
     std::string fallback_origin;
     CefRefPtr<CefRegistration> preview_registration;
+    CefRefPtr<CefRegistration> bookmark_background_registration;
     CefRefPtr<CefRegistration> microphone_test_registration;
     std::string preview_url;
     std::string preview_image;
@@ -127,17 +146,34 @@ class FlutterWindow : public Win32Window {
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result;
   };
   std::map<int32_t, BrowserTab> browser_tabs_;
+  static inline std::map<HWND, FlutterWindow*> browser_windows_;
+  // Dart assigns local IDs upward from zero. Moved tabs use the high range.
+  static inline int32_t next_moved_tab_ = INT32_MAX;
+  struct TabStripBounds {
+    double left = 0, top = 0, right = 0, bottom = 0;
+  } tab_strip_bounds_;
+  HWND tab_drag_target_ = nullptr;
+  std::map<int32_t, std::wstring> dropped_pdf_paths_;
+  bool IsDroppedPdfUrl(int32_t id, const CefString& url) const;
   std::map<int32_t, std::string> pending_browser_tabs_;
   std::map<int32_t, QueuedNavigation> queued_navigations_;
   ULONGLONG queued_navigation_tick_ = 0;
   std::shared_ptr<int> browser_lifetime_;
   int32_t active_browser_tab_ = 0;
+  bool browser_fullscreen_ = false;
+  LONG_PTR browser_windowed_style_ = 0;
+  WINDOWPLACEMENT browser_windowed_placement_{sizeof(WINDOWPLACEMENT)};
   bool bookmarks_bar_visible_ = false;
+  int quick_transfer_right_ = 0;
+  int quick_transfer_top_ = 0;
+  bool quick_transfer_drop_ = false;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> browser_channel_;
 
   // The project to run.
   flutter::DartProject project_;
   const bool start_maximized_;
+  const bool private_window_;
+  CefRefPtr<CefRequestContext> private_context_;
   ULONGLONG flutter_controller_start_tick_ = 0;
   ULONGLONG flutter_controller_ready_tick_ = 0;
 
@@ -145,6 +181,7 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
   std::shared_ptr<QuarkLoginWindow> quark_login_;
   std::shared_ptr<DouyinWebView> douyin_;
+  std::string douyin_request_id_;
   HANDLE ed2k_job_ = nullptr;
 };
 

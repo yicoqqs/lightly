@@ -83,7 +83,7 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
         newPassword: _password.text,
         newAutomatic: _automatic,
       );
-      if (run && !_automatic) await widget.sync.synchronize();
+      if (run) await widget.sync.synchronize();
     } on SyncFailure catch (error) {
       if (mounted) setState(() => _error = error.message);
     } catch (_) {
@@ -127,7 +127,7 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
       builder: (context) => AlertDialog(
         title: const Text('确认处理冲突'),
         content: Text(
-          '按你的选择处理 ${selections.length} 项冲突，然后合并并同步其他修改。密码内容始终保持隐藏。',
+          '按你的选择处理 ${selections.length} 项冲突，然后合并并同步其他修改。密码和会话内容始终保持隐藏。',
         ),
         actions: [
           TextButton(
@@ -153,7 +153,7 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
       builder: (context) => AlertDialog(
         title: const Text('断开同步并清除本机数据？'),
         content: const Text(
-          '将删除本机所有书签、浏览历史和保存的网站登录密码，并将浏览器及下载设置恢复默认。\n\n同时删除全部本地同步信息，包括 Key、同步密码、设备标识、同步记录和待同步数据。\n\n此操作不可恢复。云端数据和已下载的文件不会删除。',
+          '将删除本机所有书签、浏览历史、网站登录密码和夸克登录会话，并将浏览器及下载设置恢复默认。\n\n同时删除全部本地同步信息，包括 Key、同步密码、设备标识、同步记录和待同步数据。\n\n此操作不可恢复。云端数据和已下载的文件不会删除。',
         ),
         actions: [
           TextButton(
@@ -186,6 +186,40 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
     }
   }
 
+  Future<void> _restoreFromCloud() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      useRootNavigator: false,
+      builder: (context) => AlertDialog(
+        title: const Text('以云端数据为准？'),
+        content: const Text(
+          '将按已保存的同步配置读取云端版本，恢复本机的书签、保存的密码、可同步的设置和网盘会话。'
+          '本机独有的同步内容和待上传修改会被清除，此操作无法撤销。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+            ),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('确认从云端恢复'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    if (widget.sync.busy) {
+      setState(() => _error = '同步正在进行，请稍后再恢复');
+      return;
+    }
+    setState(() => _error = null);
+    await widget.sync.restoreFromCloud();
+  }
+
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: widget.sync,
@@ -210,7 +244,7 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
                     ),
                   ),
                   const SizedBox(height: 8),
-                  Text('在多台设备间同步设置、书签和密码。', style: theme.textTheme.bodyMedium),
+                  Text('在多台设备间同步设置、书签、网站密码和夸克登录会话。', style: theme.textTheme.bodyMedium),
                   const SizedBox(height: 20),
                   Card(
                     color: Colors.white,
@@ -311,7 +345,7 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
                           const Padding(
                             padding: EdgeInsets.symmetric(vertical: 12),
                             child: Text(
-                              '同步文件会加密后上传。Key 和同步密码保存在此设备，不参与同步。多设备使用时，请将所有客户端升级到支持多设备同步的版本；旧版同步文件仅在首次迁移时读取。',
+                              '同步文件加密后上传。Key 和同步密码仅保存在此设备。请将使用同一同步配置的客户端都升级到支持夸克会话同步的版本。',
                             ),
                           ),
                           Wrap(
@@ -397,6 +431,15 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
                             const Padding(
                               padding: EdgeInsets.only(top: 8),
                               child: Text('自动同步已暂停。请处理冲突或检查配置后手动重试。'),
+                            ),
+                          if (sync.configured)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 8),
+                              child: OutlinedButton.icon(
+                                onPressed: disabled ? null : _restoreFromCloud,
+                                icon: const Icon(Icons.cloud_download_outlined),
+                                label: const Text('以云端为准'),
+                              ),
                             ),
                           if (sync.conflicts.isNotEmpty) ...[
                             const SizedBox(height: 12),

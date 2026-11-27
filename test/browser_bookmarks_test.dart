@@ -67,6 +67,120 @@ void main() {
     return File('${directory.path}/bookmarks.json');
   }
 
+  testWidgets('Linux bookmark bar restores and updates the native page bounds', (
+    tester,
+  ) async {
+    final bookmarks = createBookmarksFile()
+      ..writeAsStringSync(jsonEncode({url: '工具栏书签'}));
+    final preference = File('${bookmarks.parent.path}/bookmarks-bar.json')
+      ..writeAsStringSync('true');
+    final pageTops = <int>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      switch (call.method) {
+        case 'showBookmarksBar':
+        case 'hideBookmarksBar':
+          throw MissingPluginException(call.method);
+        case 'setPageBounds':
+          pageTops.add(call.arguments['top'] as int);
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: NoSplash.splashFactory),
+        home: Scaffold(
+          body: BrowserHome(downloads: null, bookmarksFile: bookmarks),
+        ),
+      ),
+    );
+    final bookmark = find.text('工具栏书签');
+    await tester.runAsync(() async {
+      for (var i = 0; i < 50 && bookmark.evaluate().isEmpty; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await tester.pump();
+      }
+    });
+    await tester.pumpAndSettle();
+    expect(bookmark, findsOneWidget);
+    expect(pageTops.last, 120);
+
+    Future<void> toggleBookmarksBar() async {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyB);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pumpAndSettle();
+    }
+
+    await toggleBookmarksBar();
+    expect(bookmark, findsNothing);
+    expect(pageTops.last, 88);
+    expect(preference.readAsStringSync(), 'false');
+
+    await toggleBookmarksBar();
+    expect(bookmark, findsOneWidget);
+    expect(pageTops.last, 120);
+    expect(preference.readAsStringSync(), 'true');
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, skip: !Platform.isLinux);
+
+  testWidgets('Closing Downloads returns to the originating Windows tab', (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final selections = <int>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'select') selections.add(call.arguments['id'] as int);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.pumpWidget(MaterialApp(
+      theme: ThemeData(splashFactory: NoSplash.splashFactory),
+      home: Scaffold(body: BrowserHome(
+        downloads: const Center(child: Text('下载任务样本')),
+        bookmarksFile: createBookmarksFile(),
+      )),
+    ));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, 'https://example.com/');
+    await tester.testTextInput.receiveAction(TextInputAction.go);
+    await tester.pumpAndSettle();
+    await messenger.handlePlatformMessage(
+      channel.name,
+      const StandardMethodCodec().encodeMethodCall(const MethodCall('state', {
+        'id': 0,
+        'url': 'https://example.com/',
+        'title': '原来的网页',
+        'loading': false,
+      })),
+      (_) {},
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('新建标签页'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('原来的网页').first);
+    await tester.pumpAndSettle();
+    expect(selections.last, 0);
+    await tester.tap(find.byTooltip('打开下载标签页'));
+    await tester.pumpAndSettle();
+    expect(find.text('下载任务样本').hitTestable(), findsOneWidget);
+    expect(selections.last, -1);
+    final activeDownloadTab = find.ancestor(
+      of: find.text('下载').first,
+      matching: find.byWidgetPredicate((widget) => widget.key == const ValueKey(-1)),
+    );
+    expect(activeDownloadTab, findsOneWidget);
+    await tester.tap(find.descendant(of: activeDownloadTab, matching: find.byIcon(Icons.close)));
+    await tester.pumpAndSettle();
+    expect(selections.last, 0);
+    expect(find.text('下载任务样本').hitTestable(), findsNothing);
+    final address = tester.widget<TextField>(find.byType(TextField).first);
+    expect(address.controller?.text, 'https://example.com/');
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('Password prompt stays with the website tab when switching', (
     tester,
   ) async {
@@ -429,6 +543,52 @@ void main() {
     expect(find.text('无法建立 HTTPS 连接'), findsOneWidget);
   });
 
+  testWidgets('a closed native page can be reopened without closing Lightly', (
+    tester,
+  ) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: NoSplash.splashFactory),
+        home: Scaffold(
+          body: BrowserHome(
+            downloads: null,
+            bookmarksFile: createBookmarksFile(),
+          ),
+        ),
+      ),
+    );
+    final address = find.byType(TextField).first;
+    await tester.enterText(address, url);
+    await tester.testTextInput.receiveAction(TextInputAction.go);
+    await tester.pump();
+    await tester.pump();
+    expect(calls.where((call) => call.method == 'navigate'), hasLength(1));
+    await messenger.handlePlatformMessage(
+      channel.name,
+      const StandardMethodCodec().encodeMethodCall(const MethodCall('tabClosed', 0)),
+      (_) {},
+    );
+    await tester.pump();
+    expect(find.text('网页已关闭'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+    expect(tester.widget<TextField>(address).controller?.text, url);
+    await tester.tap(find.text('重新打开'));
+    await tester.pump();
+    await tester.pump();
+    expect(calls.where((call) => call.method == 'exit'), isEmpty);
+    final attempts = calls.where((call) => call.method == 'navigate');
+    expect(attempts, hasLength(2));
+    expect(attempts.last.arguments['url'], url);
+    expect(find.text('网页已关闭'), findsNothing);
+  });
+
   testWidgets(
     'Password manager URL and browser command open built-in settings',
     (tester) async {
@@ -499,6 +659,7 @@ void main() {
     File? bookmarksFile,
     List<MethodCall>? browserCalls,
     Map<String, Object>? tabState,
+    String? bookmarkBackground,
     Future<File?> Function(bool export)? chooseBookmarkHtmlFile,
   }) async {
     final file = bookmarksFile ?? createBookmarksFile();
@@ -515,6 +676,7 @@ void main() {
         navigation.add(call.arguments as Map<Object?, Object?>);
       }
       if (call.method == 'tabState') return tabState;
+      if (call.method == 'captureBookmarkBackground') return bookmarkBackground;
       return null;
     });
     addTearDown(() {
@@ -1379,6 +1541,36 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('Web links open foreground and background tabs', (tester) async {
+    final calls = <MethodCall>[];
+    await openBookmarks(tester, null, toolbar: true, browserCalls: calls);
+    const target = 'https://example.com/new-link';
+    for (final background in [false, true]) {
+      calls.clear();
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        channel.name,
+        const StandardMethodCodec().encodeMethodCall(
+          MethodCall('openWebLink', {'url': target, 'background': background}),
+        ),
+        (_) {},
+      );
+      await tester.pumpAndSettle();
+      expect(
+        calls.where((call) => call.method == 'navigate').single.arguments,
+        {
+          'id': background ? 2 : 1,
+          'url': target,
+          if (background) 'source': 'link_background',
+        },
+      );
+      expect(
+        calls.where((call) => call.method == 'select'),
+        background ? isEmpty : isNotEmpty,
+      );
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('Browser tools target the active webpage', (tester) async {
     final calls = <MethodCall>[];
     await openBookmarks(
@@ -1446,6 +1638,18 @@ void main() {
     await splitter(false);
     expect(redSplit, findsOneWidget);
     expect(tester.getSize(redSplit).width, 1 / tester.view.devicePixelRatio);
+    if (Platform.isLinux) {
+      final origin = tester.getCenter(redSplit);
+      final gesture = await tester.startGesture(origin);
+      await gesture.moveBy(const Offset(30, 0));
+      await gesture.moveBy(const Offset(60, 0));
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(
+        calls.lastWhere((call) => call.method == 'devtoolsResize').arguments,
+        {'id': 0, 'position': (origin.dx + 90).round()},
+      );
+    }
     await splitter(true);
     expect(redSplit, findsNWidgets(2));
     await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
@@ -1611,6 +1815,7 @@ void main() {
   ) async {
     final file = createBookmarksFile();
     const nested = '工作${bookmarkFolderSeparator}资料';
+    final longTitle = List.filled(40, '测试网页').join();
     await openBookmarks(
       tester,
       {
@@ -1620,7 +1825,7 @@ void main() {
       },
       bookmarksFile: file,
       toolbar: true,
-      tabState: {'id': 0, 'url': url, 'title': '测试网页'},
+      tabState: {'id': 0, 'url': url, 'title': longTitle},
     );
     final address = find.byType(TextField).first;
     await tester.enterText(address, url);
@@ -1631,6 +1836,10 @@ void main() {
     await tester.tap(find.byTooltip('收藏此页 (Ctrl+D)'));
     await tester.pumpAndSettle();
     final dialog = find.byType(AlertDialog);
+    final surface = find.descendant(of: dialog, matching: find.byType(Material));
+    expect(tester.getSize(surface.first).width, 500);
+    final name = find.descendant(of: dialog, matching: find.byType(EditableText));
+    expect(tester.widget<EditableText>(name).controller.text, longTitle);
     final leaf = find.descendant(of: dialog, matching: find.text('资料'));
     final createFolder = find.descendant(
       of: dialog,
@@ -1667,6 +1876,69 @@ void main() {
     expect(find.byTooltip('折叠「工作」'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets('Bookmark dialog keeps the current webpage behind it', (
+    tester,
+  ) async {
+    const image =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMwntkBAAJXAVWh+1pDAAAAAElFTkSuQmCC';
+    final browserCalls = <MethodCall>[];
+    await openBookmarks(
+      tester,
+      {},
+      toolbar: true,
+      browserCalls: browserCalls,
+      tabState: {'id': 0, 'url': url, 'title': '测试网页'},
+      bookmarkBackground: image,
+    );
+    await tester.enterText(find.byType(TextField).first, url);
+    await tester.testTextInput.receiveAction(TextInputAction.go);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    browserCalls.clear();
+
+    final pageImage = find.byKey(const ValueKey('bookmark-page-background-0'));
+    await tester.tap(find.byTooltip('收藏此页 (Ctrl+D)'));
+    await tester.pump();
+    await tester.runAsync(() async {
+      for (var i = 0; i < 40 && pageImage.evaluate().isEmpty; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 15));
+        await tester.pump();
+      }
+    });
+    await tester.pumpAndSettle();
+    final capture = browserCalls.indexWhere(
+      (call) => call.method == 'captureBookmarkBackground',
+    );
+    final park = browserCalls.indexWhere(
+      (call) => call.method == 'select' && call.arguments['id'] == -2,
+    );
+    expect(capture, isNonNegative);
+    expect(browserCalls[capture].arguments, {'id': 0});
+    expect(pageImage, findsOneWidget);
+    expect(park, greaterThan(capture));
+
+    await tester.tap(find.text('新建文件夹'));
+    await tester.pumpAndSettle();
+    expect(pageImage, findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(pageImage, findsOneWidget);
+
+    browserCalls.clear();
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(pageImage, findsNothing);
+    expect(
+      browserCalls.any(
+        (call) => call.method == 'select' && call.arguments['id'] == 0,
+      ),
+      isTrue,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, skip: !(Platform.isWindows || Platform.isLinux));
 
   testWidgets('Dragging over overflow reveals hidden bookmark folders', (
     tester,

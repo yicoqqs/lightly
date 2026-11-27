@@ -112,7 +112,8 @@ for key in ['APPDATA','LOCALAPPDATA']:
  cache=folder/key;cache.mkdir();env[key]=str(cache)
 def start_engine(limit=3):
  return subprocess.Popen(
-  [str(ROOT/'rust-http-engine/target/release/clear_http_engine.exe'),
+  [os.environ.get('CLEAR_DOWNLOAD_HTTP_ENGINE_PATH') or
+   str(ROOT/'rust-http-engine/target/release'/('clear_http_engine.exe' if os.name == 'nt' else 'clear_http_engine')),
    str(port), secret, str(folder/'state'), str(limit)],
   stdout=log, stderr=log, env=env)
 p=start_engine()

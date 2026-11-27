@@ -2,8 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:clear_download/android_browser_profile.dart';
+import 'package:clear_download/browser_settings.dart';
 import 'package:clear_download/browser_sync.dart';
 import 'package:clear_download/browser_sync_state.dart';
+import 'package:clear_download/download_settings.dart';
+import 'package:clear_download/quark_session_sync.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -14,6 +18,7 @@ class _MemoryGist extends GistSyncApi {
   int requests = 0;
   bool offline = false;
   bool loseResponse = false;
+  String? concurrentUpload;
   int heldReads = 0;
   Completer<void>? gate;
 
@@ -32,7 +37,8 @@ class _MemoryGist extends GistSyncApi {
     if (offline) throw SyncFailure('offline');
     if (method == 'PATCH') {
       writtenNames.add(fileName);
-      files[fileName] = content!;
+      files[fileName] = concurrentUpload ?? content!;
+      concurrentUpload = null;
       if (loseResponse) {
         loseResponse = false;
         throw SyncFailure('response lost');
@@ -63,6 +69,32 @@ class _MemoryGist extends GistSyncApi {
       );
     }
     return state;
+  }
+}
+
+class _MemoryQuarkSessions implements QuarkSessionStore {
+  _MemoryQuarkSessions([this.account]);
+
+  QuarkSession? account;
+  void Function()? beforeReplace;
+
+  @override
+  File? get changeFile => null;
+
+  @override
+  Future<QuarkSession?> read() async => account;
+
+  @override
+  Future<bool> replace(QuarkSession? expected, QuarkSession? next) async {
+    beforeReplace?.call();
+    if (account != expected) return false;
+    account = next;
+    return true;
+  }
+
+  @override
+  Future<void> clear() async {
+    account = null;
   }
 }
 
@@ -113,13 +145,14 @@ class _Fixture {
     });
   }
 
-  BrowserSync client(String name) {
+  BrowserSync client(String name, {QuarkSessionStore? quarkSessions}) {
     final directory = Directory('${root.path}/$name')
       ..createSync(recursive: true);
     final sync =
         BrowserSync(
             directory,
             apiFactory: (_, _, _) => gist,
+            quarkSessions: quarkSessions,
             clearLocalPasswords: () async {
               if (failSyncCredentialDelete) {
                 throw PlatformException(code: 'fixture_delete_failed');
@@ -150,6 +183,281 @@ class _Fixture {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('transfers an encrypted Quark session and propagates its removal', () async {
+    final f = _Fixture();
+    const session = (nickname: '测试账号', cookie: '__pus=fixture-quark-secret');
+    final desktopStore = _MemoryQuarkSessions(session);
+    final phoneStore = _MemoryQuarkSessions();
+    final offlineStore = _MemoryQuarkSessions();
+    final desktop = f.client('desktop', quarkSessions: desktopStore);
+    final phone = f.client('phone', quarkSessions: phoneStore);
+    final offline = f.client('offline', quarkSessions: offlineStore);
+
+    await f.sync(desktop);
+    await f.sync(phone);
+    await f.sync(offline);
+    expect(phoneStore.account, session);
+    expect(offlineStore.account, session);
+    expect(f.gist.files.values.every((file) => !file.contains(session.cookie)), isTrue);
+    expect(f.file(phone, 'sync-state-v2.json').readAsStringSync(), isNot(contains(session.cookie)));
+
+    await phoneStore.clear();
+    await f.sync(phone);
+    await f.sync(offline);
+    await f.sync(desktop);
+    expect(offlineStore.account, isNull);
+    expect(desktopStore.account, isNull);
+    expect((await f.gist.state()).values().containsKey(jsonEncode([quarkSessionSyncKey])), isFalse);
+  }, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('shows Quark account conflicts without exposing the session', () async {
+    final f = _Fixture();
+    const first = (nickname: '电脑账号', cookie: '__pus=fixture-local');
+    const second = (nickname: '手机账号', cookie: '__pus=fixture-remote');
+    final desktop = f.client('desktop', quarkSessions: _MemoryQuarkSessions(first));
+    final phoneStore = _MemoryQuarkSessions(second);
+    final phone = f.client('phone', quarkSessions: phoneStore);
+
+    f.gist.concurrentReads();
+    await Future.wait([f.sync(desktop), f.sync(phone)]);
+    await desktop.synchronize();
+    final conflict = desktop.conflictItems.single;
+    expect(conflict.subtitle, '夸克网盘');
+    final labels = conflict.options.map((option) => option.summary).join(' ');
+    expect(labels, contains('电脑账号'));
+    expect(labels, contains('手机账号'));
+    expect(labels, isNot(contains('__pus')));
+    await desktop.synchronize(resolutions: {conflict.key: 'local'});
+    await f.sync(phone);
+    expect(phoneStore.account, first);
+    final remote = Map<String, String>.of(f.gist.files);
+    await phone.disconnect();
+    expect(phoneStore.account, isNull);
+    expect(f.gist.files, remote);
+  });
+
+  test('retains a Quark login that changes while sync applies a session', () async {
+    final f = _Fixture();
+    const remote = (nickname: '远端账号', cookie: '__pus=fixture-other');
+    const local = (nickname: '刚登录', cookie: '__pus=fixture-recent');
+    final desktop = f.client('desktop', quarkSessions: _MemoryQuarkSessions(remote));
+    final phoneStore = _MemoryQuarkSessions();
+    final phone = f.client('phone', quarkSessions: phoneStore);
+    await f.sync(desktop);
+
+    phoneStore.beforeReplace = () => phoneStore.account = local;
+    await phone.synchronize();
+    expect(phoneStore.account, local);
+    expect(phone.status, '本地数据已变更，将合并最新修改后重试');
+    expect(f.file(phone, 'sync-pending.json').existsSync(), isFalse);
+    phoneStore.beforeReplace = null;
+    await phone.synchronize();
+    expect(phone.conflictItems.single.subtitle, '夸克网盘');
+  });
+
+  test(
+    'Android and desktop profiles exchange bookmarks, settings and logins',
+    () async {
+      final f = _Fixture();
+      final desktop = f.client('desktop');
+      final phone = f.client('android');
+      final profile = AndroidBrowserProfile(phone.directory);
+      const url = 'https://example.com/desktop';
+      const copy = '$url\u0000copy';
+      f.write(desktop, 'bookmarks.json', {
+        'defaultFolderId': '\u0000',
+        'bookmarks': {url: 'Desktop bookmark', copy: 'Copied bookmark'},
+        'folders': ['\u0000', '工作'],
+        'locations': {url: '\u0000', copy: '工作'},
+        'order': {
+          '': ['url:$url'],
+          '工作': ['url:$copy'],
+        },
+      });
+      f.write(desktop, 'browser-settings.json', {
+        'homeUrl': 'https://example.com/',
+        'openHomeInNewTabs': true,
+        'recordHistory': false,
+      });
+      f.write(desktop, 'bookmarks-bar.json', true);
+      f.write(desktop, 'settings.json', {
+        'directory': r'D:\Downloads',
+        'connections': 12,
+      });
+      f.passwords['desktop-login'] = {
+        'site': 'https://example.com',
+        'username': 'fixture-user',
+        'password': 'fixture-site-password',
+      };
+      await f.sync(desktop);
+      f.passwords.clear();
+
+      f.write(phone, 'settings.json', {
+        'directory': '/storage/emulated/0/app/Download',
+      });
+      DownloadSettingsStore(
+        f.file(phone, 'settings.json'),
+      ).migrateAndroidDirectory();
+      profile.importLegacyBookmarks([
+        (
+          url: 'https://example.com/mobile',
+          title: 'Existing phone bookmark',
+          folder: null,
+        ),
+      ]);
+      await f.sync(phone);
+      expect(
+        profile.readBookmarks().map((entry) => (entry.title, entry.folder)),
+        containsAll([
+          ('Desktop bookmark', null),
+          ('Copied bookmark', '工作'),
+          ('Existing phone bookmark', null),
+        ]),
+      );
+      expect(profile.preferences.openHomeInNewTabs, isTrue);
+      expect(profile.preferences.recordHistory, isFalse);
+      expect(profile.bookmarkBar, isTrue);
+      expect(f.read(phone, 'settings.json'), {'connections': 12});
+      expect(f.passwords.values.single['password'], 'fixture-site-password');
+      expect(phone.appliedDataRevision, 1);
+
+      profile.toggleBookmark('https://example.com/new', 'Added on Android');
+      final phoneSettings = f.read(phone, 'browser-settings.json') as Map;
+      f.write(phone, 'browser-settings.json', {
+        ...phoneSettings,
+        'desktopSite:example.com': true,
+      });
+      await f.sync(phone);
+      await f.sync(desktop);
+      final bookmarks = f.read(desktop, 'bookmarks.json')['bookmarks'] as Map;
+      expect(bookmarks['https://example.com/new'], 'Added on Android');
+      expect(bookmarks[copy], 'Copied bookmark');
+      const BrowserPreferences().save(f.file(desktop, 'browser-settings.json'));
+      await f.sync(desktop);
+      await f.sync(phone);
+      expect(
+        f.read(phone, 'browser-settings.json')['desktopSite:example.com'],
+        isTrue,
+      );
+    },
+  );
+
+  test('desktop download directories stay local while other settings sync', () async {
+    final f = _Fixture();
+    final windows = f.client('windows');
+    final ubuntu = f.client('ubuntu');
+    const windowsPath = r'D:\Downloads';
+    const ubuntuPath = '/home/bsj/Downloads';
+    f.write(windows, 'settings.json', {'directory': windowsPath, 'connections': 12});
+    f.write(ubuntu, 'settings.json', {'directory': ubuntuPath});
+    await f.sync(windows);
+    await f.sync(ubuntu);
+    expect(f.read(windows, 'settings.json')['directory'], windowsPath);
+    expect(f.read(ubuntu, 'settings.json'), {'directory': ubuntuPath, 'connections': 12});
+    final uploads = f.gist.writtenNames.length;
+    f.write(ubuntu, 'settings.json', {'directory': '/media/downloads', 'connections': 12});
+    await f.sync(ubuntu);
+    expect(f.gist.writtenNames, hasLength(uploads));
+    expect((await f.gist.state()).values().keys,
+        isNot(contains(jsonEncode(['file:settings.json', 'directory']))));
+  });
+
+  test('legacy directory values in shards and recovery logs are ignored', () async {
+    final f = _Fixture();
+    final desktop = f.client('desktop');
+    const settings = 'file:settings.json';
+    const localPath = '/home/bsj/Downloads';
+    final windows = 'a' * 32;
+    final ubuntu = 'b' * 32;
+    final oldWindows = {settings: {'directory': r'D:\Downloads', 'connections': 12}};
+    final oldUbuntu = {settings: {'directory': '/old/downloads'}};
+    for (final entry in {windows: oldWindows, ubuntu: oldUbuntu}.entries) {
+      final state = SyncState().edit(entry.key, {}, flattenSyncRecords(entry.value));
+      f.gist.files['$syncDevicePrefix${entry.key}.json'] = await SyncCipher.encrypt(
+        {...state.toJson(), 'device': entry.key}, desktop.password,
+      );
+    }
+    f.write(desktop, 'settings.json', {'directory': localPath, 'connections': 8});
+    f.file(desktop, 'sync-pending.json').writeAsStringSync(await SyncCipher.encrypt({
+      'before': {settings: {'directory': '/previous/downloads', 'connections': 8}},
+      'after': oldWindows,
+    }, desktop.password));
+    await f.sync(desktop);
+    expect(f.read(desktop, 'settings.json'), {'directory': localPath, 'connections': 12});
+    expect(f.file(desktop, 'sync-pending.json').existsSync(), isFalse);
+  });
+
+  test('cloud restore replaces local changes after a device file conflict', () async {
+    final f = _Fixture();
+    final target = f.client('target');
+    await target.configure(
+      newPlatform: target.platform,
+      newId: target.gistId,
+      newToken: target.token,
+      newPassword: target.password,
+      newAutomatic: false,
+    );
+    f.write(target, 'browser-settings.json', {'homeUrl': 'https://cloud.test'});
+    f.write(target, 'settings.json', {'directory': r'D:\Movies', 'connections': 4});
+    await f.sync(target);
+    final oldId = f.read(target, 'sync-device.json')['id'];
+    final cloud = Map<String, String>.of(f.gist.files);
+    f.write(target, 'browser-settings.json', {'homeUrl': 'https://local.test'});
+    f.write(target, 'bookmarks-bar.json', true);
+    f.write(target, 'settings.json', {'directory': r'E:\Downloads', 'connections': 10});
+    f.gist.concurrentUpload = cloud.values.single;
+    await target.synchronize();
+    expect(target.status, contains('设备同步文件发生冲突'));
+    expect(f.file(target, 'sync-outbox-v2.json').existsSync(), isTrue);
+    final writes = f.gist.writtenNames.length;
+
+    final restarted = f.client('target');
+    await restarted.initialize();
+    await restarted.synchronize(automaticRun: true);
+    expect(f.gist.writtenNames, hasLength(writes));
+    await restarted.restoreFromCloud();
+    expect(restarted.status, '已按云端数据恢复');
+    expect(f.read(restarted, 'browser-settings.json')['homeUrl'], 'https://cloud.test');
+    expect(f.read(restarted, 'settings.json'), {'directory': r'E:\Downloads', 'connections': 4});
+    expect(f.file(restarted, 'bookmarks-bar.json').existsSync(), isFalse);
+    expect(f.file(restarted, 'sync-outbox-v2.json').existsSync(), isFalse);
+    expect(f.read(restarted, 'sync-device.json')['id'], isNot(oldId));
+    expect(restarted.configured, isTrue);
+    await f.sync(restarted);
+    expect(f.gist.writtenNames, hasLength(writes));
+    expect(f.gist.files, cloud);
+  });
+
+  test('cloud restore refuses a missing snapshot and resumes interrupted work', () async {
+    final f = _Fixture();
+    const remote = (nickname: '云端', cookie: '__pus=fixture-cloud');
+    const local = (nickname: '本机', cookie: '__pus=fixture-local');
+    final store = _MemoryQuarkSessions();
+    final target = f.client('target', quarkSessions: store);
+    f.write(target, 'browser-settings.json', {'homeUrl': 'https://local.test'});
+    await target.restoreFromCloud();
+    expect(target.status, '云端暂无可恢复的同步数据');
+    expect(f.file(target, 'sync-pending.json').existsSync(), isFalse);
+    expect(f.file(target, 'browser-settings.json').existsSync(), isTrue);
+
+    final sender = f.client('sender', quarkSessions: _MemoryQuarkSessions(remote));
+    await f.sync(sender);
+    store.beforeReplace = () => store.account = local;
+    await target.restoreFromCloud();
+    expect(target.status, contains('恢复期间本机数据发生变化'));
+    expect(f.file(target, 'sync-pending.json').existsSync(), isTrue);
+    expect(store.account, local);
+    final requests = f.gist.requests;
+    store.beforeReplace = null;
+    f.gist.offline = true;
+    await target.synchronize();
+    expect(target.status, '已按云端数据恢复');
+    expect(store.account, remote);
+    expect(f.file(target, 'browser-settings.json').existsSync(), isFalse);
+    expect(f.file(target, 'sync-pending.json').existsSync(), isFalse);
+    expect(f.gist.requests, requests);
+  });
 
   test(
     'Disconnect clears local bookmarks settings history and passwords without cloud requests',

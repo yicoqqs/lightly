@@ -33,15 +33,23 @@ class CastServer {
     required String page,
     required String title,
     required String host,
+  }) =>
+      _start(media: media, page: page, name: _mediaName(title, media), host: host);
+
+  static Future<CastServer> _start({
+    required String media,
+    required String page,
+    required String name,
+    required String host,
   }) async {
-    final server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
     final localAddress = await _resolveLocalAddress(host);
+    final server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
     final instance = CastServer._(
       server,
       _newToken(),
       media,
       page,
-      _mediaName(title, media),
+      name,
       localAddress,
     );
     server.listen(instance._handle, onError: (Object _) {});
@@ -57,6 +65,13 @@ class CastServer {
   ).toString();
 
   String get localAddress => _localAddress;
+
+  Future<CastServer> forDevice(String host) => _start(
+    media: _media,
+    page: _page,
+    name: _name,
+    host: host,
+  );
 
   Future<void> close() async {
     _client.close(force: true);

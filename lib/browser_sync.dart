@@ -15,6 +15,8 @@ import 'browser_sync_state.dart';
 import 'browser_sync_scheduler.dart';
 import 'browser_sync_conflicts.dart';
 import 'browser_profile_reset.dart';
+import 'download_settings.dart';
+import 'quark_session_sync.dart';
 
 export 'browser_sync_merge.dart';
 export 'browser_sync_conflicts.dart' show SyncConflictItem, SyncConflictOption;
@@ -257,15 +259,23 @@ class BrowserSync extends ChangeNotifier {
     this.directory, {
     GistSyncApi Function(String, String, String)? apiFactory,
     Future<void> Function()? clearLocalPasswords,
+    QuarkSessionStore? quarkSessions,
   }) : _apiFactory = apiFactory ?? GistSyncApi.new,
+       _quarkSessions = quarkSessions,
        _clearLocalPasswords =
            clearLocalPasswords ?? _clearSavedPasswordsInBackground;
   final Directory directory;
   final GistSyncApi Function(String, String, String) _apiFactory;
   final Future<void> Function() _clearLocalPasswords;
+  final QuarkSessionStore? _quarkSessions;
   bool clearingLocalData = false;
+  static const _deviceFileConflictMessage =
+      '设备同步文件发生冲突，请检查是否复制了整份用户数据目录';
+  bool _deviceFileConflict = false;
   int _localDataRevision = 0;
   int get localDataRevision => _localDataRevision;
+  int _appliedDataRevision = 0;
+  int get appliedDataRevision => _appliedDataRevision;
   void notifyLocalDataReset() {
     _localDataRevision++;
     notifyListeners();
@@ -278,7 +288,7 @@ class BrowserSync extends ChangeNotifier {
   bool automatic = true;
   bool busy = false;
   bool loaded = false;
-  String status = '配置同步后，即可同步设置、书签和密码';
+  String status = '配置后可同步设置、书签、网站密码和夸克会话';
   DateTime? lastSync;
   List<String> conflicts = [];
   SyncConflictReview? _conflictReview;
@@ -313,7 +323,7 @@ class BrowserSync extends ChangeNotifier {
         _stateFile,
         _outbox,
         File('${directory.path}/sync-device.json'),
-        File('${directory.path}/sync-pending.json'),
+        _pending,
       ].any((file) => file.existsSync());
 
   @override
@@ -325,6 +335,8 @@ class BrowserSync extends ChangeNotifier {
   File get _baseline => File('${directory.path}/sync-baseline.json');
   File get _stateFile => File('${directory.path}/sync-state-v2.json');
   File get _outbox => File('${directory.path}/sync-outbox-v2.json');
+  File get _pending => File('${directory.path}/sync-pending.json');
+  File get _device => File('${directory.path}/sync-device.json');
   File get _lock => File('${directory.path}/sync-run');
   bool get configured =>
       token.isNotEmpty && password.isNotEmpty && gistId.isNotEmpty;
@@ -344,6 +356,8 @@ class BrowserSync extends ChangeNotifier {
         platform = config['platform'] == 'gitee' ? 'gitee' : 'github';
         gistId = config['id'] as String? ?? '';
         automatic = config['automatic'] != false;
+        _deviceFileConflict = config['deviceFileConflict'] == true;
+        if (_deviceFileConflict) status = _deviceFileConflictMessage;
         lastSync = DateTime.tryParse(config['lastSync'] as String? ?? '');
         try {
           final secret = await _vault.invokeMethod<String>('read', {
@@ -361,9 +375,9 @@ class BrowserSync extends ChangeNotifier {
             await (hasState ? _stateFile : _baseline).readAsString(),
             password,
           );
-          _base = hasState
-              ? Map<String, dynamic>.from(saved['baseline'] as Map)
-              : saved;
+          _base = _syncDocuments(
+            hasState ? Map<String, dynamic>.from(saved['baseline'] as Map) : saved,
+          );
         }
       }
     } catch (_) {
@@ -388,6 +402,7 @@ class BrowserSync extends ChangeNotifier {
           bool relevant(String path) => [
             ..._files,
             'passwords-changed',
+            'quark-session-changed',
           ].contains(path.replaceAll('\\', '/').split('/').last);
           if (!busy && _expectsSavedConfig && !_savedConnectionMatches()) {
             _forgetConnection('同步已在其他窗口断开或更新，请重新配置');
@@ -424,10 +439,14 @@ class BrowserSync extends ChangeNotifier {
   }
 
   String _fingerprint() => [
-    for (final name in [..._files, 'passwords-changed'])
+    for (final file in [
+      for (final name in [..._files, 'passwords-changed'])
+        File('${directory.path}/$name'),
+      if (_quarkSessions?.changeFile case final file?) file,
+    ])
       (() {
-        final stat = File('${directory.path}/$name').statSync();
-        return '$name:${stat.type}:${stat.size}:${stat.modified.microsecondsSinceEpoch}';
+        final stat = file.statSync();
+        return '${file.path}:${stat.type}:${stat.size}:${stat.modified.microsecondsSinceEpoch}';
       })(),
   ].join('|');
 
@@ -438,7 +457,7 @@ class BrowserSync extends ChangeNotifier {
       try {
         if (syncCanonical(await _snapshot()) == syncCanonical(_base) &&
             !_outbox.existsSync() &&
-            !File('${directory.path}/sync-pending.json').existsSync()) {
+            !_pending.existsSync()) {
           return SyncAttempt.unchanged;
         }
       } catch (_) {
@@ -483,19 +502,23 @@ class BrowserSync extends ChangeNotifier {
       final changed =
           platform != newPlatform || gistId != newId || password != newPassword;
       if (changed &&
-          (File('${directory.path}/sync-pending.json').existsSync() ||
-              _outbox.existsSync())) {
+          (_pending.existsSync() || _outbox.existsSync())) {
         throw SyncFailure('上次同步尚未完成，请先使用原配置完成同步');
       }
-      await _vault.invokeMethod<void>('save', {
-        'id': syncCredentialId,
-        'site': 'https://sync.clear-download.invalid',
-        'username': 'sync',
-        'password': jsonEncode({
-          'token': newToken.trim(),
-          'password': newPassword,
-        }),
-      });
+      try {
+        await _vault.invokeMethod<void>('save', {
+          'id': syncCredentialId,
+          'site': 'https://sync.clear-download.invalid',
+          'username': 'sync',
+          'password': jsonEncode({
+            'token': newToken.trim(),
+            'password': newPassword,
+          }),
+        });
+      } on PlatformException catch (error) {
+        if (error.code != 'linux_credential_store') rethrow;
+        throw SyncFailure(error.message ?? '无法保存本机同步凭据');
+      }
       if (_configurationId == null ||
           changed ||
           token != newToken.trim() ||
@@ -512,6 +535,7 @@ class BrowserSync extends ChangeNotifier {
       password = newPassword;
       automatic = newAutomatic;
       if (changed) {
+        _deviceFileConflict = false;
         conflicts = [];
         _conflictReview = null;
         _conflictRevision++;
@@ -535,11 +559,13 @@ class BrowserSync extends ChangeNotifier {
     try {
       if (!_config.existsSync()) return false;
       final data = jsonDecode(_config.readAsStringSync()) as Map;
-      return data['disconnected'] != true &&
+      final matches = data['disconnected'] != true &&
           data['platform'] == platform &&
           data['id'] == gistId &&
           data['generation'] == _configurationId &&
           (data['automatic'] != false) == automatic;
+      if (matches) _deviceFileConflict = data['deviceFileConflict'] == true;
+      return matches;
     } catch (_) {
       return false;
     }
@@ -551,6 +577,7 @@ class BrowserSync extends ChangeNotifier {
     automatic = true;
     _expectsSavedConfig = false;
     _configurationId = null;
+    _deviceFileConflict = false;
     _configurationRevision++;
     _base = {};
     _remoteCache.clear();
@@ -582,9 +609,12 @@ class BrowserSync extends ChangeNotifier {
       // A durable disabled marker prevents any other window from uploading
       // with cached credentials, including if cleanup is interrupted.
       await compute(writeDisabledSyncMarker, directory.path);
-      _forgetConnection('正在清除本机书签、设置、浏览历史和密码…');
+      _forgetConnection('正在清除本机同步数据和登录会话…');
       await _clearLocalPasswords();
-      final revision = await compute(resetLocalBrowserFiles, directory.path);
+      await _quarkSessions?.clear();
+      final downloadDefaults = DownloadSettings.defaults().toJson();
+      if (Platform.isAndroid) downloadDefaults.remove('directory');
+      final revision = await compute(_resetBrowserFiles, (directory.path, downloadDefaults));
       browserProfileResets.value = (
         directory: directory.path,
         revision: revision,
@@ -592,7 +622,7 @@ class BrowserSync extends ChangeNotifier {
       await compute(finishLocalBrowserReset, directory.path);
       // Keep only the empty coordination lock; unlinking a locked file would
       // allow a second process to create a different lock at the same path.
-      status = '已断开同步，本机书签、浏览历史和密码已清除，设置已恢复默认';
+      status = '已断开同步，本机同步数据和登录会话已清除，设置已恢复默认';
     } on FileSystemException {
       if (token.isNotEmpty) {
         throw SyncFailure('其他窗口正在同步或本机文件无法写入，请稍后再断开', retryable: false);
@@ -600,7 +630,7 @@ class BrowserSync extends ChangeNotifier {
       status = '同步已停止，部分本机数据未清除，请再次断开重试';
       throw SyncFailure(status, retryable: false);
     } on PlatformException {
-      status = '同步已停止，本机密码未能全部删除，请再次断开重试';
+      status = '同步已停止，本机凭据未能全部清除，请再次断开重试';
       throw SyncFailure(status, retryable: false);
     } on SyncFailure catch (error) {
       status = '同步已停止，${error.message}';
@@ -618,12 +648,13 @@ class BrowserSync extends ChangeNotifier {
   }
 
   void _write(File file, String content) {
-    withProfileFileWriteLock(file, () {
-      file.parent.createSync(recursive: true);
-      final temp = File('${file.path}.$pid.tmp');
-      temp.writeAsStringSync(content, flush: true);
-      temp.renameSync(file.path);
-    });
+    withProfileFileWriteLock(file, () => _replaceFile(file, content));
+  }
+
+  void _replaceFile(File file, String content) {
+    final temp = File('${file.path}.$pid.tmp');
+    temp.writeAsStringSync(content, flush: true);
+    temp.renameSync(file.path);
   }
 
   void _saveConfig() {
@@ -633,6 +664,7 @@ class BrowserSync extends ChangeNotifier {
         'platform': platform,
         'id': gistId,
         'automatic': automatic,
+        if (_deviceFileConflict) 'deviceFileConflict': true,
         if (_configurationId != null) 'generation': _configurationId,
         'lastSync': lastSync?.toUtc().toIso8601String(),
       }),
@@ -640,19 +672,51 @@ class BrowserSync extends ChangeNotifier {
     _expectsSavedConfig = true;
   }
 
+  static const _downloadSettingsFile = 'settings.json';
+  static const _downloadSettingsKey = 'file:$_downloadSettingsFile';
+  static final _downloadDirectoryRecord = jsonEncode([
+    _downloadSettingsKey,
+    'directory',
+  ]);
+
   static const _files = [
     'browser-settings.json',
     'bookmarks-bar.json',
-    'settings.json',
+    _downloadSettingsFile,
     'bookmarks.json',
   ];
+
+  static Object? _syncFileContents(String name, Object? data) {
+    if (name != _downloadSettingsFile || data is! Map) return data;
+    final settings = Map<String, dynamic>.from(data)..remove('directory');
+    return settings.isEmpty ? null : settings;
+  }
+
+  static Map<String, dynamic> _syncDocuments(Map<String, dynamic> documents) {
+    if (!documents.containsKey(_downloadSettingsKey)) return documents;
+    final settings = _syncFileContents(
+      _downloadSettingsFile,
+      documents[_downloadSettingsKey],
+    );
+    return {
+      for (final entry in documents.entries)
+        if (entry.key != _downloadSettingsKey) entry.key: entry.value,
+      if (settings != null) _downloadSettingsKey: settings,
+    };
+  }
+
+  static SyncState _syncState(Map data) =>
+      SyncState.fromJson(data)..records.remove(_downloadDirectoryRecord);
 
   Future<Map<String, dynamic>> _snapshot() async {
     final result = <String, dynamic>{};
     for (final name in _files) {
       final file = File('${directory.path}/$name');
       if (file.existsSync()) {
-        result['file:$name'] = jsonDecode(file.readAsStringSync());
+        final data = _syncFileContents(name, jsonDecode(file.readAsStringSync()));
+        if (data != null || name != _downloadSettingsFile) {
+          result['file:$name'] = data;
+        }
       }
     }
     for (final login in await loadBrowserLogins()) {
@@ -666,6 +730,8 @@ class BrowserSync extends ChangeNotifier {
         'password': secret,
       };
     }
+    final quark = await _quarkSessions?.read();
+    if (quark != null) result[quarkSessionSyncKey] = encodeQuarkSession(quark);
     return result;
   }
 
@@ -705,6 +771,10 @@ class BrowserSync extends ChangeNotifier {
             throw const FormatException();
           }
         }
+      } else if (entry.key == quarkSessionSyncKey) {
+        if (_quarkSessions == null || decodeQuarkSession(entry.value) == null) {
+          throw const FormatException('无法在当前设备应用夸克同步会话');
+        }
       } else if (entry.key.startsWith('login:')) {
         final record = entry.value as Map;
         final uri = Uri.parse(record['site'] as String);
@@ -729,15 +799,35 @@ class BrowserSync extends ChangeNotifier {
 
   Future<void> _apply(
     Map<String, dynamic> before,
-    Map<String, dynamic> after,
-  ) async {
+    Map<String, dynamic> after, {
+    bool restoring = false,
+  }) async {
     _validate(after);
     // The encrypted journal survives a partial credential/file write.
-    final journal = File('${directory.path}/sync-pending.json');
-    _write(
-      journal,
-      await SyncCipher.encrypt({'before': before, 'after': after}, password),
-    );
+    final oldSession = decodeQuarkSession(before[quarkSessionSyncKey]);
+    final newSession = decodeQuarkSession(after[quarkSessionSyncKey]);
+    final sessionChanged = oldSession != newSession;
+    final previousJournal = !restoring && sessionChanged && _pending.existsSync()
+        ? _pending.readAsStringSync()
+        : null;
+    if (!restoring) {
+      _write(
+        _pending,
+        await SyncCipher.encrypt({'before': before, 'after': after}, password),
+      );
+    }
+    if (sessionChanged &&
+        !await _quarkSessions!.replace(oldSession, newSession)) {
+      // No local write was applied, so retain only an earlier recovery log.
+      if (!restoring) {
+        if (previousJournal == null) {
+          _pending.deleteSync();
+        } else {
+          _write(_pending, previousJournal);
+        }
+      }
+      throw _LocalSyncChanged();
+    }
     final logins = await loadBrowserLogins();
     for (final entry in after.entries.where(
       (entry) => entry.key.startsWith('login:'),
@@ -773,21 +863,50 @@ class BrowserSync extends ChangeNotifier {
       final key = 'file:$name';
       if (syncCanonical(before[key]) == syncCanonical(after[key])) continue;
       final file = File('${directory.path}/$name');
-      if (after.containsKey(key)) {
-        _write(file, jsonEncode(after[key]));
-      } else {
-        withProfileFileWriteLock(file, () {
-          if (file.existsSync()) file.deleteSync();
-        });
-      }
+      withProfileFileWriteLock(file, () {
+        final actual = file.existsSync() ? jsonDecode(file.readAsStringSync()) : null;
+        if (syncCanonical(_syncFileContents(name, actual)) !=
+            syncCanonical(before[key])) {
+          throw _LocalSyncChanged();
+        }
+        if (name == _downloadSettingsFile &&
+            actual is Map &&
+            actual.containsKey('directory')) {
+          _replaceFile(
+            file,
+            jsonEncode({
+              ...?(after[key] as Map?),
+              'directory': actual['directory'],
+            }),
+          );
+        } else if (after.containsKey(key)) {
+          _replaceFile(file, jsonEncode(after[key]));
+        } else if (file.existsSync()) {
+          file.deleteSync();
+        }
+      });
     }
-    if (journal.existsSync()) journal.deleteSync();
+    if (!restoring && _pending.existsSync()) _pending.deleteSync();
+    _appliedDataRevision++;
   }
 
   Future<void> synchronize({
     bool? preferLocal,
     bool automaticRun = false,
     Map<String, String>? resolutions,
+  }) => _synchronize(
+    preferLocal: preferLocal,
+    automaticRun: automaticRun,
+    resolutions: resolutions,
+  );
+
+  Future<void> restoreFromCloud() => _synchronize(restoreCloud: true);
+
+  Future<void> _synchronize({
+    bool? preferLocal,
+    bool automaticRun = false,
+    Map<String, String>? resolutions,
+    bool restoreCloud = false,
   }) async {
     if (_disposed || busy || !configured) return;
     if (!automaticRun) _scheduler.stop();
@@ -796,7 +915,7 @@ class BrowserSync extends ChangeNotifier {
     var reviewChanged = false;
     busy = true;
     conflicts = [];
-    status = '正在同步…';
+    status = restoreCloud ? '正在从云端恢复…' : '正在同步…';
     notifyListeners();
     RandomAccessFile? lock;
     try {
@@ -807,23 +926,45 @@ class BrowserSync extends ChangeNotifier {
         _forgetConnection('同步已在其他窗口断开或更新，请重新配置');
         return;
       }
+      final journal = !restoreCloud && _pending.existsSync()
+          ? await SyncCipher.decrypt(await _pending.readAsString(), password)
+          : null;
+      if (journal?['restoreDevice'] != null) {
+        restoreCloud = true;
+        await _finishCloudRestore(journal!);
+        return;
+      }
+      if (restoreCloud) {
+        final api = _apiFactory(platform, token, gistId);
+        final cloud = await _readCloud(api);
+        if (!cloud.hasData) {
+          throw SyncFailure('云端暂无可恢复的同步数据', retryable: false);
+        }
+        _validate(_syncDocuments(expandSyncRecords(cloud.state.values())));
+        final restore = {
+          'restoreDevice': _newDeviceId(),
+          'state': cloud.state.toJson(),
+        };
+        // Resume this confirmed restore before any later sync can upload.
+        _write(_pending, await SyncCipher.encrypt(restore, password));
+        await _finishCloudRestore(restore);
+        return;
+      }
+      if (automaticRun && _deviceFileConflict) {
+        status = _deviceFileConflictMessage;
+        return;
+      }
       if (_baseline.existsSync() && !_stateFile.existsSync()) {
-        _base = await SyncCipher.decrypt(
-          await _baseline.readAsString(),
-          password,
+        _base = _syncDocuments(
+          await SyncCipher.decrypt(await _baseline.readAsString(), password),
         );
       }
-      final pending = File('${directory.path}/sync-pending.json');
-      if (pending.existsSync()) {
-        final journal = await SyncCipher.decrypt(
-          await pending.readAsString(),
-          password,
-        );
+      if (journal != null) {
         final now = await _snapshot();
         final recovered = mergeSyncRecords(
-          Map<String, dynamic>.from(journal['before'] as Map),
+          _syncDocuments(Map<String, dynamic>.from(journal['before'] as Map)),
           now,
-          Map<String, dynamic>.from(journal['after'] as Map),
+          _syncDocuments(Map<String, dynamic>.from(journal['after'] as Map)),
           preferLocal: preferLocal,
         );
         await _apply(now, recovered);
@@ -836,13 +977,15 @@ class BrowserSync extends ChangeNotifier {
           previousCheckpoint,
           password,
         );
-        observed = SyncState.fromJson(checkpoint['state'] as Map);
-        _base = Map<String, dynamic>.from(checkpoint['baseline'] as Map);
+        observed = _syncState(checkpoint['state'] as Map);
+        _base = _syncDocuments(
+          Map<String, dynamic>.from(checkpoint['baseline'] as Map),
+        );
       }
       final savedStateCanonical = syncCanonical(observed.toJson());
       if (_outbox.existsSync()) {
         observed = observed.merge(
-          SyncState.fromJson(
+          _syncState(
             await SyncCipher.decrypt(await _outbox.readAsString(), password),
           ),
         );
@@ -852,54 +995,14 @@ class BrowserSync extends ChangeNotifier {
       final device = _deviceId();
       final fileName = '$syncDevicePrefix$device.json';
       final api = _apiFactory(platform, token, gistId);
-      final gist = await api.request('GET');
-      if (gist['truncated'] == true) throw SyncFailure('代码片段文件列表不完整，已停止同步');
-      final names =
-          ((gist['files'] as Map?)?.keys.cast<String>() ?? const <String>[])
-              .where(
-                (name) => RegExp(
-                  '^$syncDevicePrefix[a-f0-9]{32}\\.json\$',
-                ).hasMatch(name),
-              )
-              .toList()
-            ..sort();
-      if (names.length > 512) throw SyncFailure('同步设备数量超过限制');
-      var remote = SyncState();
-      final usedCacheKeys = <String>{};
-      if (names.isEmpty) {
-        if (previousCheckpoint != null && observed.records.isNotEmpty) {
-          throw SyncFailure('远端设备同步文件被移除，已保留本地数据');
-        }
-        final legacy = api.content(gist);
-        if (legacy != null) {
-          final documents = await SyncCipher.decrypt(legacy, password);
-          _validate(documents);
-          // Detect any pre-upgrade edits before migrating the shared file.
-          // The register layer below reports migration conflicts using the
-          // same display-safe per-item review as native v2 records.
-          remote = SyncState.legacy(documents);
-        } else if (_base.isNotEmpty) {
-          throw SyncFailure('远端同步文件被移除，已保留本地数据');
-        }
+      final cloud = await _readCloud(
+        api,
+        expectDeviceFiles: previousCheckpoint != null && observed.records.isNotEmpty,
+      );
+      final remote = cloud.state;
+      if (!cloud.hasData && _base.isNotEmpty) {
+        throw SyncFailure('远端同步文件被移除，已保留本地数据');
       }
-      for (final name in names) {
-        final encrypted = api.content(gist, name)!;
-        final cacheKey = '$name:$encrypted';
-        usedCacheKeys.add(cacheKey);
-        var shard = _remoteCache[cacheKey];
-        if (shard == null) {
-          final payload = await SyncCipher.decrypt(encrypted, password);
-          if (payload['device'] !=
-              name.substring(syncDevicePrefix.length, name.length - 5)) {
-            throw const FormatException('Device identity mismatch');
-          }
-          shard = SyncState.fromJson(payload);
-          _validate(expandSyncRecords(shard.values()));
-          _remoteCache[cacheKey] = shard;
-        }
-        remote = remote.merge(shard);
-      }
-      _remoteCache.removeWhere((key, _) => !usedCacheKeys.contains(key));
       final flatLocal = flattenSyncRecords(local);
       // Local edits carry only previously observed clocks: reading the latest
       // remote snapshot must not turn an offline edit into a later causal edit.
@@ -935,13 +1038,13 @@ class BrowserSync extends ChangeNotifier {
           unresolved,
         );
       }
-      final merged = expandSyncRecords(state.values());
+      final merged = _syncDocuments(expandSyncRecords(state.values()));
       _validate(merged);
       if (syncCanonical(local) != syncCanonical(await _snapshot())) {
         throw _LocalSyncChanged();
       }
       final publish =
-          names.isEmpty && state.records.isNotEmpty ||
+          !cloud.hasDeviceFiles && state.records.isNotEmpty ||
           _outbox.existsSync() ||
           syncCanonical(edited.toJson()) != syncCanonical(observed.toJson()) ||
           unresolved.isNotEmpty;
@@ -963,7 +1066,9 @@ class BrowserSync extends ChangeNotifier {
         _write(_outbox, payload);
         await api.request('PATCH', payload, fileName);
         if (api.content(await api.request('GET'), fileName) != payload) {
-          throw SyncFailure('设备同步文件发生冲突，请检查是否复制了整份用户数据目录');
+          _deviceFileConflict = true;
+          _saveConfig();
+          throw SyncFailure(_deviceFileConflictMessage, retryable: false);
         }
       }
       final current = await _snapshot();
@@ -983,16 +1088,7 @@ class BrowserSync extends ChangeNotifier {
           syncCanonical(_base) != syncCanonical(merged)) {
         _write(_baseline, await SyncCipher.encrypt(merged, password));
       }
-      _base = merged;
-      if (_outbox.existsSync()) _outbox.deleteSync();
-      lastSync = DateTime.now();
-      _saveConfig();
-      status = '同步成功';
-      conflicts = [];
-      _conflictReview = null;
-      _conflictRevision++;
-      _lastAttempt = SyncAttempt.success;
-      _localFingerprint = _fingerprint();
+      _completeSync(merged, '同步成功');
     } on SyncConflict catch (error) {
       conflicts = error.keys;
       final reviewKeys =
@@ -1005,18 +1101,24 @@ class BrowserSync extends ChangeNotifier {
       status = reviewChanged ? '冲突内容已变化，请重新检查并选择' : '两端有不同修改，请逐项选择保留的版本';
     } on SyncFailure catch (error) {
       status = error.message;
-      _lastAttempt = error.retryable ? SyncAttempt.retry : SyncAttempt.blocked;
+      _lastAttempt = error.retryable && !restoreCloud
+          ? SyncAttempt.retry
+          : SyncAttempt.blocked;
       _scheduler.retryAfter = error.retryAfter;
     } on _LocalSyncChanged {
-      status = '本地数据已变更，将合并最新修改后重试';
-      _lastAttempt = SyncAttempt.deferred;
+      status = restoreCloud
+          ? '恢复期间本机数据发生变化，请再次点「以云端为准」'
+          : '本地数据已变更，将合并最新修改后重试';
+      _lastAttempt = restoreCloud ? SyncAttempt.blocked : SyncAttempt.deferred;
     } on SecretBoxAuthenticationError {
       status = '同步密码不一致，或远端文件已损坏';
     } on FileSystemException {
       status = '同步数据正在被其他窗口使用，或本地无法写入';
-      _lastAttempt = SyncAttempt.retry;
-    } on PlatformException {
-      status = '无法读写本机凭据，请稍后重试';
+      _lastAttempt = restoreCloud ? SyncAttempt.blocked : SyncAttempt.retry;
+    } on PlatformException catch (error) {
+      status = error.code == 'linux_credential_store'
+          ? error.message ?? '无法读写本机凭据'
+          : '无法读写本机凭据，请稍后重试';
     } catch (_) {
       status = '同步失败，请检查远端文件格式和配置';
     } finally {
@@ -1029,22 +1131,111 @@ class BrowserSync extends ChangeNotifier {
     }
   }
 
-  String _deviceId() {
-    final file = File('${directory.path}/sync-device.json');
-    if (file.existsSync()) {
-      final id = jsonDecode(file.readAsStringSync())['id'] as String;
-      if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(id)) {
-        throw const FormatException();
+  Future<({SyncState state, bool hasDeviceFiles, bool hasData})> _readCloud(
+    GistSyncApi api, {
+    bool expectDeviceFiles = false,
+  }) async {
+    final gist = await api.request('GET');
+    if (gist['truncated'] == true) {
+      throw SyncFailure('代码片段文件列表不完整，已停止同步');
+    }
+    final names = ((gist['files'] as Map?)?.keys.cast<String>() ?? const <String>[])
+        .where((name) => RegExp('^$syncDevicePrefix[a-f0-9]{32}\\.json\$').hasMatch(name))
+        .toList()
+      ..sort();
+    if (names.length > 512) throw SyncFailure('同步设备数量超过限制');
+    if (names.isEmpty) {
+      if (expectDeviceFiles) {
+        throw SyncFailure('远端设备同步文件被移除，已保留本地数据');
       }
+      _remoteCache.clear();
+      final legacy = api.content(gist);
+      if (legacy == null) {
+        return (state: SyncState(), hasDeviceFiles: false, hasData: false);
+      }
+      final documents = _syncDocuments(await SyncCipher.decrypt(legacy, password));
+      _validate(documents);
+      return (state: SyncState.legacy(documents), hasDeviceFiles: false, hasData: true);
+    }
+
+    var remote = SyncState();
+    final usedCacheKeys = <String>{};
+    for (final name in names) {
+      final encrypted = api.content(gist, name)!;
+      final cacheKey = '$name:$encrypted';
+      usedCacheKeys.add(cacheKey);
+      var shard = _remoteCache[cacheKey];
+      if (shard == null) {
+        final payload = await SyncCipher.decrypt(encrypted, password);
+        if (payload['device'] !=
+            name.substring(syncDevicePrefix.length, name.length - 5)) {
+          throw const FormatException('Device identity mismatch');
+        }
+        shard = _syncState(payload);
+        _validate(expandSyncRecords(shard.values()));
+        _remoteCache[cacheKey] = shard;
+      }
+      remote = remote.merge(shard);
+    }
+    _remoteCache.removeWhere((key, _) => !usedCacheKeys.contains(key));
+    return (state: remote, hasDeviceFiles: true, hasData: true);
+  }
+
+  Future<void> _finishCloudRestore(Map<String, dynamic> journal) async {
+    final state = _syncState(journal['state'] as Map);
+    final device = journal['restoreDevice'] as String;
+    _validateDeviceId(device);
+    final remote = _syncDocuments(expandSyncRecords(state.values()));
+    _validate(remote);
+    final local = await _snapshot();
+    if (syncCanonical(local) != syncCanonical(remote)) {
+      await _apply(local, remote, restoring: true);
+    }
+    _write(_stateFile, await SyncCipher.encrypt({
+      'state': state.toJson(),
+      'baseline': remote,
+    }, password));
+    _write(_baseline, await SyncCipher.encrypt(remote, password));
+    _write(_device, jsonEncode({'id': device}));
+    _completeSync(remote, '已按云端数据恢复');
+    _pending.deleteSync();
+  }
+
+  void _completeSync(Map<String, dynamic> merged, String message) {
+    _base = merged;
+    if (_outbox.existsSync()) _outbox.deleteSync();
+    _deviceFileConflict = false;
+    lastSync = DateTime.now();
+    _saveConfig();
+    status = message;
+    conflicts = [];
+    _conflictReview = null;
+    _conflictRevision++;
+    _lastAttempt = SyncAttempt.success;
+    _localFingerprint = _fingerprint();
+  }
+
+  String _deviceId() {
+    if (_device.existsSync()) {
+      final id = jsonDecode(_device.readAsStringSync())['id'] as String;
+      _validateDeviceId(id);
       return id;
     }
+    final id = _newDeviceId();
+    _write(_device, jsonEncode({'id': id}));
+    return id;
+  }
+
+  static void _validateDeviceId(String id) {
+    if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(id)) throw const FormatException();
+  }
+
+  static String _newDeviceId() {
     final random = Random.secure();
-    final id = List.generate(
+    return List.generate(
       16,
       (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
     ).join();
-    _write(file, jsonEncode({'id': id}));
-    return id;
   }
 
   @override
@@ -1057,9 +1248,16 @@ class BrowserSync extends ChangeNotifier {
   }
 }
 
+String _resetBrowserFiles((String, Map<String, dynamic>) request) =>
+    resetLocalBrowserFiles(request.$1, downloadSettings: request.$2);
+
 Future<void> _clearSavedPasswordsInBackground() async {
+  if (Platform.isLinux || Platform.isMacOS) {
+    await _vault.invokeMethod<void>('clear');
+    return;
+  }
   final executable = File(
-    '${File(Platform.resolvedExecutable).parent.path}/clear_download_cleanup.exe',
+    '${File(Platform.resolvedExecutable).parent.path}/lightly_cleanup.exe',
   );
   if (!Platform.isWindows || !await executable.exists()) {
     throw SyncFailure('缺少本机清理工具，请完整安装新版程序', retryable: false);

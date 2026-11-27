@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import 'bookmark_store.dart';
 import 'browser_list_search.dart';
+import 'desktop_paths.dart';
 
 typedef BrowserVisit = ({String url, String title, DateTime time});
 
@@ -19,10 +20,10 @@ class BrowserHistory extends ChangeNotifier {
   List<BrowserVisit>? _visits;
 
   static File? _profileFile() {
-    final local = Platform.environment['LOCALAPPDATA'];
+    final local = desktopDataPath;
     return local == null
         ? null
-        : File('$local/ClearDownload/browser-history.json');
+        : File('$local/browser-history.json');
   }
 
   List<BrowserVisit> get visits => _visits ??= List.unmodifiable(_read());

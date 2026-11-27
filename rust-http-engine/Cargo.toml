@@ -12,8 +12,15 @@ tiny_http = "0.12"
 librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 base64 = "0.22"
+flate2 = "1"
+regex = "1"
 
 sha2 = "0.10"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+if-addrs = "0.13"
+qrcode = { version = "0.14", default-features = false }
+ring = "0.17"
 
 [patch.crates-io]
 librqbit = { path = "vendor/librqbit" }

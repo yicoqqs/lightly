@@ -10,18 +10,34 @@ import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 
+import 'desktop_paths.dart';
+
 import 'bookmark_html.dart';
 import 'bookmark_store.dart';
+import 'bilibili_video.dart';
+import 'bilibili_video_dialog.dart';
+import 'browser_chrome.dart';
 import 'browser_history.dart';
 import 'browser_list_search.dart';
+import 'browser_navigation.dart';
 import 'browser_passwords.dart';
 import 'browser_privacy_settings.dart';
 import 'browser_settings.dart';
 import 'cast_dialog.dart';
 import 'dlna_cast.dart';
+import 'douyin_video.dart';
+import 'douyin_video_dialog.dart';
+import 'download_engine.dart';
+import 'quick_transfer.dart';
+import 'quick_transfer_panel.dart';
+import 'task_folder.dart';
+import 'video_download_dialog.dart';
+import 'video_playlist.dart';
 import 'windows_video_player.dart';
+import 'linux_video_player.dart';
 import 'browser_site_data.dart';
 import 'browser_sync.dart';
+import 'quark_session_sync.dart';
 import 'browser_profile_reset.dart';
 
 typedef _BookmarkRow = ({String? url, String? folder});
@@ -224,29 +240,38 @@ class _BookmarkMenuPanelProbeState extends State<_BookmarkMenuPanelProbe> {
   Widget build(BuildContext context) => widget.child;
 }
 
-enum _VideoControls { speed, subtitles, audio }
+enum _VideoControls { speed, subtitles, audio, cast, playlist }
 
 class BrowserHome extends StatefulWidget {
   const BrowserHome({
     super.key,
     required this.downloads,
     this.onBrowserDownload,
+    this.onWindowClose,
+    this.downloadEngine,
+    this.privateBrowser = false,
+    this.initialUrl,
+    this.initialVideo,
     this.bookmarksFile,
     this.chooseBookmarkHtmlFile,
   });
 
-  static bool openVideoTab(
+  static Future<bool> openVideoTab(
     BuildContext context,
     String media,
     String title, {
-    required int Function() resumePosition,
-    required VideoTrackPreference? Function() savedTracks,
-    required ValueChanged<int> onProgress,
-    required ValueChanged<VideoTrackPreference> onTracks,
+    required VideoPlaybackHistory history,
     required Future<void> Function(bool Function(), bool) onRetry,
-  }) {
-    return context.findAncestorStateOfType<_BrowserHomeState>()?._openVideoTab(
-      media, title, resumePosition, savedTracks, onProgress, onTracks, onRetry,
+    VideoPlaybackHistory? Function(String path)? historyForFile,
+    bool Function()? stillRequested,
+  }) async {
+    return await context.findAncestorStateOfType<_BrowserHomeState>()?._openVideoTab(
+      media,
+      title,
+      history: history,
+      onRetry: onRetry,
+      historyForFile: historyForFile,
+      stillRequested: stillRequested,
     ) ?? false;
   }
 
@@ -258,6 +283,11 @@ class BrowserHome extends StatefulWidget {
   final File? bookmarksFile;
   final Future<File?> Function(bool export)? chooseBookmarkHtmlFile;
   final Future<void> Function(String url, String name)? onBrowserDownload;
+  final Future<void> Function()? onWindowClose;
+  final DownloadEngine? Function()? downloadEngine;
+  final bool privateBrowser;
+  final String? initialUrl;
+  final String? initialVideo;
 
   @override
   State<BrowserHome> createState() => _BrowserHomeState();
@@ -270,6 +300,7 @@ class _BrowserTab {
   BrowserVisit? lastVisit;
   String? pendingUrl;
   bool loading = false;
+  bool pageClosed = false;
   ({int? code, bool httpsUpgrade})? connectionFailure;
   double? loadingProgress;
   int navigation = 0;
@@ -307,7 +338,9 @@ class _BrowserHomeState extends State<BrowserHome> {
   }
 
   Future<void> _recordVisit(BrowserVisit visit, {String? updatedTitle}) async {
-    if (_cloudSync?.clearingLocalData == true || !_preferences.recordHistory)
+    if (widget.privateBrowser ||
+        _cloudSync?.clearingLocalData == true ||
+        !_preferences.recordHistory)
       return;
     try {
       if (updatedTitle == null) {
@@ -322,8 +355,8 @@ class _BrowserHomeState extends State<BrowserHome> {
 
   File? get _bookmarkFile {
     if (widget.bookmarksFile case final file?) return file;
-    final local = Platform.environment['LOCALAPPDATA'];
-    return local == null ? null : File('$local/ClearDownload/bookmarks.json');
+    final local = desktopDataPath;
+    return local == null ? null : File('$local/bookmarks.json');
   }
 
   Map<String, String> _bookmarks = {};
@@ -795,6 +828,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     }
     if (!mounted) return;
     await _showTabDialog<void>(
+      keepWebPageVisible: !fromManager,
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, refreshTree) {
           void submit() {
@@ -913,6 +947,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
           return AlertDialog(
             title: Text(existing == null ? '已添加书签' : '编辑书签'),
+            constraints: const BoxConstraints.tightFor(width: 500),
             scrollable: true,
             content: Column(
               mainAxisSize: MainAxisSize.min,
@@ -1057,11 +1092,14 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         : File('${directory.path}/bookmarks-bar.json');
   }
 
-  Future<void> _setNativeBookmarksBar(bool visible) =>
-      _channel.invokeMethod<void>(
-        visible ? 'showBookmarksBar' : 'hideBookmarksBar',
-        {'id': _active},
-      );
+  Future<void> _setNativeBookmarksBar(bool visible) async {
+    // Linux updates the native page bounds after Flutter lays out the toolbar.
+    if (Platform.isLinux) return;
+    await _channel.invokeMethod<void>(
+      visible ? 'showBookmarksBar' : 'hideBookmarksBar',
+      {'id': _active},
+    );
+  }
 
   Future<void> _restoreBookmarksBar() async {
     if (_changingBookmarksBar) return;
@@ -3807,72 +3845,440 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   }
 
   static const _channel = MethodChannel('clear_download/browser');
-  static const _downloads = -1;
+  static const _downloads = browserDownloadsTab;
   static const _historyTab = -3;
   static const _bookmarksTab = -4;
   static const _settingsTab = -5;
   static const _playerTab = -6;
   static const _castRemoteTab = -7;
-  WindowsVideoTab? _videoTab;
+  static final _videoPlayerTheme = ThemeData(
+    useMaterial3: true,
+    colorScheme: ColorScheme.fromSeed(
+      seedColor: const Color(0xffb92330),
+      brightness: Brightness.dark,
+    ),
+    fontFamily: 'Segoe UI',
+    fontFamilyFallback: const ['Microsoft YaHei UI'],
+    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+    iconButtonTheme: IconButtonThemeData(
+      style: IconButton.styleFrom(
+        minimumSize: const Size(32, 32),
+        padding: EdgeInsets.zero,
+        iconSize: 20,
+      ),
+    ),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(
+        minimumSize: const Size(0, 32),
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+      ),
+    ),
+  );
+
+  DesktopVideoTab? _videoTab;
+  Object? _videoOpenRequest;
   Timer? _videoFullscreenPoll;
+  Timer? _videoEndPoll;
+  VideoPlaylist? _videoPlaylist;
+  Object? _playlistScan;
+  DesktopVideoTab? _switchingVideo;
+  VideoPlaybackHistory? Function(String path)? _historyForPlaylistFile;
+  bool _handledVideoEnd = false;
   int _videoFullscreenFlags = 0;
   bool get _playerFullscreen =>
       _active == _playerTab && (_videoFullscreenFlags & 1) != 0;
   bool get _playerDockVisible => (_videoFullscreenFlags & 2) != 0;
 
-  void _watchVideoFullscreen(WindowsVideoTab tab) {
+  void _watchVideoFullscreen(DesktopVideoTab tab) {
     _videoFullscreenPoll?.cancel();
     _videoFullscreenFlags = tab.fullscreenFlags;
-    _videoFullscreenPoll = Timer.periodic(const Duration(milliseconds: 120), (_) {
+    _videoFullscreenPoll = Timer.periodic(const Duration(milliseconds: 60), (_) {
       final flags = tab.fullscreenFlags;
       if (mounted && identical(tab, _videoTab) && flags != _videoFullscreenFlags) {
-        setState(() => _videoFullscreenFlags = flags);
+        setState(() {
+          _videoFullscreenFlags = flags;
+          if ((flags & 1) != 0 &&
+              !_playerDockVisible &&
+              _videoControls != _VideoControls.playlist) {
+            _videoControls = null;
+          }
+        });
       }
     });
   }
+
+  Future<void> _scanVideoPlaylist(DesktopVideoTab video) async {
+    final scan = _playlistScan = Object();
+    final playlist = await VideoPlaylist.load(video.media);
+    if (!mounted || !identical(video, _videoTab) || scan != _playlistScan) {
+      return;
+    }
+    setState(() {
+      _playlistScan = null;
+      if (listEquals(playlist?.items, _videoPlaylist?.items)) return;
+      playlist?.setMode(_videoPlaylist?.mode ?? VideoPlaylistMode.sequential);
+      _videoPlaylist = playlist;
+    });
+  }
+
+  void _watchVideoEnd(DesktopVideoTab video) {
+    _videoEndPoll?.cancel();
+    _handledVideoEnd = false;
+    if (!File(video.media).isAbsolute) return;
+    _videoEndPoll = Timer.periodic(const Duration(milliseconds: 250), (_) {
+      final playlist = _videoPlaylist;
+      if (playlist == null || identical(_switchingVideo, video) ||
+          identical(_castingLocalVideo, video)) return;
+      if (video.timelineData?['ended'] != true) {
+        _handledVideoEnd = false;
+        return;
+      }
+      if (_handledVideoEnd) return;
+      _handledVideoEnd = true;
+      final next = playlist.nextOnEnd;
+      if (next == null) return;
+      if (next == playlist.currentIndex) {
+        video.togglePause();
+      } else {
+        unawaited(_playPlaylistItem(video, next));
+      }
+    });
+  }
+
+  VoidCallback? _episodeAction(DesktopVideoTab video, {required bool forward}) {
+    final index = _videoPlaylist?.adjacent(forward: forward);
+    return index == null ? null : () => unawaited(_playPlaylistItem(video, index));
+  }
+
   Future<void> Function(bool startOver)? _retryVideo;
   bool _videoStartedFromSavedPosition = false;
   final _videoFocus = FocusNode(debugLabel: "Video tab");
   bool _videoMenuOpen = false;
   _VideoControls? _videoControls;
+  double _videoPopupRight = 8;
 
-  void _toggleVideoControls(_VideoControls controls) {
-    setState(() => _videoControls = _videoControls == controls ? null : controls);
+  void _toggleVideoControls(_VideoControls controls, BuildContext anchor) {
+    if (_videoControls == controls) {
+      _closeVideoControls();
+    } else {
+      final viewportWidth = MediaQuery.sizeOf(anchor).width;
+      final box = anchor.findRenderObject();
+      final right = box is RenderBox && box.hasSize
+          ? viewportWidth - box.localToGlobal(box.size.topRight(Offset.zero)).dx
+          : 8.0;
+      setState(() {
+        _videoControls = controls;
+        _videoPopupRight = right.clamp(
+          8.0,
+          (viewportWidth - 248).clamp(8.0, viewportWidth),
+        );
+      });
+      if (controls == _VideoControls.playlist) {
+        unawaited(_scanVideoPlaylist(_videoTab!));
+      }
+    }
   }
 
-  bool _openVideoTab(
+  void _closeVideoControls() {
+    setState(() => _videoControls = null);
+    _videoFocus.requestFocus();
+  }
+
+  Widget _videoActions(DesktopVideoTab video) => LayoutBuilder(
+    builder: (context, constraints) {
+      final compact = constraints.maxWidth < 700;
+
+      Widget action(
+        IconData icon,
+        String label,
+        void Function(BuildContext) onPressed, {
+        bool? selected,
+      }) => Builder(builder: (anchor) => Semantics(
+        selected: selected,
+        child: compact
+            ? IconButton(
+                tooltip: label,
+                isSelected: selected,
+                style: selected == true
+                    ? IconButton.styleFrom(backgroundColor: Colors.white12)
+                    : null,
+                onPressed: () => onPressed(anchor),
+                icon: Icon(icon),
+              )
+            : TextButton.icon(
+                style: selected == true
+                    ? TextButton.styleFrom(backgroundColor: Colors.white12)
+                    : null,
+                onPressed: () => onPressed(anchor),
+                icon: Icon(icon),
+                label: selected == null
+                    ? Text(label)
+                    : Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [Text(label), const Icon(Icons.arrow_drop_down, size: 16)],
+                      ),
+              ),
+      ));
+
+      return Wrap(
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          action(
+            Icons.speed,
+            '倍速 ${WindowsVideoTab.speedLabels[video.speedIndex]}',
+            (anchor) => _toggleVideoControls(_VideoControls.speed, anchor),
+            selected: _videoControls == _VideoControls.speed,
+          ),
+          action(
+            Icons.subtitles_outlined,
+            '字幕',
+            (anchor) => _toggleVideoControls(_VideoControls.subtitles, anchor),
+            selected: _videoControls == _VideoControls.subtitles,
+          ),
+          action(
+            Icons.audiotrack_outlined,
+            '音轨',
+            (anchor) => _toggleVideoControls(_VideoControls.audio, anchor),
+            selected: _videoControls == _VideoControls.audio,
+          ),
+          action(
+            Icons.cast,
+            '投屏',
+            (anchor) => _toggleVideoControls(_VideoControls.cast, anchor),
+            selected: _videoControls == _VideoControls.cast,
+          ),
+          action(
+            _playerFullscreen ? Icons.fullscreen_exit : Icons.fullscreen,
+            _playerFullscreen ? '退出全屏' : '全屏',
+            (_) => video.toggleFullscreen(),
+          ),
+          Builder(
+            builder: (anchor) => IconButton(
+              tooltip: '播放列表',
+              isSelected: _videoControls == _VideoControls.playlist,
+              style: _videoControls == _VideoControls.playlist
+                  ? IconButton.styleFrom(backgroundColor: Colors.white12)
+                  : null,
+              onPressed: File(video.media).isAbsolute
+                  ? () => _toggleVideoControls(_VideoControls.playlist, anchor)
+                  : null,
+              icon: const Icon(Icons.playlist_play_rounded),
+            ),
+          ),
+        ],
+      );
+    },
+  );
+
+  Future<DesktopVideoTab?> _createVideoTab(
     String media,
     String title,
-    int Function() resumePosition,
-    VideoTrackPreference? Function() savedTracks,
-    ValueChanged<int> onProgress,
-    ValueChanged<VideoTrackPreference> onTracks,
-    Future<void> Function(bool Function(), bool) onRetry,
-  ) {
-    _videoTab?.saveProgress();
-    final position = resumePosition();
-    final tab = WindowsVideoPlayer.openTab(
+    int position,
+    VideoPlaybackHistory history,
+  ) async {
+    final tracks = history.savedTracks();
+    if (Platform.isMacOS) return null;
+    if (Platform.isLinux) {
+      return LinuxVideoTab.open(
+        media,
+        title,
+        resumeMs: position,
+        savedTracks: tracks,
+        history: history,
+      );
+    }
+    return WindowsVideoPlayer.openTab(
       media,
       title,
       resumeMs: position,
-      savedTracks: savedTracks(),
-      onProgress: onProgress,
-      onTracks: onTracks,
+      savedTracks: tracks,
+      onProgress: history.onProgress,
+      onTracks: history.onTracks,
     );
+  }
+
+  Future<bool> _openVideoTab(
+    String media,
+    String title, {
+    required VideoPlaybackHistory history,
+    required Future<void> Function(bool Function(), bool) onRetry,
+    VideoPlaybackHistory? Function(String path)? historyForFile,
+    bool Function()? stillRequested,
+  }) async {
+    final request = _videoOpenRequest = Object();
+    _videoTab?.saveProgress();
+    final position = history.resumePosition();
+    final tab = await _createVideoTab(media, title, position, history);
+    if (!mounted || !identical(request, _videoOpenRequest) || stillRequested?.call() == false) {
+      tab?.dispose();
+      return true;
+    }
     if (tab == null) return false;
+    _videoPlaylist = null;
+    _playlistScan = null;
+    _historyForPlaylistFile = historyForFile;
+    _installVideoTab(tab, position);
+    _retryVideo = (startOver) =>
+        onRetry(() => mounted && identical(_videoTab, tab), startOver);
+    _videoControls = null;
+    _select(_playerTab);
+    if (File(media).isAbsolute) unawaited(_scanVideoPlaylist(tab));
+    return true;
+  }
+
+  void _installVideoTab(DesktopVideoTab tab, int startPosition) {
     _videoTab?.hide();
     _videoTab?.dispose();
     _videoTab = tab;
+    _videoStartedFromSavedPosition = startPosition > 0;
     _watchVideoFullscreen(tab);
-    _retryVideo = (startOver) =>
-        onRetry(() => mounted && identical(_videoTab, tab), startOver);
-    _videoStartedFromSavedPosition = position > 0;
-    _videoControls = null;
-    _select(_playerTab);
-    return true;
+    _watchVideoEnd(tab);
+  }
+
+  VideoPlaybackHistory _localVideoHistory() => (
+    resumePosition: () => 0,
+    savedTracks: () => null,
+    onProgress: (_) {},
+    onTracks: (_) {},
+  );
+
+  Future<void> _playPlaylistItem(
+    DesktopVideoTab video,
+    int index, {
+    bool retry = false,
+    bool startOver = false,
+    int? resumeMs,
+    bool? paused,
+  }) async {
+    final playlist = _videoPlaylist;
+    bool isCurrent() => mounted && identical(_videoTab, video);
+    if (!isCurrent() ||
+        playlist == null ||
+        identical(_switchingVideo, video) ||
+        (!retry && index == playlist.currentIndex)) {
+      return;
+    }
+    _switchingVideo = video;
+    try {
+      final item = playlist.items[index];
+      if (!await File(item.path).exists()) {
+        throw const FileSystemException('视频文件不存在');
+      }
+      if (!isCurrent() || !identical(playlist, _videoPlaylist)) return;
+      final fullscreen = (video.fullscreenFlags & 1) != 0;
+      if (fullscreen) {
+        video.exitFullscreen();
+        // Only one native video window can own the runner's fullscreen state.
+        for (var attempt = 0; attempt < 20; attempt++) {
+          if (!isCurrent() || (video.fullscreenFlags & 1) == 0) break;
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        if (!isCurrent() || !identical(playlist, _videoPlaylist)) return;
+        if ((video.fullscreenFlags & 1) != 0) {
+          throw StateError('无法切换全屏视频');
+        }
+      }
+      video.saveProgress();
+      final timeline = video.timelineData;
+      final history = _historyForPlaylistFile?.call(item.path) ?? _localVideoHistory();
+      final position = startOver ? 0 : resumeMs ?? history.resumePosition();
+      final next = await _createVideoTab(item.path, item.name, position, history);
+      if (!isCurrent() || !identical(playlist, _videoPlaylist)) {
+        next?.dispose();
+        return;
+      }
+      if (next == null) throw StateError('无法打开内置播放器');
+      next.selectSpeed(video.speedIndex);
+      setState(() {
+        playlist.currentIndex = index;
+        if (_videoControls != _VideoControls.playlist) _videoControls = null;
+        _installVideoTab(next, position);
+        _retryVideo = (fromStart) =>
+            _playPlaylistItem(next, index, retry: true, startOver: fromStart);
+      });
+      unawaited(_restoreEpisodePresentation(
+        next,
+        fullscreen: fullscreen,
+        volume: timeline?['volume'] as int?,
+        muted: timeline?['muted'] == true,
+        paused: paused,
+      ));
+    } catch (_) {
+      if (mounted && identical(_videoTab, video)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('无法打开播放列表中的视频')),
+        );
+      }
+    } finally {
+      if (identical(_switchingVideo, video)) _switchingVideo = null;
+    }
+  }
+
+  Future<void> _restoreEpisodePresentation(
+    DesktopVideoTab video, {
+    required bool fullscreen,
+    required int? volume,
+    required bool muted,
+    bool? paused,
+  }) async {
+    var enterFullscreen = fullscreen;
+    for (var attempt = 0; attempt < 50; attempt++) {
+      if (!mounted || !identical(_videoTab, video)) return;
+      final timeline = video.timelineData;
+      if (timeline != null) {
+        if (enterFullscreen && _active == _playerTab) {
+          if ((video.fullscreenFlags & 1) == 0) video.toggleFullscreen();
+          enterFullscreen = false;
+        }
+        if (timeline['phase'] == 'error') return;
+        if (timeline['volume'] != null) {
+          if (volume != null) video.setVolume(volume);
+          if (muted != (timeline['muted'] == true)) video.toggleMute();
+          if (paused != null) video.setPaused(paused);
+          return;
+        }
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+  }
+
+  Future<void> _openLocalVideo(String path) async {
+    final file = File(path);
+    final exists = await file.exists();
+    if (!mounted) return;
+    if (exists) {
+      try {
+        if (Platform.isMacOS) {
+          await const MethodChannel('clear_download/linux_files')
+              .invokeMethod<int>('playMedia', {
+                'source': file.absolute.path,
+                'title': file.uri.pathSegments.last,
+              });
+          return;
+        }
+        if (await _openVideoTab(
+          file.absolute.path,
+          file.uri.pathSegments.last,
+          history: _localVideoHistory(),
+          onRetry: (stillCurrent, _) async {
+            if (stillCurrent()) await _openLocalVideo(path);
+          },
+        )) {
+          return;
+        }
+      } on Exception {
+        // The window or the video file may have become unavailable.
+      } on StateError {
+        // Failure to start playback is shown below.
+      }
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('无法打开该视频文件')),
+    );
   }
   static const _browserMenuShadowInset = 2.0;
-  static const _ink = Color(0xff514365);
+  static const _ink = BrowserChrome.ink;
   final _tabs = <_BrowserTab>[_BrowserTab(0)];
   final _closedTabs = <({String url, String title})>[];
   static const _pinnedTabWidth = 44.0;
@@ -3889,6 +4295,15 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   final _bookmarkScroll = ScrollController(keepScrollOffset: false);
   final _bookmarkSearch = TextEditingController();
   final _tabScroll = ScrollController();
+  final _tabStripKey = GlobalKey();
+  final _tabListKey = GlobalKey();
+  Rect? _reportedTabStrip;
+  bool _tabStripReportPending = false;
+  _BrowserTab? _draggedTab;
+  bool _droppingTab = false;
+  ({double x, bool pinned})? _tabDropHover;
+  double? _tabDropLine;
+  Timer? _tabDragScroll;
   final _tabPickerSearch = TextEditingController();
   final _tabPickerFocus = FocusNode();
   final _tabPickerAnchor = GlobalKey();
@@ -3902,9 +4317,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   int? _hoveredTab;
   double _tabWidth = 0;
   double _tabViewport = 0;
-  int _active = 0;
+  final _navigation = BrowserNavigation();
+  int get _active => _navigation.active;
   int _nextId = 1;
-  bool _downloadsOpen = false;
+  bool get _downloadsOpen => _navigation.downloadsOpen;
   bool _historyOpen = false;
   bool _bookmarksOpen = false;
   bool _settingsOpen = false;
@@ -3989,9 +4405,21 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   bool _maximized = false;
   int? _devToolsTab;
   ({int id, Rect bounds, bool horizontal, bool active})? _devToolsSplitter;
+  bool _linuxDevToolsSplitterHovered = false;
   final _mobilePreviews = <int, ({int width, int height})>{};
   final _mobilePreviewBounds = <int, ({double left, double width})>{};
   final _mobilePreviewOptions = <int, _DevicePreviewOptions>{};
+  final _linuxPageKey = GlobalKey();
+  int? _reportedLinuxPageTop;
+  late final _quickTransfer = QuickTransferController(
+    privateWindow: widget.privateBrowser,
+  );
+  final _quickTransferWidth = ValueNotifier<double?>(null);
+  late final _quickTransferLayoutChanges = Listenable.merge([
+    _quickTransfer,
+    _quickTransferWidth,
+  ]);
+  ({int right, int top, bool drop})? _reportedQuickTransfer;
   String? _error;
   Future<void> _downloadDialogs = Future.value();
 
@@ -4008,6 +4436,45 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       // Show the storage error when the user opens bookmarks.
     }
     _channel.setMethodCallHandler((call) async {
+      if (call.method == 'quickTransferDrop' && mounted) {
+        final paths = call.arguments;
+        if (_quickTransfer.visible && paths is List) {
+          await _quickTransfer.addPaths(paths.whereType<String>().toList());
+        }
+        return;
+      }
+      if (call.method == 'prepareWindowClose' && mounted) {
+        await _prepareWindowClose();
+        return;
+      }
+      if (call.method == 'tabClosed' && mounted) {
+        final tab = _tabs.where((tab) => tab.id == call.arguments).firstOrNull;
+        if (tab == null || !tab.requestedPage) return;
+        if (_active == tab.id) _clearTabPreview();
+        setState(() {
+          tab.url = tab.pendingUrl ?? tab.url;
+          tab.pendingUrl = null;
+          tab.loading = false;
+          tab.loadingProgress = null;
+          tab.pageClosed = true;
+          tab.connectionFailure = (code: null, httpsUpgrade: false);
+          tab.back = false;
+          tab.forward = false;
+        });
+        return;
+      }
+      if (call.method == 'tabDragHover' && mounted) {
+        final args = call.arguments as Map?;
+        _setTabDropHover(
+          (args?['x'] as num?)?.toDouble(),
+          args?['pinned'] == true,
+        );
+        return;
+      }
+      if (call.method == 'tabReceived' && mounted) {
+        _receiveTab(call.arguments as Map);
+        return;
+      }
       if (call.method == 'startupBrowserReady' && mounted) {
         _startupBrowserReady = call.arguments != false;
         final home = _startupHome;
@@ -4075,6 +4542,34 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         }
         return;
       }
+      if (call.method == 'openWebLink' && mounted) {
+        final data = call.arguments;
+        if (data is Map && data['url'] is String) {
+          unawaited(_openWebLink(
+            data['url'] as String,
+            background: data['background'] == true,
+          ));
+        }
+        return;
+      }
+      if (call.method == 'openLocalVideo' && mounted) {
+        final path = call.arguments;
+        if (path is String) unawaited(_openLocalVideo(path));
+        return;
+      }
+      if (call.method == 'openDroppedPdf' && mounted) {
+        final data = call.arguments;
+        final tab = _current;
+        if (data is Map &&
+            tab != null &&
+            data['id'] == tab.id &&
+            !tab.requestedPage &&
+            data['path'] is String) {
+          final pdf = Uri.file(data['path'] as String, windows: true);
+          unawaited(_navigate(pdf.toString(), droppedPdf: pdf));
+        }
+        return;
+      }
       if (call.method == 'shortcut' && mounted) {
         switch (call.arguments) {
           case 65:
@@ -4085,6 +4580,8 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             _bookmarkCurrentPage();
           case 72:
             unawaited(_openHistory());
+          case 78:
+            unawaited(_send('newWindow', _active));
           case 79:
             _manageBookmarks();
           case 84:
@@ -4126,7 +4623,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                 active: state['active'] == true,
               );
         if (splitter != _devToolsSplitter) {
-          setState(() => _devToolsSplitter = splitter);
+          setState(() {
+            _devToolsSplitter = splitter;
+            if (splitter == null) _linuxDevToolsSplitterHovered = false;
+          });
         }
         return;
       }
@@ -4134,12 +4634,13 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         final state = call.arguments as Map;
         final id = state['id'] as int;
         if (!_tabs.any((tab) => tab.id == id)) return;
-        setState(
-          () => _mobilePreviewBounds[id] = (
-            left: (state['left'] as num).toDouble(),
-            width: (state['width'] as num).toDouble(),
-          ),
+        final bounds = (
+          left: (state['left'] as num).toDouble(),
+          width: (state['width'] as num).toDouble(),
         );
+        if (bounds != _mobilePreviewBounds[id]) {
+          setState(() => _mobilePreviewBounds[id] = bounds);
+        }
         return;
       }
       if (call.method == 'mobilePreviewState' && mounted) {
@@ -4201,11 +4702,28 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     });
     unawaited(_readWindowState());
     _preferences = BrowserPreferences.load(_preferencesFile);
-    _startupHome = _preferences.openHomeInNewTabs
+    final initialUrl = widget.initialUrl;
+    final initialVideo = widget.initialVideo;
+    _startupHome = initialUrl == null &&
+            initialVideo == null &&
+            _preferences.openHomeInNewTabs
         ? _preferences.homeUrl
         : null;
-    if (widget.bookmarksFile == null && _bookmarkFile != null) {
-      _cloudSync = BrowserSync(_bookmarkFile!.parent);
+    if (initialVideo != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_openLocalVideo(initialVideo));
+      });
+    } else if (initialUrl != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_navigate(initialUrl));
+      });
+    }
+    if (!widget.privateBrowser && widget.bookmarksFile == null && _bookmarkFile != null) {
+      final profile = _bookmarkFile!.parent;
+      _cloudSync = BrowserSync(
+        profile,
+        quarkSessions: LocalQuarkSessionStore(profile),
+      );
       try {
         final marker = File('${_bookmarkFile!.parent.path}/browser-data-reset');
         if (marker.existsSync())
@@ -4226,6 +4744,8 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   final _castDevices = <CastDevice>[];
   bool _castBusy = false;
   bool _castRemoteOpen = false;
+  CastSession? _ownedCastSession;
+  DesktopVideoTab? _castingLocalVideo;
   Future<void> Function()? _stopCastFromRemote;
 
   void _openCastRemote() {
@@ -4234,9 +4754,151 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   }
 
   void _clearCastRemote() {
+    _releaseLocalCast();
     _castOwner = null;
+    _ownedCastSession = null;
     _stopCastFromRemote = null;
     if (_castRemoteOpen) _close(_castRemoteTab);
+  }
+
+  void _releaseLocalCast() {
+    _castingLocalVideo?.reportPlaybackProgress = true;
+    _castingLocalVideo = null;
+  }
+
+  Future<void> _publishWebCastState(
+    (int, String, String) panel,
+    Map<String, Object?> state,
+  ) async {
+    final (tabId, frame, request) = panel;
+    if (!mounted || !_tabs.any((tab) => tab.id == tabId)) return;
+    try {
+      await _channel.invokeMethod<void>('castState', {
+        'id': tabId,
+        'frameId': frame,
+        'json': jsonEncode({'requestId': request, ...state}),
+      });
+    } on MissingPluginException {
+      // An older runner may not support updating the webpage.
+    } on PlatformException {
+      // The source frame may have closed.
+    }
+  }
+
+  Future<String?> _castLocalVideo(
+    DesktopVideoTab video,
+    CastDevice device,
+  ) async {
+    if (_castBusy) return '正在处理另一项投屏操作，请稍后重试';
+    final manager = CastManager.instance;
+    final previous = manager.session;
+    final previousOwner = _castOwner;
+    _castBusy = true;
+    try {
+      final playlist = await VideoPlaylist.load(video.media);
+      if (!mounted || !identical(_videoTab, video)) return '视频已关闭';
+      if (_videoPlaylist case final local?) playlist?.setMode(local.mode);
+      final historyForFile = _historyForPlaylistFile;
+      final session = await manager.start(
+        device: device,
+        media: video.media,
+        page: '',
+        title: video.title,
+        position: video.currentPosition,
+        playlist: playlist,
+        resumePosition: (path) =>
+            historyForFile?.call(path)?.resumePosition() ?? 0,
+        savePosition: (path, position) =>
+            historyForFile?.call(path)?.onProgress(position),
+      );
+      if (!mounted || !identical(_videoTab, video)) {
+        await manager.stop(expected: session);
+        if (mounted && previous != null) {
+          _clearCastRemote();
+          if (previousOwner != null) {
+            await _publishWebCastState(previousOwner, {'casting': false});
+          }
+        }
+        return '视频已关闭';
+      }
+      final wasPlaying = video.isPlaying;
+      if (!identical(_castingLocalVideo, video)) {
+        _releaseLocalCast();
+        video.saveProgress();
+      }
+      video.reportPlaybackProgress = false;
+      _castingLocalVideo = video;
+      video.setPaused(true);
+      _castOwner = null;
+      _ownedCastSession = session;
+      _stopCastFromRemote = () async {
+        if (_castBusy) return;
+        _castBusy = true;
+        try {
+          final position = await manager.stop(expected: session);
+          if (mounted && identical(_videoTab, video)) {
+            await _resumeLocalCast(session, video, position, wasPlaying);
+            if (mounted && _active == _castRemoteTab) _select(_playerTab);
+          }
+        } finally {
+          _castBusy = false;
+          if (mounted) _clearCastRemote();
+        }
+      };
+      _openCastRemote();
+      if (previousOwner != null) {
+        await _publishWebCastState(previousOwner, {'casting': false});
+      }
+      return null;
+    } catch (_) {
+      if (mounted && previous != null && manager.session == null) {
+        _clearCastRemote();
+        if (previousOwner != null) {
+          await _publishWebCastState(previousOwner, {'casting': false});
+        }
+      }
+      return '投屏连接失败，请重试';
+    } finally {
+      _castBusy = false;
+    }
+  }
+
+  Future<void> _resumeLocalCast(
+    CastSession session,
+    DesktopVideoTab video,
+    Duration? position,
+    bool wasPlaying,
+  ) async {
+    final playlist = session.playlist;
+    if (playlist != null &&
+        videoPathKey(session.media) != videoPathKey(video.media)) {
+      final previous = _videoPlaylist;
+      _videoPlaylist = playlist;
+      await _playPlaylistItem(
+        video,
+        playlist.currentIndex,
+        retry: true,
+        resumeMs: position?.inMilliseconds,
+        paused: !wasPlaying,
+      );
+      if (!mounted || !identical(_videoTab, video)) return;
+      _videoPlaylist = previous;
+    } else {
+      if (playlist != null) _videoPlaylist = playlist;
+      if (position != null) video.seekTo(position.inMilliseconds / 1000);
+    }
+    video.setPaused(!wasPlaying);
+  }
+
+  Future<String?> _openWindowsCast() async {
+    try {
+      await _channel.invokeMethod<void>('windowsCast', {'id': _playerTab});
+      return null;
+    } on PlatformException {
+      return '无法打开 Windows 无线显示';
+    } on MissingPluginException {
+      return '无法打开 Windows 无线显示';
+    }
   }
 
   Future<void> _handleCastCommand(Map<Object?, Object?> event) async {
@@ -4260,20 +4922,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     final panel = (id, frameId, requestId);
     final manager = CastManager.instance;
 
-    Future<void> publish(Map<String, Object?> state) async {
-      if (!mounted || !_tabs.contains(tab)) return;
-      try {
-        await _channel.invokeMethod<void>('castState', {
-          'id': id,
-          'frameId': frameId,
-          'json': jsonEncode({'requestId': requestId, ...state}),
-        });
-      } on MissingPluginException {
-        // An older runner may not support updating the webpage.
-      } on PlatformException {
-        // The tab may have closed while the request was in flight.
-      }
-    }
+    Future<void> publish(
+      Map<String, Object?> state, {
+      (int, String, String)? target,
+    }) => _publishWebCastState(target ?? panel, state);
 
     final action = data['action'];
     if (action == 'close' && _castPanel == panel) {
@@ -4282,11 +4934,15 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       _castDiscovery = null;
       return;
     }
-    if (_castBusy) return;
+    if (_castBusy) {
+      if (action == 'discover' || action == 'start') {
+        await publish({'message': '正在处理另一项投屏操作，请稍后重试'});
+      }
+      return;
+    }
     final session = manager.session;
 
-    if ((action == 'remote' || action == 'discover') &&
-        _castOwner?.$1 == id && session != null) {
+    if (action == 'remote' && session != null) {
       _openCastRemote();
       return;
     }
@@ -4296,13 +4952,21 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       unawaited(_castDiscovery?.cancel());
       _castDiscovery = null;
       _castDevices.clear();
-      final recent = manager.lastDevice;
-      if (recent != null) _castDevices.add(recent);
+      final recent = session?.device ?? manager.lastDevice;
+      String? emptyResult;
+      late final StreamSubscription<CastDevice> search;
 
-      void updateDevices(String message) {
-        if (_castPanel != panel || _castOwner == panel) return;
+      bool isCurrentSearch() =>
+          _castPanel == panel &&
+          identical(_castDiscovery, search);
+
+      void updateDevices() {
+        if (!isCurrentSearch()) return;
+        final message = emptyResult != null
+            ? (_castDevices.isEmpty ? emptyResult : '请选择投屏设备')
+            : '正在搜索附近设备…';
         unawaited(publish({
-          'casting': false,
+          'activeCast': session != null,
           'message': message,
           'devices': [
             for (final (index, device) in _castDevices.indexed)
@@ -4311,18 +4975,23 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         }));
       }
 
-      updateDevices('正在搜索附近设备…');
-      _castDiscovery = DlnaDiscovery().discover().listen(
+      search = DlnaDiscovery().discover(recent: recent).listen(
         (device) {
-          if (_castPanel != panel || _castDevices.contains(device)) return;
+          if (!isCurrentSearch() || _castDevices.contains(device)) return;
           _castDevices.add(device);
-          updateDevices('正在搜索附近设备…');
+          updateDevices();
         },
-        onError: (Object _) => updateDevices('搜索失败，请重试'),
-        onDone: () => updateDevices(
-          _castDevices.isEmpty ? '暂未找到设备' : '请选择投屏设备',
-        ),
+        onError: (Object _) {
+          emptyResult = '搜索失败，请重试';
+          updateDevices();
+        },
+        onDone: () {
+          emptyResult ??= '暂未找到在线设备';
+          updateDevices();
+        },
       );
+      _castDiscovery = search;
+      updateDevices();
       return;
     }
 
@@ -4330,42 +4999,95 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       final index = data['device'];
       final media = data['url'];
       final url = media is String ? Uri.tryParse(media) : null;
+      final workId = data['workId'];
+      final page = Uri.tryParse(pageUrl);
+      final chooseQuality = data['chooseQuality'] == true;
+      final douyinLink =
+          chooseQuality &&
+              page?.scheme == 'https' && page?.host == 'www.douyin.com' &&
+              page?.port == 443 &&
+              workId is String && RegExp(r'^\d{8,30}$').hasMatch(workId)
+          ? DouyinLink.parse('https://www.douyin.com/video/$workId')
+          : null;
+      final bilibiliLink = chooseQuality ? BilibiliLink.parse(pageUrl) : null;
       if (_castPanel != panel || index is! int ||
           index < 0 || index >= _castDevices.length ||
-          url == null || !url.hasAuthority ||
-          (url.scheme != 'http' && url.scheme != 'https')) {
-        return;
-      }
-      if (session != null) {
-        await publish({'message': '请先在原视频中停止投屏'});
+          (douyinLink == null && bilibiliLink == null &&
+              (url == null || !url.hasAuthority ||
+                  (url.scheme != 'http' && url.scheme != 'https')))) {
+        await publish({'message': '设备列表或视频地址已失效，请重新搜索后重试'});
         return;
       }
       _castBusy = true;
+      final previousOwner = _castOwner;
       final device = _castDevices[index];
       unawaited(_castDiscovery?.cancel());
       _castDiscovery = null;
       final seconds = data['position'];
       final title = data['title'];
+      final navigation = tab.navigation;
+      final tabUrl = tab.url;
+      bool isCurrentCast() =>
+          mounted &&
+          _castPanel == panel &&
+          _tabs.contains(tab) &&
+          tab.navigation == navigation &&
+          tab.url == tabUrl;
       try {
-        await manager.start(
+        VideoSelection? selection;
+        if (douyinLink != null || bilibiliLink != null) {
+          selection = await _showTabDialog<VideoSelection>(
+            tabId: id,
+            builder: (_) => douyinLink != null
+                ? DouyinVideoDialog(link: douyinLink, forCasting: true)
+                : BilibiliVideoDialog(
+                    link: bilibiliLink!,
+                    engine: widget.downloadEngine?.call(),
+                    useBrowserSession: true,
+                    forCasting: true,
+                  ),
+          );
+          if (!isCurrentCast()) return;
+          if (selection == null) {
+            await publish({'message': '请选择投屏设备'});
+            return;
+          }
+          await publish({
+            'message': session == null
+                ? '正在连接 ${device.name}…'
+                : '正在切换投屏视频…',
+          });
+          if (!isCurrentCast()) return;
+        }
+        final started = await manager.start(
           device: device,
-          media: url.toString(),
-          page: pageUrl,
-          title: title is String && title.trim().isNotEmpty ? title : '当前视频',
-          position: seconds is num && seconds.isFinite &&
+          media: (selection?.url ?? url!).toString(),
+          page: bilibiliLink != null ? 'https://www.bilibili.com/' : pageUrl,
+          title: selection?.title ??
+              (title is String && title.trim().isNotEmpty ? title : '当前视频'),
+          position: bilibiliLink == null && seconds is num && seconds.isFinite &&
                   seconds > 0 && seconds < 315360000
               ? Duration(milliseconds: (seconds * 1000).round())
               : null,
         );
-        if (!mounted || !_tabs.contains(tab)) {
-          await manager.stop();
+        if (!isCurrentCast()) {
+          await manager.stop(expected: started);
+          if (session != null && mounted) {
+            _clearCastRemote();
+            if (previousOwner != null) {
+              await publish({'casting': false}, target: previousOwner);
+            }
+          }
           return;
         }
+        _releaseLocalCast();
         _castOwner = panel;
+        _ownedCastSession = started;
         _stopCastFromRemote = () async {
+          if (_castBusy) return;
           _castBusy = true;
           try {
-            final position = await manager.stop();
+            final position = await manager.stop(expected: started);
             await publish({
               'casting': false,
               'resume': true,
@@ -4381,12 +5103,21 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
           }
         };
         _openCastRemote();
+        if (previousOwner != null && previousOwner != panel) {
+          await publish({'casting': false}, target: previousOwner);
+        }
         await publish({
           'casting': true,
           'device': device.name,
           'message': '正在投屏到 ${device.name}',
         });
       } catch (_) {
+        if (session != null && manager.session == null && mounted) {
+          _clearCastRemote();
+          if (previousOwner != null) {
+            await publish({'casting': false}, target: previousOwner);
+          }
+        }
         await publish({'message': '投屏连接失败，请重试'});
       } finally {
         _castBusy = false;
@@ -4436,7 +5167,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   void _applyTabState(Map<Object?, Object?> data) {
     final id = data['id'];
     for (final tab in _tabs.where((tab) => tab.id == id)) {
-      if (!tab.requestedPage) continue;
+      if (!tab.requestedPage || tab.pageClosed) continue;
       final url = data['url'] as String;
       final failed = data['failed'] == true;
       final pending = tab.pendingUrl;
@@ -4718,10 +5449,19 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
   @override
   void dispose() {
+    _quickTransfer.dispose();
+    _quickTransferWidth.dispose();
     unawaited(_castDiscovery?.cancel());
-    if (_castOwner != null) unawaited(CastManager.instance.stop());
+    for (final image in _bookmarkDialogBackgrounds.values) {
+      unawaited(image.evict());
+    }
+    _bookmarkDialogBackgrounds.clear();
+    if (_ownedCastSession case final session?) {
+      unawaited(CastManager.instance.stop(expected: session));
+    }
     browserProfileResets.removeListener(_onLocalProfileReset);
     _videoFullscreenPoll?.cancel();
+    _videoEndPoll?.cancel();
     _videoTab?.dispose();
     _videoFocus.dispose();
     _cloudSync?.dispose();
@@ -4743,6 +5483,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     _bookmarkTreeScroll.dispose();
     _bookmarkScroll.dispose();
     _bookmarkSearch.dispose();
+    _tabDragScroll?.cancel();
     _tabScroll.dispose();
     _tabPickerSearch.dispose();
     _tabPickerFocus.dispose();
@@ -4757,43 +5498,238 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     String? source,
   ]) async {
     try {
+      if (method == 'exit' && Platform.isLinux) {
+        await _prepareWindowClose();
+      }
       await _channel.invokeMethod<void>(method, {
         'id': id,
         'url': url,
+        if (Platform.isMacOS) 'private': widget.privateBrowser,
         if (source != null) 'source': source,
       });
     } on PlatformException {
       if (mounted && id == _active) setState(() => _error = '无法打开网页，请重试。');
     } on MissingPluginException {
-      if (mounted && id == _active) {
-        setState(() => _error = '请使用包含 CEF 的 Windows 版本。');
+      if (mounted && id == _active && (!Platform.isMacOS || method == 'navigate')) {
+        setState(() => _error = Platform.isMacOS
+            ? '浏览器组件不可用，请重新安装。'
+            : '请使用包含 CEF 的 Windows 版本。');
       }
     }
   }
 
-  int _lastBrowserTab = 0;
+  Future<void> _prepareWindowClose() async {
+    _videoTab?.saveProgress();
+    await widget.onWindowClose?.call();
+  }
+
+  int get _lastBrowserTab => _navigation.lastWebTab;
   final _tabNavigators = <int, GlobalKey<NavigatorState>>{};
   final _nativePageDialogs = <int, int>{};
+  final _bookmarkDialogBackgrounds = <int, MemoryImage>{};
+  final _openingBookmarkDialogs = <int>{};
 
-  Widget _buildVideoSurface(WindowsVideoTab video, Widget dock) {
+  Widget _buildVideoSurface(DesktopVideoTab video, Widget dock) {
     final visible = _active == _playerTab && !_tabPickerOpen && !_videoMenuOpen;
+    final controls = _active == _playerTab ? _videoControls : null;
+    final playlist = controls == _VideoControls.playlist
+        ? _buildVideoPlaylist(video)
+        : null;
+    final popup = controls != null &&
+            playlist == null &&
+            (!_playerFullscreen || _playerDockVisible)
+        ? _buildVideoPopup(video, controls)
+        : null;
     if (_playerFullscreen) {
       return WindowsVideoSurface(
         tab: video,
         visible: visible,
         fullscreen: true,
-        overlay: _playerDockVisible || _videoControls != null ? dock : null,
+        overlay: dock,
+        overlayVisible: _playerDockVisible,
+        popup: popup,
+        playlist: playlist,
+        popupRight: _videoPopupRight,
+        onFullscreenDockProximity:
+            video is LinuxVideoTab ? video.showFullscreenDock : null,
       );
     }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Expanded(
-          child: WindowsVideoSurface(tab: video, visible: visible),
-        ),
-        if (_active == _playerTab) dock,
-      ],
+    return ColoredBox(
+      color: Colors.black,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: WindowsVideoSurface(
+              tab: video,
+              visible: visible,
+              popup: popup,
+              playlist: playlist,
+              popupRight: _videoPopupRight,
+            ),
+          ),
+          if (_active == _playerTab) dock,
+        ],
+      ),
     );
+  }
+
+  Widget _buildVideoPopup(DesktopVideoTab video, _VideoControls controls) {
+    final manager = CastManager.instance;
+    final session = manager.session;
+    return Theme(
+      data: _videoPlayerTheme,
+      child: Material(
+        color: _videoPlayerTheme.colorScheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(8),
+        clipBehavior: Clip.antiAlias,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: 240,
+            maxHeight: (MediaQuery.sizeOf(context).height * 0.45).clamp(0.0, 220.0),
+          ),
+          child: controls == _VideoControls.cast
+              ? CastDevicePicker(
+                  key: ObjectKey(video),
+                  recent: session?.device ?? manager.lastDevice,
+                  onDevice: (device) => _castLocalVideo(video, device),
+                  onWirelessDisplay: Platform.isWindows ? _openWindowsCast : null,
+                  onRemote: session == null ? null : _openCastRemote,
+                )
+              : controls == _VideoControls.speed
+              ? ListView(
+                  shrinkWrap: true,
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  children: [
+                    for (final (index, label) in WindowsVideoTab.speedLabels.indexed)
+                      VideoMenuOption(
+                        label: label,
+                        selected: index == video.speedIndex,
+                        onTap: () {
+                          video.selectSpeed(index);
+                          _closeVideoControls();
+                        },
+                      ),
+                  ],
+                )
+              : WindowsVideoTrackPanel(
+                  key: ValueKey((video, controls)),
+                  tab: video,
+                  subtitles: controls == _VideoControls.subtitles,
+                  onSelected: _closeVideoControls,
+                ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildVideoPlaylist(DesktopVideoTab video) {
+    final playlist = _videoPlaylist;
+    final colors = _videoPlayerTheme.colorScheme;
+    const modes = [
+      (VideoPlaylistMode.sequential, Icons.format_list_numbered, '顺序播放'),
+      (VideoPlaylistMode.repeat, Icons.repeat, '循环播放'),
+      (VideoPlaylistMode.shuffle, Icons.shuffle, '随机播放'),
+    ];
+    return Theme(
+      data: _videoPlayerTheme,
+      child: SizedBox(
+        width: 320,
+        child: Material(
+          color: colors.surfaceContainer,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(left: 12, right: 4),
+                child: Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        '播放列表',
+                        style: TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: '关闭播放列表',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: _closeVideoControls,
+                      icon: const Icon(Icons.close, size: 18),
+                    ),
+                  ],
+                ),
+              ),
+              if (playlist != null)
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  children: [
+                    for (final (mode, icon, label) in modes)
+                      Semantics(
+                        selected: playlist.mode == mode,
+                        child: TextButton.icon(
+                          style: TextButton.styleFrom(
+                            minimumSize: const Size(0, 32),
+                            padding: const EdgeInsets.symmetric(horizontal: 9),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            backgroundColor: playlist.mode == mode
+                                ? colors.primaryContainer
+                                : null,
+                            foregroundColor: playlist.mode == mode
+                                ? colors.onPrimaryContainer
+                                : null,
+                          ),
+                          onPressed: () => setState(() => playlist.setMode(mode)),
+                          icon: Icon(icon, size: 17),
+                          label: Text(label),
+                        ),
+                      ),
+                  ],
+                ),
+              const Divider(height: 1),
+              Expanded(
+                child: playlist == null
+                    ? Center(
+                        child: Text(
+                          _playlistScan != null
+                              ? '正在读取视频目录…'
+                              : '此目录中没有可播放的视频',
+                        ),
+                      )
+                    : ListView.builder(
+                        padding: const EdgeInsets.symmetric(vertical: 4),
+                        itemCount: playlist.items.length,
+                        itemBuilder: (context, index) {
+                          final item = playlist.items[index];
+                          return VideoMenuOption(
+                            label: item.name,
+                            selected: index == playlist.currentIndex,
+                            onTap: () => unawaited(_playPlaylistItem(video, index)),
+                            onOpenFolder: () =>
+                                unawaited(_revealPlaylistFile(item.path)),
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _revealPlaylistFile(String path) async {
+    try {
+      await revealTaskInExplorer(
+        downloadDirectory: File(path).parent.path,
+        outputPath: path,
+      );
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('无法打开视频所在文件夹')),
+        );
+      }
+    }
   }
 
   Widget _buildTabContent() {
@@ -4803,22 +5739,29 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
           color: _mobilePreviews.containsKey(tab.id)
               ? const Color(0xffeaf0f8)
               : Colors.transparent,
-          child: tab.connectionFailure != null
-              ? _connectionErrorPage(tab)
-              : Center(
-                  child: _active == tab.id && _error != null
-                      ? Text(_error!)
-                      : null,
-                ),
+          child: switch (_bookmarkDialogBackgrounds[tab.id]) {
+            final image? => Image(
+              key: ValueKey('bookmark-page-background-${tab.id}'),
+              image: image,
+              fit: _mobilePreviews.containsKey(tab.id) ? BoxFit.contain : BoxFit.fill,
+              excludeFromSemantics: true,
+            ),
+            null when tab.connectionFailure != null => _connectionErrorPage(tab),
+            null => Center(
+              child: _active == tab.id && _error != null ? Text(_error!) : null,
+            ),
+          },
         ),
       if (_downloadsMounted && widget.downloads != null)
         _downloads: widget.downloads!,
       if (_videoTab case final video?)
         _playerTab: CallbackShortcuts(
           bindings: {
-            if (_playerFullscreen)
-              const SingleActivator(LogicalKeyboardKey.escape):
-                  video.exitFullscreen,
+            if (_videoControls != null || _playerFullscreen)
+              const SingleActivator(
+                LogicalKeyboardKey.escape,
+                includeRepeats: false,
+              ): _videoControls != null ? _closeVideoControls : video.exitFullscreen,
             const SingleActivator(
               LogicalKeyboardKey.f11,
               includeRepeats: false,
@@ -4831,93 +5774,35 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                 video.skip(forward: false),
             const SingleActivator(LogicalKeyboardKey.arrowRight): () =>
                 video.skip(forward: true),
+            const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
+                video.adjustVolume(louder: true),
+            const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
+                video.adjustVolume(louder: false),
+            const SingleActivator(LogicalKeyboardKey.keyM, includeRepeats: false):
+                video.toggleMute,
           },
           child: Focus(
             focusNode: _videoFocus,
             child: _buildVideoSurface(
               video,
               Theme(
-                data: ThemeData(
-                  useMaterial3: true,
-                  colorScheme: ColorScheme.fromSeed(
-                    seedColor: const Color(0xffb92330),
-                    brightness: Brightness.dark,
-                  ),
-                  fontFamily: 'Segoe UI',
-                  fontFamilyFallback: const ['Microsoft YaHei UI'],
-                ),
+                data: _videoPlayerTheme,
                 child: Material(
-                  color: const Color(0xff18161b),
+                  type: MaterialType.transparency,
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      if (_videoControls == _VideoControls.speed)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                          child: Wrap(
-                            alignment: WrapAlignment.end,
-                            spacing: 8,
-                            runSpacing: 4,
-                            children: [
-                              for (
-                                var i = 0;
-                                i < WindowsVideoTab.speedLabels.length;
-                                i++
-                              )
-                                ChoiceChip(
-                                  label: Text(WindowsVideoTab.speedLabels[i]),
-                                  selected: i == video.speedIndex,
-                                  onSelected: (_) {
-                                    video.selectSpeed(i);
-                                    setState(() => _videoControls = null);
-                                  },
-                                ),
-                            ],
-                          ),
-                        ),
-                      if (_videoControls == _VideoControls.subtitles ||
-                          _videoControls == _VideoControls.audio)
-                        WindowsVideoTrackPanel(
-                          key: ObjectKey(video),
-                          tab: video,
-                          subtitles: _videoControls == _VideoControls.subtitles,
-                        ),
                       if (_active == _playerTab)
                         WindowsVideoTimeline(
                           key: ValueKey((video, 'timeline')),
                           tab: video,
                           onRetry: _retryVideo,
                           canStartOver: _videoStartedFromSavedPosition,
-                          actions: Wrap(
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            children: [
-                              TextButton.icon(
-                                onPressed: () =>
-                                    _toggleVideoControls(_VideoControls.speed),
-                                icon: const Icon(Icons.speed),
-                                label: const Text('倍速'),
-                              ),
-                              TextButton.icon(
-                                onPressed: () => _toggleVideoControls(
-                                  _VideoControls.subtitles,
-                                ),
-                                icon: const Icon(Icons.subtitles_outlined),
-                                label: const Text('字幕'),
-                              ),
-                              TextButton.icon(
-                                onPressed: () =>
-                                    _toggleVideoControls(_VideoControls.audio),
-                                icon: const Icon(Icons.audiotrack_outlined),
-                                label: const Text('音轨'),
-                              ),
-                              TextButton.icon(
-                                onPressed: video.toggleFullscreen,
-                                icon: const Icon(Icons.fullscreen),
-                                label: const Text('全屏'),
-                              ),
-                            ],
-                          ),
+                          actions: _videoActions(video),
+                          showEpisodeControls: (_videoPlaylist?.items.length ?? 0) > 1,
+                          onPrevious: _episodeAction(video, forward: false),
+                          onNext: _episodeAction(video, forward: true),
                         ),
                     ],
                   ),
@@ -4930,7 +5815,11 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         _castRemoteTab: CastRemotePage(
           key: ObjectKey(session),
           session: session,
-          onStop: _stopCastFromRemote!,
+          onStop: (identical(session, _ownedCastSession) ? _stopCastFromRemote : null) ??
+              () async {
+                await CastManager.instance.stop(expected: session);
+                if (mounted) _clearCastRemote();
+              },
         ),
       if (_historyOpen)
         _historyTab: BrowserHistoryPage(
@@ -4966,36 +5855,115 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
   int _nativeSelection(int id) => _nativePageDialogs.containsKey(id) ? -2 : id;
 
+  Future<MemoryImage?> _captureBookmarkBackground(
+    int id,
+    NavigatorState navigator,
+  ) async {
+    final tab = _current;
+    if (tab == null || tab.id != id || tab.connectionFailure != null) return null;
+    final url = tab.url;
+    final navigation = tab.navigation;
+    bool isCurrentPage() =>
+        mounted &&
+        _tabs.contains(tab) &&
+        tab.url == url &&
+        tab.navigation == navigation;
+
+    try {
+      final data = await _channel
+          .invokeMethod<String>('captureBookmarkBackground', {'id': id})
+          .timeout(const Duration(milliseconds: 600));
+      if (data == null || data.isEmpty || !isCurrentPage() || !navigator.mounted) {
+        return null;
+      }
+      final image = MemoryImage(base64Decode(data));
+      var failed = false;
+      await precacheImage(
+        image,
+        navigator.context,
+        onError: (_, _) => failed = true,
+      );
+      if (failed || !isCurrentPage() || !navigator.mounted) {
+        unawaited(image.evict());
+        return null;
+      }
+      return image;
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    } on FormatException {
+      return null;
+    } on TimeoutException {
+      return null;
+    }
+  }
+
+  void _clearBookmarkBackground(int id) {
+    final image = _bookmarkDialogBackgrounds.remove(id);
+    if (image == null) return;
+    if (mounted) setState(() {});
+    unawaited(image.evict());
+  }
+
   Future<T?> _showTabDialog<T>({
     int? tabId,
     bool hideNativePage = true,
+    bool keepWebPageVisible = false,
     required WidgetBuilder builder,
   }) async {
     final id = tabId ?? _active;
     final navigator = _tabNavigators[id]?.currentState;
     if (navigator == null || !navigator.mounted) return null;
     final hidePage = id >= 0 && hideNativePage;
-    final route = DialogRoute<T>(
-      context: navigator.context,
-      builder: builder,
-    );
-    if (hidePage) {
-      _nativePageDialogs.update(id, (count) => count + 1, ifAbsent: () => 1);
-      if (_active == id) unawaited(_send('select', -2));
+    final capturePage = hidePage && keepWebPageVisible &&
+        (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
+    if (capturePage &&
+        (_nativePageDialogs.containsKey(id) || !_openingBookmarkDialogs.add(id))) {
+      return null;
     }
+    var showingBackground = false;
+    var hidingPage = false;
     try {
+      if (capturePage) {
+        final image = await _captureBookmarkBackground(id, navigator);
+        if (!mounted || !navigator.mounted) return null;
+        if (image != null) {
+          showingBackground = true;
+          setState(() => _bookmarkDialogBackgrounds[id] = image);
+          // Paint the captured page before parking the native browser window.
+          await WidgetsBinding.instance.endOfFrame;
+          if (!mounted || !navigator.mounted) return null;
+        }
+      }
+      final route = DialogRoute<T>(
+        context: navigator.context,
+        builder: builder,
+        barrierColor: _bookmarkDialogBackgrounds.containsKey(id)
+            ? const Color(0x3D000000)
+            : Colors.black54,
+      );
+      if (hidePage) {
+        _nativePageDialogs.update(id, (count) => count + 1, ifAbsent: () => 1);
+        hidingPage = true;
+        if (_active == id) unawaited(_send('select', -2));
+      }
       final result = await navigator.push(route);
-      if (hidePage) await route.completed;
+      if (hidingPage) await route.completed;
       return result;
     } finally {
-      if (hidePage) {
-        final remaining = (_nativePageDialogs[id] ?? 1) - 1;
+      if (capturePage) _openingBookmarkDialogs.remove(id);
+      if (hidingPage) {
+        final remaining = _nativePageDialogs[id]! - 1;
         if (remaining == 0) {
           _nativePageDialogs.remove(id);
+          _clearBookmarkBackground(id);
           if (mounted && _active == id) unawaited(_send('select', id));
         } else {
           _nativePageDialogs[id] = remaining;
         }
+      } else if (showingBackground) {
+        _clearBookmarkBackground(id);
       }
     }
   }
@@ -5012,11 +5980,13 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
   void _select(int id, {bool showPage = true}) {
     _clearTabPreview();
-    if (id != _playerTab) _videoTab?.hide();
+    if (id != _playerTab) {
+      if (_videoTab case final LinuxVideoTab video) video.exitFullscreen();
+      _videoTab?.hide();
+    }
     setState(() {
-      _active = id;
+      _navigation.select(id);
       if (id != _playerTab) _videoControls = null;
-      if (id >= 0) _lastBrowserTab = id;
       _error = null;
       _address.text = _current?.pendingUrl ?? _current?.url ?? '';
     });
@@ -5061,6 +6031,420 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         0.0,
         _tabScroll.position.maxScrollExtent,
       ),
+    );
+  }
+
+  Rect? _tabBounds(GlobalKey key) {
+    final box = key.currentContext?.findRenderObject();
+    return box is RenderBox && box.attached && box.hasSize
+        ? box.localToGlobal(Offset.zero) & box.size
+        : null;
+  }
+
+  Widget _linuxBrowserPane(Widget child) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final bounds = _tabBounds(_linuxPageKey);
+      if (bounds == null) return;
+      final toolbarHeight = _mobilePreviews.containsKey(_active) ? 36 : 0;
+      final top = bounds.top.round() - toolbarHeight;
+      if (top == _reportedLinuxPageTop) return;
+      _reportedLinuxPageTop = top;
+      unawaited(_sendTabDrag('setPageBounds', {'top': top}));
+    });
+    return SizedBox.expand(key: _linuxPageKey, child: child);
+  }
+
+  Widget _quickTransferButton() => ListenableBuilder(
+    listenable: _quickTransfer,
+    builder: (context, _) => IconButton(
+      tooltip: '文件快传',
+      visualDensity: VisualDensity.compact,
+      color: _ink,
+      isSelected: _quickTransfer.visible,
+      style: _quickTransfer.visible
+          ? IconButton.styleFrom(backgroundColor: const Color(0xffd4c6ef))
+          : null,
+      onPressed: () => _quickTransfer.setVisible(!_quickTransfer.visible),
+      icon: Badge(
+        isLabelVisible: _quickTransfer.active,
+        child: const Icon(Icons.bolt_rounded, size: 20),
+      ),
+    ),
+  );
+
+  Widget _withQuickTransfer(Widget content) => ListenableBuilder(
+    listenable: _quickTransferLayoutChanges,
+    child: content,
+    builder: (context, child) => LayoutBuilder(
+      builder: (context, constraints) {
+        final show = _quickTransfer.visible && !_playerFullscreen;
+        final narrow = constraints.maxWidth < 640;
+        final minWidth = constraints.maxWidth.clamp(0.0, 280.0);
+        final maxWidth = narrow
+            ? constraints.maxWidth
+            : (constraints.maxWidth - 260).clamp(minWidth, 680.0);
+        final initialWidth = narrow ? maxWidth : 370.0;
+        final width = (_quickTransferWidth.value ?? initialWidth).clamp(
+          minWidth,
+          maxWidth,
+        );
+        final reduceMotion =
+            _playerFullscreen || MediaQuery.disableAnimationsOf(context);
+        return TweenAnimationBuilder<double>(
+          tween: Tween(begin: 0, end: show ? 1 : 0),
+          duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 210),
+          curve: Curves.easeInOutCubic,
+          child: child,
+          builder: (_, openness, page) {
+            final inset = width * openness;
+            final drop = show && inset > 0 && _quickTransfer.canSelectSources;
+            _reportQuickTransferLayout(context, inset.ceil(), drop);
+            return Stack(
+              children: [
+                Positioned.fill(
+                  right: narrow ? 0 : inset,
+                  child: Offstage(
+                    offstage: narrow && inset >= constraints.maxWidth,
+                    child: page,
+                  ),
+                ),
+                if (show || openness > 0)
+                  Positioned(
+                    top: 0,
+                    right: inset - width,
+                    bottom: 0,
+                    width: width,
+                    child: IgnorePointer(
+                      ignoring: !show,
+                      child: Stack(
+                        children: [
+                          Positioned.fill(
+                            child: QuickTransferPanel(
+                              controller: _quickTransfer,
+                              readClipboardFiles: () async =>
+                                  await _channel.invokeListMethod<String>(
+                                    'quickTransferClipboardFiles',
+                                    {'id': _active},
+                                  ) ??
+                                  const [],
+                            ),
+                          ),
+                          if (maxWidth > minWidth && show && openness == 1)
+                            Positioned(
+                              top: 0,
+                              left: 0,
+                              bottom: 0,
+                              child: QuickTransferResizeHandle(
+                                key: const ValueKey('quick-transfer-resize-handle'),
+                                width: width,
+                                minWidth: minWidth,
+                                maxWidth: maxWidth,
+                                onResize: (width) => _quickTransferWidth.value = width,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          },
+        );
+      },
+    ),
+  );
+
+  void _reportQuickTransferLayout(BuildContext context, int inset, bool drop) {
+    if (inset == 0 && _reportedQuickTransfer == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !context.mounted) return;
+      final box = context.findRenderObject();
+      if (box is! RenderBox || !box.attached) return;
+      final next = (
+        right: inset,
+        top: box.localToGlobal(Offset.zero).dy.round(),
+        drop: drop,
+      );
+      if (next == _reportedQuickTransfer) return;
+      _reportedQuickTransfer = next;
+      unawaited(
+        _sendTabDrag('setQuickTransferLayout', {
+          'id': _active,
+          'right': next.right,
+          'top': next.top,
+          'drop': next.drop,
+        }),
+      );
+    });
+  }
+
+  Future<bool> _sendTabDrag(String method, Map<String, Object?> args) async {
+    try {
+      return await _channel.invokeMethod<bool>(method, args) == true;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  void _reportTabStripAfterLayout() {
+    if (_tabStripReportPending) return;
+    _tabStripReportPending = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _tabStripReportPending = false;
+      if (!mounted) return;
+      final bounds = _tabBounds(_tabStripKey) ?? Rect.zero;
+      if (bounds == _reportedTabStrip) return;
+      _reportedTabStrip = bounds;
+      unawaited(
+        _sendTabDrag('tabStripBounds', {
+          'id': _active,
+          'left': bounds.left,
+          'top': bounds.top,
+          'right': bounds.right,
+          'bottom': bounds.bottom,
+        }),
+      );
+    });
+  }
+
+  double _tabSlotOffset(int slot) {
+    final pinned = _pinnedTabCount;
+    return slot <= pinned
+        ? slot * _pinnedTabWidth
+        : pinned * _pinnedTabWidth + (slot - pinned) * _tabWidth;
+  }
+
+  int _tabInsertionSlot(double x, bool pinned) {
+    final first = pinned ? 0 : _pinnedTabCount;
+    final last = pinned ? _pinnedTabCount : _tabs.length;
+    final viewport = _tabBounds(_tabListKey);
+    final width = pinned ? _pinnedTabWidth : _tabWidth;
+    if (viewport == null || width <= 0 || !_tabScroll.hasClients) return last;
+    final contentX = x - viewport.left + _tabScroll.offset;
+    final slot = first + ((contentX - _tabSlotOffset(first)) / width).round();
+    return slot.clamp(first, last);
+  }
+
+  void _setTabDropHover(double? x, bool pinned) {
+    final previous = _tabDropHover;
+    final hover = x == null ? null : (x: x, pinned: pinned);
+    if (previous == hover) return;
+    if (previous == null && hover != null) _clearTabPreview();
+    setState(() {
+      _tabDropHover = hover;
+      _updateTabDropLine();
+    });
+    if (hover == null) {
+      _tabDragScroll?.cancel();
+      _tabDragScroll = null;
+    } else if (_tabDragScroll == null &&
+        _tabScroll.hasClients &&
+        _tabScroll.position.maxScrollExtent > 0) {
+      _tabDragScroll = Timer.periodic(const Duration(milliseconds: 24), (_) {
+        final x = _tabDropHover?.x;
+        final viewport = _tabBounds(_tabListKey);
+        if (x == null || viewport == null || !_tabScroll.hasClients) return;
+        final offset = _tabScroll.offset;
+        final delta = x < viewport.left + 24
+            ? -12.0
+            : x > viewport.right - 24
+            ? 12.0
+            : 0.0;
+        if (delta == 0) return;
+        _scrollTabs(delta);
+        if (_tabScroll.offset != offset) setState(_updateTabDropLine);
+      });
+    }
+  }
+
+  void _updateTabDropLine() {
+    final hover = _tabDropHover;
+    final viewport = _tabBounds(_tabListKey);
+    final strip = _tabBounds(_tabStripKey);
+    if (hover == null ||
+        viewport == null ||
+        strip == null ||
+        !_tabScroll.hasClients) {
+      _tabDropLine = null;
+      return;
+    }
+    final slot = _tabInsertionSlot(hover.x, hover.pinned);
+    _tabDropLine =
+        (viewport.left - strip.left + _tabSlotOffset(slot) - _tabScroll.offset)
+            .clamp(viewport.left - strip.left, viewport.right - strip.left);
+  }
+
+  void _updateTabDrag(Offset position) {
+    final tab = _draggedTab;
+    if (tab == null || _droppingTab) return;
+    final overStrip = _tabBounds(_tabStripKey)?.contains(position) ?? false;
+    _setTabDropHover(overStrip ? position.dx : null, tab.pinned);
+    if (!widget.privateBrowser) {
+      unawaited(
+        _sendTabDrag('tabDragUpdate', {
+          'id': tab.id,
+          'x': position.dx,
+          'y': position.dy,
+          'pinned': tab.pinned,
+        }),
+      );
+    }
+  }
+
+  void _cancelTabDrag() {
+    final tab = _draggedTab;
+    if (tab == null || _droppingTab) return;
+    setState(() => _draggedTab = null);
+    _setTabDropHover(null, false);
+    if (!widget.privateBrowser) {
+      unawaited(_sendTabDrag('tabDragCancel', {'id': tab.id}));
+    }
+  }
+
+  Future<void> _dropTab(Offset position) async {
+    final tab = _draggedTab;
+    if (tab == null || _droppingTab) return;
+    if (!_tabs.contains(tab)) {
+      _cancelTabDrag();
+      return;
+    }
+    if (_tabBounds(_tabStripKey)?.contains(position) == true) {
+      final old = _tabs.indexOf(tab);
+      final slot = _tabInsertionSlot(position.dx, tab.pinned);
+      setState(() {
+        _tabs.removeAt(old);
+        _tabs.insert(slot > old ? slot - 1 : slot, tab);
+      });
+      _cancelTabDrag();
+      return;
+    }
+    if (widget.privateBrowser) {
+      _cancelTabDrag();
+      return;
+    }
+    _droppingTab = true;
+    _setTabDropHover(null, false);
+    final moved = await _sendTabDrag('tabDragDrop', {
+      'id': tab.id,
+      'x': position.dx,
+      'y': position.dy,
+      'pinned': tab.pinned,
+      'requestedPage': tab.requestedPage,
+      'url': tab.url,
+      'pendingUrl': tab.pendingUrl,
+      'title': tab.title,
+      'loading': tab.loading,
+      'progress': tab.loadingProgress,
+      'failed': tab.connectionFailure != null,
+      'errorCode': tab.connectionFailure?.code,
+      'httpsUpgradeFailed': tab.connectionFailure?.httpsUpgrade,
+      'favicon': tab.favicon ?? tab.fallbackIcon,
+      'playingAudio': tab.playingAudio,
+      'audioMuted': tab.audioMuted,
+      'back': tab.back,
+      'forward': tab.forward,
+      if (tab.lastVisit?.url == tab.url)
+        'lastVisitTime': tab.lastVisit?.time.millisecondsSinceEpoch,
+      if (_mobilePreviews[tab.id] case final size?) ...{
+        'previewWidth': size.width,
+        'previewHeight': size.height,
+      },
+    });
+    if (!mounted) return;
+    _droppingTab = false;
+    _cancelTabDrag();
+    if (!moved || !_tabs.contains(tab)) return;
+    final selected = _active == tab.id;
+    final old = _tabs.indexOf(tab);
+    _tabs.removeAt(old);
+    _tabNavigators.remove(tab.id);
+    _mobilePreviews.remove(tab.id);
+    _mobilePreviewBounds.remove(tab.id);
+    _mobilePreviewOptions.remove(tab.id);
+    if (_castPanel?.$1 == tab.id) {
+      _castPanel = null;
+      unawaited(_castDiscovery?.cancel());
+      _castDiscovery = null;
+    }
+    if (_tabs.isEmpty) _tabs.add(_BrowserTab(_nextId++));
+    final next = _tabs[old.clamp(0, _tabs.length - 1)].id;
+    _navigation.replaceWebTab(tab.id, next);
+    if (selected) {
+      _select(next);
+    } else {
+      setState(() {});
+    }
+  }
+
+  void _receiveTab(Map data) {
+    final pinned = data['pinned'] == true;
+    final slot = _tabInsertionSlot((data['x'] as num).toDouble(), pinned);
+    final tab = _BrowserTab(data['id'] as int)
+      ..pinned = pinned
+      ..requestedPage = data['requestedPage'] == true
+      ..url = data['url'] as String
+      ..pendingUrl = data['pendingUrl'] as String?
+      ..title = data['title'] as String
+      ..loading = data['loading'] == true
+      ..loadingProgress = (data['progress'] as num?)?.toDouble()
+      ..connectionFailure = data['failed'] == true
+          ? (
+              code: data['errorCode'] as int?,
+              httpsUpgrade: data['httpsUpgradeFailed'] == true,
+            )
+          : null
+      ..favicon = data['favicon'] as Uint8List?
+      ..playingAudio = data['playingAudio'] == true
+      ..audioMuted = data['audioMuted'] == true
+      ..back = data['back'] == true
+      ..forward = data['forward'] == true;
+    if (data['lastVisitTime'] case final int time) {
+      tab.lastVisit = (
+        url: tab.url,
+        title: tab.title,
+        time: DateTime.fromMillisecondsSinceEpoch(time),
+      );
+    }
+    if (data['previewWidth'] case final int width) {
+      _mobilePreviews[tab.id] = (
+        width: width,
+        height: data['previewHeight'] as int,
+      );
+    }
+    _tabs.insert(slot, tab);
+    _setTabDropHover(null, false);
+    _addressFocus.unfocus();
+    _select(tab.id);
+    if (tab.requestedPage) unawaited(_syncActiveTab());
+  }
+
+  Widget _tabStrip(Widget row) {
+    _reportTabStripAfterLayout();
+    return Stack(
+      key: _tabStripKey,
+      fit: StackFit.expand,
+      children: [
+        row,
+        if (_tabDropLine case final line?)
+          Positioned(
+            key: const ValueKey('tab-drop-indicator'),
+            top: 3,
+            bottom: 3,
+            left: line,
+            child: IgnorePointer(
+              child: Container(
+                width: 3,
+                decoration: BoxDecoration(
+                  color: const Color(0xff8650a2),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 
@@ -5437,6 +6821,23 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       }
     }
     _addressFocus.requestFocus();
+  }
+
+  Future<void> _openWebLink(String url, {required bool background}) async {
+    if (_pageOrigin(url) == null) return;
+    if (!background) {
+      _newTab(openHome: false);
+      await _navigate(url);
+      return;
+    }
+    final tab = _BrowserTab(_nextId++)
+      ..requestedPage = true
+      ..pendingUrl = url
+      ..navigation = 1;
+    setState(() => _tabs.add(tab));
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted || !_tabs.contains(tab) || tab.navigation != 1) return;
+    await _send('navigate', tab.id, url, 'link_background');
   }
 
   void _openSettings() {
@@ -5823,7 +7224,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       (_settingsOpen ? 1 : 0);
 
   void _close(int id, {bool showPage = true}) {
-    if (_isPinned(id)) return;
+    if (_isPinned(id) || (_droppingTab && _draggedTab?.id == id)) return;
     _clearTabPreview();
     if (_tabCount == 1) {
       unawaited(_send('exit', id));
@@ -5831,13 +7232,19 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     }
     _tabNavigators[id]?.currentState?.popUntil((route) => route.isFirst);
     if (id != _downloads) _tabNavigators.remove(id);
+    int? previousWebTab;
     if (id == _downloads) {
-      setState(() => _downloadsOpen = false);
+      previousWebTab = _navigation.closeDownloads(_tabs.map((tab) => tab.id));
     } else if (id == _playerTab) {
+      _videoOpenRequest = null;
       _videoTab?.hide();
       _videoTab?.dispose();
       _videoTab = null;
       _videoFullscreenPoll?.cancel();
+      _videoEndPoll?.cancel();
+      _videoPlaylist = null;
+      _playlistScan = null;
+      _historyForPlaylistFile = null;
       _videoFullscreenFlags = 0;
       _retryVideo = null;
     } else if (id == _castRemoteTab) {
@@ -5866,10 +7273,6 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
           unawaited(_castDiscovery?.cancel());
           _castDiscovery = null;
         }
-        if (_castOwner?.$1 == id) {
-          _clearCastRemote();
-          unawaited(CastManager.instance.stop());
-        }
         _tabs.remove(tab);
       }
       _mobilePreviews.remove(id);
@@ -5879,21 +7282,22 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     }
     if (_active == id) {
       _select(
-        id == _playerTab && _downloadsOpen
-            ? _downloads
-            : _tabs.isNotEmpty
-            ? _tabs.last.id
-            : _downloadsOpen
-            ? _downloads
-            : _videoTab != null
-            ? _playerTab
-            : _castRemoteOpen
-            ? _castRemoteTab
-            : _historyOpen
-            ? _historyTab
-            : _bookmarksOpen
-            ? _bookmarksTab
-            : _settingsTab,
+        previousWebTab ??
+            (id == _playerTab && _downloadsOpen
+                ? _downloads
+                : _tabs.isNotEmpty
+                ? _tabs.last.id
+                : _downloadsOpen
+                ? _downloads
+                : _videoTab != null
+                ? _playerTab
+                : _castRemoteOpen
+                ? _castRemoteTab
+                : _historyOpen
+                ? _historyTab
+                : _bookmarksOpen
+                ? _bookmarksTab
+                : _settingsTab),
         showPage: showPage,
       );
     } else {
@@ -5906,12 +7310,15 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       unawaited(_send('showDownloads', _active));
       return;
     }
-    _downloadsOpen = true;
     _downloadsMounted = true;
     _select(_downloads);
   }
 
-  Future<void> _navigate(String input, {bool startupHome = false}) async {
+  Future<void> _navigate(
+    String input, {
+    bool startupHome = false,
+    Uri? droppedPdf,
+  }) async {
     final value = input.trim();
     if (value.isEmpty) return;
     _startupHome = null;
@@ -5928,28 +7335,18 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     if (tab == null) return;
     const viewSourcePrefix = 'view-source:';
     final source = value.startsWith(viewSourcePrefix)
-        ? Uri.tryParse(value.substring(viewSourcePrefix.length))
+        ? browserWebAddress(value.substring(viewSourcePrefix.length))
         : null;
-    final viewSource = source != null &&
-        (source.scheme == 'http' || source.scheme == 'https') &&
-        source.host.isNotEmpty;
-    final inferred = Uri.tryParse('https://$value');
-    final uri =
-        explicit != null &&
-            (explicit.scheme == 'http' || explicit.scheme == 'https') &&
-            explicit.host.isNotEmpty
-        ? explicit
-        : !value.contains(RegExp(r'\s')) &&
-              inferred != null &&
-              (inferred.host.contains('.') || inferred.host == 'localhost')
-        ? inferred
-        : Uri.https('www.bing.com', '/search', {'q': value});
-    final target = viewSource ? '$viewSourcePrefix$source' : uri.toString();
+    final viewSource = source != null;
+    final uri = resolveBrowserInput(value)!;
+    final target = droppedPdf?.toString() ??
+        (viewSource ? '$viewSourcePrefix$source' : uri.toString());
     final navigation = ++tab.navigation;
     setState(() {
       tab.requestedPage = true;
       tab.pendingUrl = target;
       tab.connectionFailure = null;
+      tab.pageClosed = false;
       tab.loadingProgress = null;
       _error = null;
       _address.text = target;
@@ -5959,7 +7356,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     if (!mounted || !_tabs.contains(tab) || tab.navigation != navigation) {
       return;
     }
-    if (!viewSource && widget.downloads != null && await _isDirectAttachment(uri)) {
+    if (droppedPdf == null &&
+        !viewSource &&
+        widget.downloads != null &&
+        await _isDirectAttachment(uri)) {
       if (!mounted || !_tabs.contains(tab) || tab.navigation != navigation) {
         return;
       }
@@ -6026,13 +7426,8 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     }
   }
 
-  Widget _tool(String label, IconData icon, VoidCallback? action) => IconButton(
-    tooltip: label,
-    visualDensity: VisualDensity.compact,
-    onPressed: action,
-    color: _ink,
-    icon: Icon(icon, size: 18),
-  );
+  Widget _tool(BrowserCommand command, VoidCallback? action) =>
+      BrowserActionButton(command: command, onPressed: action, compact: true);
 
   Future<void> _runBrowserTool(
     String method, {
@@ -6055,6 +7450,34 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         ).showSnackBar(const SnackBar(content: Text('当前版本不支持开发者工具或手机预览')));
       }
     }
+  }
+
+  Widget _devToolsSplitterInput(bool horizontal, Widget child) {
+    if (!Platform.isLinux) return IgnorePointer(child: child);
+    void resize(DragUpdateDetails event) {
+      final position = horizontal
+          ? event.globalPosition.dy
+          : event.globalPosition.dx;
+      unawaited(
+        _runBrowserTool('devtoolsResize', parameters: {
+          'position': position.round(),
+        }),
+      );
+    }
+
+    return MouseRegion(
+      cursor: horizontal
+          ? SystemMouseCursors.resizeUpDown
+          : SystemMouseCursors.resizeLeftRight,
+      onEnter: (_) => setState(() => _linuxDevToolsSplitterHovered = true),
+      onExit: (_) => setState(() => _linuxDevToolsSplitterHovered = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onHorizontalDragUpdate: horizontal ? null : resize,
+        onVerticalDragUpdate: horizontal ? resize : null,
+        child: child,
+      ),
+    );
   }
 
   Widget _buildBrowserMenu() {
@@ -6095,30 +7518,39 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               mainAxisSize: MainAxisSize.min,
               children: [
+                BrowserMenuItem(
+                  command: BrowserCommand.newTab,
+                  desktopStyle: itemStyle,
+                  onPressed: _newTab,
+                ),
                 MenuItemButton(
                   style: itemStyle,
+                  onPressed: () => unawaited(_send('newWindow', _active)),
+                  child: const BrowserMenuLabel('新建窗口', 'Ctrl+N'),
+                ),
+                BrowserMenuItem(
+                  command: BrowserCommand.history,
+                  desktopStyle: itemStyle,
                   onPressed: _openHistory,
-                  child: const _BrowserMenuLabel('浏览历史', 'Ctrl+H'),
                 ),
-                MenuItemButton(
-                  style: itemStyle,
+                BrowserMenuItem(
+                  command: BrowserCommand.bookmarks,
+                  desktopStyle: itemStyle,
                   onPressed: _manageBookmarks,
-                  child: const _BrowserMenuLabel('书签管理', 'Ctrl+Shift+O'),
                 ),
                 const Divider(height: 9, color: Color(0xffdcd5e4)),
-                MenuItemButton(
-                  style: itemStyle,
+                BrowserMenuItem(
+                  command: _bookmarksBarVisible
+                      ? BrowserCommand.hideBookmarksBar
+                      : BrowserCommand.showBookmarksBar,
+                  desktopStyle: itemStyle,
                   onPressed: _toggleBookmarksBar,
-                  child: _BrowserMenuLabel(
-                    _bookmarksBarVisible ? '隐藏书签栏' : '显示书签栏',
-                    'Ctrl+Shift+B',
-                  ),
                 ),
                 const Divider(height: 9, color: Color(0xffdcd5e4)),
-                MenuItemButton(
-                  style: itemStyle,
+                BrowserMenuItem(
+                  command: BrowserCommand.settings,
+                  desktopStyle: itemStyle,
                   onPressed: _openSettings,
-                  child: const _BrowserMenuLabel('设置', ''),
                 ),
                 if (_current?.url.isNotEmpty == true)
                   SubmenuButton(
@@ -6137,30 +7569,17 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                       toolItem('手机预览 · 横屏', 'mobileLandscape'),
                       toolItem('恢复桌面预览', 'mobileDesktop'),
                     ],
-                    child: const _BrowserMenuLabel('开发者工具', 'F12'),
+                    child: const BrowserMenuLabel('开发者工具', 'F12'),
                   ),
               ],
             ),
           ),
         ),
       ],
-      builder: (_, menu, _) => IconButton(
-        tooltip: '浏览器菜单',
-        visualDensity: VisualDensity.compact,
-        color: _ink,
-        isSelected: menu.isOpen,
-        style: IconButton.styleFrom(
-          backgroundColor: menu.isOpen ? const Color(0xffd4c6ef) : null,
-        ),
-        onPressed: () {
-          if (menu.isOpen) {
-            menu.close();
-          } else {
-            _clearTabPreview();
-            menu.open();
-          }
-        },
-        icon: const Icon(Icons.menu, size: 18),
+      builder: (_, menu, _) => BrowserMenuButton(
+        controller: menu,
+        onOpening: _clearTabPreview,
+        compact: true,
       ),
     );
   }
@@ -6455,6 +7874,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         },
         child: MouseRegion(
           onEnter: (_) {
+            if (_draggedTab != null || _tabDropHover != null) return;
             _clearTabPreview();
             setState(() => _hoveredTab = id);
             _previewDelay = Timer(
@@ -6470,7 +7890,24 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
           child: Center(
             child: SizedBox(
               height: height,
-              child: _tabBody(id, label, icon, width),
+              child: tab == null
+                  ? _tabBody(id, label, icon, width)
+                  : GestureDetector(
+                      supportedDevices: const {PointerDeviceKind.mouse},
+                      onPanStart: (details) {
+                        if (_draggedTab != null || _droppingTab) return;
+                        menu.close();
+                        _clearTabPreview();
+                        setState(() => _draggedTab = tab);
+                        _updateTabDrag(details.globalPosition);
+                      },
+                      onPanUpdate: (details) =>
+                          _updateTabDrag(details.globalPosition),
+                      onPanEnd: (details) =>
+                          unawaited(_dropTab(details.globalPosition)),
+                      onPanCancel: _cancelTabDrag,
+                      child: _tabBody(id, label, icon, width),
+                    ),
             ),
           ),
         ),
@@ -6516,6 +7953,8 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       }
     } on PlatformException {
       // The tab may have closed while the request was in flight.
+    } on MissingPluginException {
+      // Older browser runners have no native tab mute command.
     } finally {
       tab.changingMute = false;
     }
@@ -6528,7 +7967,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       width: width - 4,
       margin: const EdgeInsets.only(right: 4),
       decoration: BoxDecoration(
-        color: selected
+        color: _draggedTab?.id == id
+            ? const Color(0xffe2d2ec)
+            : selected
             ? const Color(0xfffefcfe)
             : _hoveredTab == id
             ? const Color(0xffd8cde7)
@@ -6597,10 +8038,15 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     );
   }
 
+  Future<void> _reloadWebTab(_BrowserTab tab) =>
+      tab.pageClosed ? _navigate(tab.url) : _send('reload', tab.id);
+
   Widget _connectionErrorPage(_BrowserTab tab) {
     final failure = tab.connectionFailure!;
     final code = failure.code;
-    final (title, message) = failure.httpsUpgrade
+    final (title, message) = tab.pageClosed
+        ? ('网页已关闭', '可以重新打开当前网址。')
+        : failure.httpsUpgrade
         ? ('无法建立 HTTPS 连接', '内核拦截了对此 HTTP 地址的访问，可能是 HTTPS 优先升级失败。')
         : switch (code) {
             -200 => ('证书与网站地址不匹配', '网站出示的证书适用于其他域名，请核对地址。'),
@@ -6647,9 +8093,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                 runSpacing: 8,
                 children: [
                   FilledButton.icon(
-                    onPressed: () => unawaited(_send('reload', tab.id)),
+                    onPressed: () => unawaited(_reloadWebTab(tab)),
                     icon: const Icon(Icons.refresh),
-                    label: const Text('重试'),
+                    label: Text(tab.pageClosed ? '重新打开' : '重试'),
                   ),
                   if (showSecurity)
                     TextButton(
@@ -6672,8 +8118,27 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   @override
   Widget build(BuildContext context) {
     final tab = _current;
+    _reportTabStripAfterLayout();
     final surface = CallbackShortcuts(
       bindings: {
+        if ((Platform.isLinux || Platform.isMacOS) && tab?.requestedPage == true)
+          for (final (key, method) in const [
+            (LogicalKeyboardKey.keyR, 'reload'),
+            (LogicalKeyboardKey.keyS, 'pageSave'),
+            (LogicalKeyboardKey.keyP, 'pagePrint'),
+            (LogicalKeyboardKey.keyU, 'pageSource'),
+          ])
+            SingleActivator(key, control: Platform.isLinux, meta: Platform.isMacOS, includeRepeats: false): () =>
+                unawaited(_send(method, _active)),
+        if (Platform.isLinux && tab?.requestedPage == true)
+          for (final (key, method) in const [
+            (LogicalKeyboardKey.arrowLeft, 'back'),
+            (LogicalKeyboardKey.arrowRight, 'forward'),
+          ])
+            SingleActivator(key, alt: true, includeRepeats: false): () =>
+                unawaited(_send(method, _active)),
+        if (_draggedTab != null)
+          const SingleActivator(LogicalKeyboardKey.escape): _cancelTabDrag,
         const SingleActivator(
           LogicalKeyboardKey.f12,
           includeRepeats: false,
@@ -6776,7 +8241,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                             _tabViewport = available;
                             _revealActiveTab();
                           }
-                          return Row(
+                          final row = Row(
                             children: [
                               if (overflow) _tabScrollButton(false),
                               SizedBox(
@@ -6797,6 +8262,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                                     }
                                   },
                                   child: ListView(
+                                    key: _tabListKey,
                                     controller: _tabScroll,
                                     scrollDirection: Axis.horizontal,
                                     children: [
@@ -6861,7 +8327,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                                 ),
                               ),
                               if (overflow) _tabScrollButton(true),
-                              _tool('新建标签页', Icons.add, _newTab),
+                              _tool(BrowserCommand.newTab, _newTab),
                               Expanded(
                                 child: GestureDetector(
                                   behavior: HitTestBehavior.opaque,
@@ -6874,6 +8340,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                               ),
                             ],
                           );
+                          return _tabStrip(row);
                         },
                       ),
                     ),
@@ -6882,8 +8349,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                       child: KeyedSubtree(
                         key: _tabPickerAnchor,
                         child: _tool(
-                          '搜索所有标签页 (Ctrl+Shift+A)',
-                          Icons.manage_search,
+                          BrowserCommand.tabSearch,
                           _openTabPicker,
                         ),
                       ),
@@ -6906,33 +8372,30 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                       height: 46,
                       padding: const EdgeInsets.symmetric(horizontal: 6),
                       decoration: BoxDecoration(
-                        color: const Color(0xfffaf4f7),
+                        color: BrowserChrome.surface,
                         border: _bookmarksBarVisible
                             ? null
                             : const Border(
-                                bottom: BorderSide(color: Color(0xffe5dceb)),
+                                bottom: BorderSide(color: BrowserChrome.outline),
                               ),
                       ),
                       child: Row(
                         children: [
                           _tool(
-                            '后退',
-                            Icons.arrow_back,
+                            BrowserCommand.back,
                             tab.back ? () => _send('back', tab.id) : null,
                           ),
                           _tool(
-                            '前进',
-                            Icons.arrow_forward,
+                            BrowserCommand.forward,
                             tab.forward ? () => _send('forward', tab.id) : null,
                           ),
                           _tool(
-                            '刷新',
-                            Icons.refresh,
+                            BrowserCommand.reload,
                             tab.url.isEmpty
                                 ? null
-                                : () => _send('reload', tab.id),
+                                : () => _reloadWebTab(tab),
                           ),
-                          _tool('主页', Icons.home_outlined, () {
+                          _tool(BrowserCommand.home, () {
                             if (_preferences.homeUrl case final url?) {
                               unawaited(_navigate(url));
                               return;
@@ -6968,115 +8431,66 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                           Expanded(
                             child: SizedBox(
                               height: 32,
-                              child: TextField(
+                              child: BrowserAddressField(
                                 controller: _address,
                                 focusNode: _addressFocus,
-
                                 onSubmitted: _navigate,
-                                textAlignVertical: TextAlignVertical.center,
-                                cursorColor: const Color(0xff6448bd),
-                                style: const TextStyle(fontSize: 13),
-                                decoration: InputDecoration(
-                                  hintText: '使用 Bing 搜索，或者输入网址',
-                                  suffixIconConstraints:
-                                      const BoxConstraints.tightFor(
-                                        width: 34,
-                                        height: 30,
-                                      ),
-                                  suffixIcon: IconButton(
-                                    padding: EdgeInsets.zero,
-                                    color: _ink,
-                                    disabledColor: const Color(0xff887a98),
-                                    tooltip: tab.url.isEmpty
-                                        ? '打开网页后即可收藏'
-                                        : _bookmarkKeyForUrl(tab.url) != null
-                                        ? '编辑书签 (Ctrl+D)'
-                                        : '收藏此页 (Ctrl+D)',
-                                    icon: Icon(
-                                      _bookmarkKeyForUrl(tab.url) != null
-                                          ? Icons.star
-                                          : Icons.star_border,
-                                      size: 18,
+                                compact: true,
+                                trailing: IconButton(
+                                  padding: EdgeInsets.zero,
+                                  color: _ink,
+                                  disabledColor: const Color(0xff887a98),
+                                  tooltip: tab.url.isEmpty
+                                      ? '打开网页后即可收藏'
+                                      : _bookmarkKeyForUrl(tab.url) != null
+                                      ? '编辑书签 (Ctrl+D)'
+                                      : '收藏此页 (Ctrl+D)',
+                                  icon: Icon(
+                                    _bookmarkKeyForUrl(tab.url) != null
+                                        ? Icons.star
+                                        : Icons.star_border,
+                                    size: 18,
+                                  ),
+                                  onPressed: tab.url.isEmpty
+                                      ? null
+                                      : () => _editBookmark(tab.url, tab.title),
+                                ),
+                                leading: Align(
+                                  alignment: Alignment.centerLeft,
+                                  widthFactor: 1,
+                                  child: Container(
+                                    width: 30,
+                                    height: 22,
+                                    margin: const EdgeInsets.only(left: 4, right: 7),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xffebe4f4),
+                                      borderRadius: BorderRadius.circular(12),
                                     ),
-                                    onPressed: tab.url.isEmpty
-                                        ? null
-                                        : () =>
-                                              _editBookmark(tab.url, tab.title),
-                                  ),
-                                  hintStyle: const TextStyle(
-                                    fontSize: 13,
-                                    color: Color(0xff786d88),
-                                  ),
-                                  prefixIcon: Align(
-                                    alignment: Alignment.centerLeft,
-                                    widthFactor: 1,
-                                    child: Container(
-                                      width: 30,
-                                      height: 22,
-                                      margin: const EdgeInsets.only(
-                                        left: 4,
-                                        right: 7,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: const Color(0xffebe4f4),
-                                        borderRadius: BorderRadius.circular(12),
-                                      ),
-                                      child: _pageOrigin(tab.url) == null
-                                          ? const Icon(
-                                              Icons.search,
-                                              size: 15,
-                                              color: Color(0xff6b5294),
-                                            )
-                                          : IconButton(
-                                              tooltip: '当前网站信息',
-                                              padding: EdgeInsets.zero,
-                                              constraints: const BoxConstraints(),
-                                              iconSize: 15,
-                                              color: const Color(0xff6b5294),
-                                              icon: const Icon(Icons.tune),
-                                              onPressed: () => unawaited(
-                                                _openCurrentSitePanel(tab),
-                                              ),
+                                    child: _pageOrigin(tab.url) == null
+                                        ? const Icon(
+                                            Icons.search,
+                                            size: 15,
+                                            color: Color(0xff6b5294),
+                                          )
+                                        : IconButton(
+                                            tooltip: '当前网站信息',
+                                            padding: EdgeInsets.zero,
+                                            constraints: const BoxConstraints(),
+                                            iconSize: 15,
+                                            color: const Color(0xff6b5294),
+                                            icon: const Icon(Icons.tune),
+                                            onPressed: () => unawaited(
+                                              _openCurrentSitePanel(tab),
                                             ),
-                                    ),
-                                  ),
-                                  prefixIconConstraints:
-                                      const BoxConstraints.tightFor(width: 41),
-                                  filled: true,
-                                  fillColor: const Color(0xfff8f4fa),
-                                  isDense: true,
-                                  contentPadding: const EdgeInsets.only(
-                                    right: 12,
-                                  ),
-                                  enabledBorder: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(16),
-                                    borderSide: const BorderSide(
-                                      color: Color(0xffd9d0e0),
-                                    ),
-                                  ),
-                                  disabledBorder: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(16),
-                                    borderSide: const BorderSide(
-                                      color: Color(0xffe5dce9),
-                                    ),
-                                  ),
-                                  focusedBorder: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(16),
-                                    borderSide: const BorderSide(
-                                      color: Color(0xff7951ca),
-                                      width: 2,
-                                    ),
+                                          ),
                                   ),
                                 ),
                               ),
                             ),
                           ),
                           const SizedBox(width: 8),
-                          _tool(
-                            '打开下载选项卡',
-                            Icons.download_outlined,
-                            _openDownloads,
-                          ),
+                          _tool(BrowserCommand.downloads, _openDownloads),
+                          _quickTransferButton(),
                           SizedBox(
                             width:
                                 ((MediaQuery.sizeOf(context).width - 640) * .14)
@@ -7143,7 +8557,11 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                   },
                 ),
               Expanded(
-                child: _buildTabContent(),
+                child: _withQuickTransfer(
+                  Platform.isLinux || Platform.isMacOS
+                      ? _linuxBrowserPane(_buildTabContent())
+                      : _buildTabContent(),
+                ),
               ),
             ],
           ),
@@ -7151,6 +8569,8 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       ),
     );
     final splitter = _devToolsSplitter;
+    final splitterActive =
+        splitter?.active == true || _linuxDevToolsSplitterHovered;
     final pixel = 1 / View.of(context).devicePixelRatio;
     return Stack(
       fit: StackFit.expand,
@@ -7159,9 +8579,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         if (splitter != null && splitter.id == _active)
           Positioned.fromRect(
             rect: splitter.bounds,
-            child: IgnorePointer(
-              child: ColoredBox(
-                color: splitter.active
+            child: _devToolsSplitterInput(
+              splitter.horizontal,
+              ColoredBox(
+                color: splitterActive
                     ? const Color(0xfffbe0e5)
                     : const Color(0xfff7f4f8),
                 child: Stack(
@@ -7172,7 +8593,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                       height: splitter.horizontal ? pixel : double.infinity,
                       child: const ColoredBox(color: Color(0xffc11f31)),
                     ),
-                    if (splitter.active)
+                    if (splitterActive)
                       SizedBox(
                         width: splitter.horizontal ? 28 : 3 * pixel,
                         height: splitter.horizontal ? 3 * pixel : 28,
@@ -7658,24 +9079,5 @@ class _DevicePreviewToolbarState extends State<_DevicePreviewToolbar> {
         );
       },
     ),
-  );
-}
-
-class _BrowserMenuLabel extends StatelessWidget {
-  const _BrowserMenuLabel(this.label, this.shortcut);
-
-  final String label;
-  final String shortcut;
-
-  @override
-  Widget build(BuildContext context) => Row(
-    children: [
-      Expanded(child: Text(label, style: const TextStyle(fontSize: 13))),
-      const SizedBox(width: 12),
-      Text(
-        shortcut,
-        style: const TextStyle(fontSize: 12, color: Color(0xff665d72)),
-      ),
-    ],
   );
 }

@@ -1,5 +1,5 @@
-#ifndef RUNNER_DEVTOOLS_DOCK_MENU_H_
-#define RUNNER_DEVTOOLS_DOCK_MENU_H_
+#ifndef LIGHTLY_CEF_DEVTOOLS_DOCK_MENU_H_
+#define LIGHTLY_CEF_DEVTOOLS_DOCK_MENU_H_
 
 inline constexpr char kDevToolsFrontendPrefix[] = "devtools://devtools/bundled/";
 inline constexpr char kDevToolsDockBinding[] = "clearDownloadDevToolsDock";

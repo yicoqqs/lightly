@@ -99,6 +99,9 @@ class DouyinVideo {
   final String author;
 
   static const _channel = MethodChannel('clear_download/douyin');
+  static int _nextRequestId = 0;
+
+  static String newRequestId() => (++_nextRequestId).toString();
 
   static Future<bool> signIn() async =>
       await const MethodChannel(
@@ -108,10 +111,11 @@ class DouyinVideo {
 
   static Future<DouyinVideo> resolve(
     DouyinLink link, {
+    required String requestId,
     required bool Function() cancelled,
     void Function()? onReadingWork,
   }) async {
-    if (!Platform.isWindows) {
+    if (!Platform.isWindows && !Platform.isAndroid && !Platform.isMacOS) {
       throw const FormatException('当前平台暂未接入抖音解析');
     }
     final work = await link.resolveWork().timeout(const Duration(seconds: 15));
@@ -123,6 +127,7 @@ class DouyinVideo {
     final script = await rootBundle.loadString('assets/douyin_video.js');
     if (cancelled()) throw const FormatException('解析已取消');
     final result = await _channel.invokeMethod<String>('resolve', {
+      'requestId': requestId,
       'url': work.toString(),
       'script': script,
     });
@@ -130,8 +135,10 @@ class DouyinVideo {
     return fromJson(jsonDecode(result));
   }
 
-  static Future<void> cancel() async {
-    if (Platform.isWindows) await _channel.invokeMethod<void>('cancel');
+  static Future<void> cancel(String requestId) async {
+    if (Platform.isWindows || Platform.isAndroid || Platform.isMacOS) {
+      await _channel.invokeMethod<void>('cancel', {'requestId': requestId});
+    }
   }
 
   static DouyinVideo fromJson(Object? json) {

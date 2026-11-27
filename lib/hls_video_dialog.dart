@@ -1,15 +1,19 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/material.dart';
 
+import 'desktop_paths.dart';
 import 'video_download_dialog.dart';
 
 const hlsDownloadPrefix = 'clear-hls:';
 const dashDownloadPrefix = 'clear-dash:';
 const youtubeDownloadAction = 'clear-youtube';
+const hlsMaxConnections = 6;
 
 typedef YoutubeSelection = ({Uri url, String filename, int height});
 
@@ -34,6 +38,7 @@ Uri? youtubeVideoUrl(String value) {
 typedef HlsSelection = ({Uri playlist, Uri page, String filename});
 
 typedef _Variant = ({Uri uri, String label});
+typedef _HlsResource = ({Uri uri, _HlsKey? key, BigInt? iv});
 typedef HlsTransferProgress = ({
   int completed,
   int total,
@@ -41,6 +46,13 @@ typedef HlsTransferProgress = ({
   int bytesPerSecond,
   double fraction,
 });
+
+class _HlsKey {
+  _HlsKey(this.uri, this.iv);
+
+  final Uri uri;
+  final BigInt? iv;
+}
 
 const _localHlsTags = {
   '#EXTM3U',
@@ -94,7 +106,11 @@ class HlsDownloadControl {
   bool get canPause => !paused && !_merging;
 
   void pause() {
-    if (!canPause) return;
+    if (canPause) cancel();
+  }
+
+  void cancel() {
+    if (paused) return;
     paused = true;
     _client?.close(force: true);
     if (_process case final process?) unawaited(_stopStreamProcess(process));
@@ -118,8 +134,9 @@ Future<File> downloadHlsVideo(
   String taskId,
   HlsDownloadControl control,
   ValueChanged<HlsTransferProgress> onProgress,
-  ValueChanged<double?> onMerge,
-) async {
+  ValueChanged<double?> onMerge, {
+  int connections = hlsMaxConnections,
+}) async {
   await directory.create(recursive: true);
   final workspace = hlsTaskDirectory(directory, taskId);
   final workspaceType = await FileSystemEntity.type(
@@ -158,136 +175,181 @@ Future<File> downloadHlsVideo(
   }
 
   final referer = '${selection.page.origin}/';
-  final playlist = await _readPlaylist(selection.playlist, referer);
-  control._checkPaused();
-  _checkVod(playlist.lines);
-  final resources = <Uri, String>{};
-  String localResource(String reference) {
-    final uri = playlist.uri.resolve(reference);
-    if (!['http', 'https'].contains(uri.scheme) || uri.userInfo.isNotEmpty) {
-      throw const FormatException('视频分片地址无效');
-    }
-    return resources.putIfAbsent(uri, () {
-      final filename = uri.pathSegments.lastOrNull ?? '';
-      final extension = RegExp(
-        r'\.(m4s|mp4|ts|aac|mp3|m4a|vtt)$',
-        caseSensitive: false,
-      ).firstMatch(filename)?.group(0);
-      return 'segment-${resources.length}${extension ?? '.ts'}';
-    });
-  }
-
-  final localPlaylist = <String>[];
-  for (final line in playlist.lines) {
-    if (!line.startsWith('#')) {
-      localPlaylist.add(localResource(line));
-    } else if (line.startsWith('#EXT-X-MAP:')) {
-      if (!_mapUri.hasMatch(line)) {
-        throw const FormatException('无法识别视频初始化分片');
-      }
-      localPlaylist.add(
-        line.replaceAllMapped(
-          _mapUri,
-          (match) => 'URI="${localResource(match[1]!)}"',
-        ),
-      );
-    } else if (_localHlsTags.contains(line.split(':').first)) {
-      localPlaylist.add(line);
-    }
-  }
-  if (resources.isEmpty) throw const FormatException('播放列表没有可下载的分片');
-
-  final manifestKey = jsonEncode([
-    localPlaylist,
-    resources.keys.map((uri) => uri.toString()).toList(),
-  ]);
-  if (record is! Map || record['manifest'] != manifestKey) cached = null;
-  final temporary = cached ?? await workspace.createTemp('parts-');
-  if (cached == null) {
-    final next = await File('${checkpoint.path}.tmp').writeAsString(
-      jsonEncode({
-        'manifest': manifestKey,
-        'folder': temporary.path.split(separator).last,
-      }),
-      flush: true,
-    );
-    await next.rename(checkpoint.path);
-  }
-  control._checkPaused();
-  final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+  final workers = connections.clamp(1, hlsMaxConnections);
+  late final List<String> localPlaylist;
+  late final Directory temporary;
+  final client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 10)
+    ..maxConnectionsPerHost = workers;
   control._client = client;
   const timeout = Duration(seconds: 30);
   try {
-    final missing = <MapEntry<Uri, String>>[];
+    control._checkPaused();
+    final playlist = await _readPlaylist(
+      selection.playlist,
+      referer,
+      client: client,
+    );
+    final (:lines, :resources) = _planHls(playlist);
+    localPlaylist = lines;
+    final keys = <_HlsKey, ({SecretKey secret, String digest})>{};
+    for (final key
+        in resources.keys.map((resource) => resource.key).nonNulls.toSet()) {
+      control._checkPaused();
+      final bytes = await _readHlsKey(client, key.uri, referer, timeout);
+      keys[key] = (
+        secret: SecretKey(bytes),
+        digest: base64UrlEncode((await Sha256().hash(bytes)).bytes),
+      );
+    }
+    // Keep the previous checkpoint shape for clear streams.
+    final manifestKey = jsonEncode([
+      localPlaylist,
+      [
+        for (final resource in resources.keys)
+          if (resource.key == null)
+            resource.uri.toString()
+          else
+            [
+              resource.uri.toString(),
+              keys[resource.key]!.digest,
+              resource.iv.toString(),
+            ],
+      ],
+    ]);
+    control._checkPaused();
+    if (record is! Map || record['manifest'] != manifestKey) cached = null;
+    temporary = cached ?? await workspace.createTemp('parts-');
+    if (cached == null) {
+      final next = await File('${checkpoint.path}.tmp').writeAsString(
+        jsonEncode({
+          'manifest': manifestKey,
+          'folder': temporary.path.split(separator).last,
+        }),
+        flush: true,
+      );
+      await next.rename(checkpoint.path);
+    }
+
+    final ready = <String>{};
     var savedBytes = 0;
-    for (final resource in resources.entries) {
-      final file = File('${temporary.path}$separator${resource.value}');
-      final length = await file.exists() ? await file.length() : 0;
-      if (length == 0) {
-        missing.add(resource);
-      } else {
-        savedBytes += length;
+    if (cached != null) {
+      final segmentNames = resources.values.toSet();
+      await for (final entry in temporary.list(followLinks: false)) {
+        control._checkPaused();
+        if (entry is! File) continue;
+        final name = entry.uri.pathSegments.last;
+        if (!segmentNames.contains(name)) continue;
+        final length = await entry.length();
+        if (length > 0) {
+          ready.add(name);
+          savedBytes += length;
+        }
       }
     }
-    var downloaded = resources.length - missing.length;
+    final missing = resources.entries
+        .where((part) => !ready.contains(part.value))
+        .toList();
+    var downloaded = ready.length;
+    var networkBytes = 0;
+    final receiving = <int, ({int bytes, double fraction})>{};
     final clock = Stopwatch()..start();
     var lastReport = 0;
-    var lastBytes = savedBytes;
+    var lastBytes = 0;
     var speed = 0;
-    void report(int bytes, {double withinSegment = 0, bool force = false}) {
+    void report({bool force = false}) {
+      if (control.paused) return;
       final elapsed = clock.elapsedMilliseconds - lastReport;
       if (elapsed >= 250 ||
-          (force && speed == 0 && elapsed > 0 && bytes > lastBytes)) {
-        speed = ((bytes - lastBytes) * 1000 / elapsed).round();
-        lastBytes = bytes;
+          (force && speed == 0 && elapsed > 0 && networkBytes > lastBytes)) {
+        speed = ((networkBytes - lastBytes) * 1000 / elapsed).round();
+        lastBytes = networkBytes;
         lastReport = clock.elapsedMilliseconds;
       } else if (!force) {
         return;
+      }
+      var bytes = savedBytes;
+      var progress = downloaded.toDouble();
+      for (final part in receiving.values) {
+        bytes += part.bytes;
+        progress += part.fraction;
       }
       onProgress((
         completed: downloaded,
         total: resources.length,
         bytes: bytes,
         bytesPerSecond: speed,
-        fraction: (downloaded + withinSegment) / resources.length,
+        fraction: progress / resources.length,
       ));
     }
 
-    report(savedBytes, force: true);
-    for (final resource in missing) {
-      control._checkPaused();
-      final request = await client.getUrl(resource.key).timeout(timeout);
-      request.headers.set(HttpHeaders.refererHeader, referer);
-      final response = await request.close().timeout(timeout);
-      if (response.statusCode != HttpStatus.ok) {
-        throw FormatException('分片下载失败（HTTP ${response.statusCode}）');
-      }
-      final target = '${temporary.path}$separator${resource.value}';
-      final file = File('$target.part');
-      final sink = file.openWrite();
-      var received = 0;
+    var next = 0;
+    var stopping = false;
+    Future<void> downloadParts() async {
       try {
-        await sink.addStream(
-          response.timeout(timeout).map((chunk) {
-            received += chunk.length;
-            report(
-              savedBytes + received,
-              withinSegment: response.contentLength > 0
-                  ? (received / response.contentLength).clamp(0.0, 0.99)
-                  : 0,
-            );
-            return chunk;
-          }),
-        );
-      } finally {
-        await sink.close();
+        while (!stopping && next < missing.length) {
+          final index = next++;
+          final resource = missing[index];
+          final (:uri, :key, :iv) = resource.key;
+          final target = File('${temporary.path}$separator${resource.value}');
+          for (var attempt = 0; !stopping; attempt++) {
+            control._checkPaused();
+            try {
+              final bytes = await _downloadHlsSegment(
+                client: client,
+                uri: uri,
+                referer: referer,
+                target: target,
+                control: control,
+                timeout: timeout,
+                key: keys[key]?.secret,
+                iv: iv,
+                onChunk: (length, received, expected) {
+                  networkBytes += length;
+                  receiving[index] = (
+                    bytes: received,
+                    fraction: expected > 0
+                        ? (received / expected).clamp(0.0, 0.99)
+                        : 0.0,
+                  );
+                  report();
+                },
+              );
+              receiving.remove(index);
+              savedBytes += bytes;
+              downloaded++;
+              report();
+              break;
+            } catch (error) {
+              receiving.remove(index);
+              final retryable =
+                  error is TimeoutException ||
+                  error is SocketException ||
+                  error is HttpException ||
+                  (error is _HlsSegmentHttpError && error.retryable);
+              if (stopping || control.paused || attempt >= 2 || !retryable) {
+                rethrow;
+              }
+              await Future<void>.delayed(
+                Duration(milliseconds: 450 * (attempt + 1)),
+              );
+            }
+          }
+        }
+      } catch (_) {
+        if (stopping) return;
+        stopping = true;
+        client.close(force: true);
+        rethrow;
       }
-      if (await file.length() == 0) throw const FormatException('收到空视频分片');
-      await file.rename(target);
-      downloaded++;
-      savedBytes += received;
-      report(savedBytes, force: true);
     }
+
+    report(force: true);
+    await Future.wait(
+      List.generate(min(workers, missing.length), (_) => downloadParts()),
+    );
+    control._checkPaused();
+    report(force: true);
   } on TimeoutException {
     throw const FormatException('视频分片下载超时');
   } finally {
@@ -307,6 +369,72 @@ Future<File> downloadHlsVideo(
     control,
     onMerge,
   );
+}
+
+class _HlsSegmentHttpError extends FormatException {
+  _HlsSegmentHttpError(this.status) : super('分片下载失败（HTTP $status）');
+
+  final int status;
+
+  bool get retryable =>
+      status == HttpStatus.requestTimeout ||
+      status == HttpStatus.tooManyRequests ||
+      (status >= 500 && status < 600);
+}
+
+Future<int> _downloadHlsSegment({
+  required HttpClient client,
+  required Uri uri,
+  required String referer,
+  required File target,
+  required HlsDownloadControl control,
+  required Duration timeout,
+  required SecretKey? key,
+  required BigInt? iv,
+  required void Function(int length, int received, int expected) onChunk,
+}) async {
+  final request = await client.getUrl(uri).timeout(timeout);
+  request.headers.set(HttpHeaders.refererHeader, referer);
+  final file = File('${target.path}.part');
+  try {
+    final response = await request.close().timeout(timeout);
+    if (response.statusCode != HttpStatus.ok) {
+      await response.listen(null).cancel();
+      throw _HlsSegmentHttpError(response.statusCode);
+    }
+    final expected =
+        response.compressionState ==
+            HttpClientResponseCompressionState.decompressed
+        ? -1
+        : response.contentLength;
+    var received = 0;
+    final chunks = response.timeout(timeout).map((chunk) {
+      control._checkPaused();
+      received += chunk.length;
+      onChunk(chunk.length, received, expected);
+      return chunk;
+    });
+    final sink = file.openWrite();
+    try {
+      await sink.addStream(
+        key == null ? chunks : _decryptSegment(chunks, key, iv!),
+      );
+    } finally {
+      await sink.close();
+    }
+    control._checkPaused();
+    if (expected >= 0 && received != expected) {
+      throw const FormatException('视频分片不完整');
+    }
+    final length = await file.length();
+    if (length == 0) throw const FormatException('收到空视频分片');
+    await file.rename(target.path);
+    return length;
+  } catch (_) {
+    request.abort();
+    if (await file.exists()) await file.delete();
+    rethrow;
+  }
 }
 
 Future<List<String>?> _readyPlaylist(File playlist, Directory cache) async {
@@ -366,6 +494,7 @@ Future<File> _convertHls(
     directory: directory,
     filename: filename,
     duration: duration,
+    control: control,
     onProgress: onMerge,
     failure: '视频分片已下载，但合并失败',
   );
@@ -400,18 +529,16 @@ Future<File> _writeMp4({
   required Directory directory,
   required String filename,
   required double duration,
+  required HlsDownloadControl control,
   required ValueChanged<double?> onProgress,
   required String failure,
 }) async {
   final hasDuration = duration.isFinite && duration > 0;
   onProgress(hasDuration ? 0 : null);
-  final separator = Platform.pathSeparator;
+  control._checkPaused();
   try {
-    final executable = File(
-      '${File(Platform.resolvedExecutable).parent.path}${separator}ffmpeg.exe',
-    );
     final process = await Process.start(
-      await executable.exists() ? executable.path : 'ffmpeg',
+      ffmpegExecutable,
       [
         '-nostdin',
         '-y',
@@ -430,11 +557,15 @@ Future<File> _writeMp4({
         output.path,
       ],
     );
+    control._process = process;
+    if (control.paused) await _stopStreamProcess(process);
     final progress = process.stdout
         .transform(utf8.decoder)
         .transform(const LineSplitter())
         .forEach((line) {
-          if (!hasDuration || !line.startsWith('out_time_us=')) return;
+          if (control.paused || !hasDuration || !line.startsWith('out_time_us=')) {
+            return;
+          }
           final timestamp = int.tryParse(line.substring(12));
           if (timestamp != null) {
             onProgress(
@@ -458,9 +589,12 @@ Future<File> _writeMp4({
     if (status != 0 || !await output.exists() || await output.length() == 0) {
       throw FormatException(failure);
     }
+    control._checkPaused();
     return await _saveMp4(output, directory, filename);
   } on ProcessException {
     throw const FormatException('无法启动 FFmpeg，请检查程序目录');
+  } finally {
+    control._process = null;
   }
 }
 
@@ -491,14 +625,23 @@ Future<Process> _startStreamProcess(Uri source, List<String> arguments) async {
       source.userInfo.isNotEmpty) {
     throw const FormatException('视频源地址无效');
   }
+  final name = Platform.isMacOS ? 'yt-dlp' : 'yt-dlp.exe';
   final executable = File(
     '${File(Platform.resolvedExecutable).parent.path}'
-    '${Platform.pathSeparator}yt-dlp.exe',
+    '${Platform.pathSeparator}$name',
   );
-  if (!await executable.exists()) {
-    throw const FormatException('应用目录缺少视频下载组件 yt-dlp.exe');
+  final bundled = await executable.exists();
+  if (!bundled && !Platform.isMacOS) {
+    throw FormatException('应用目录缺少视频下载组件 $name');
   }
-  return Process.start(executable.path, [
+  final homebrew = '/usr/local/bin/$name';
+  final program = bundled
+      ? executable.path
+      : await File(homebrew).exists()
+      ? homebrew
+      : name;
+  final path = Platform.environment['PATH'] ?? '/usr/bin:/bin:/usr/sbin:/sbin';
+  return Process.start(program, [
     '--ignore-config',
     '--no-plugin-dirs',
     '--no-cache-dir',
@@ -515,7 +658,7 @@ Future<Process> _startStreamProcess(Uri source, List<String> arguments) async {
     ...arguments,
     '--',
     source.toString(),
-  ]);
+  ], environment: Platform.isMacOS ? {'PATH': '/usr/local/bin:$path'} : null);
 }
 
 Future<void> _stopStreamProcess(Process process) async {
@@ -659,8 +802,10 @@ Future<File> _downloadResumableVideo({
     'postprocess:clear-merge',
     '--print',
     'after_move:clear-output|%(format_id)s',
-    '--ffmpeg-location',
-    File(Platform.resolvedExecutable).parent.path,
+    if (!Platform.isMacOS || ffmpegExecutable != 'ffmpeg') ...[
+      '--ffmpeg-location',
+      Platform.isMacOS ? ffmpegExecutable : File(Platform.resolvedExecutable).parent.path,
+    ],
     '-f',
     format,
     '--merge-output-format',
@@ -719,6 +864,7 @@ Future<File> _downloadResumableVideo({
   if (status != 0 || !await output.exists() || await output.length() == 0) {
     throw FormatException(failure);
   }
+  control._checkPaused();
   return _saveMp4(output, directory, _mp4Name(filename));
 }
 
@@ -897,10 +1043,10 @@ class _HlsVideoDialogState extends State<HlsVideoDialog> {
           (bandwidth == null
               ? '线路 ${variants.length + 1}'
               : '${int.parse(bandwidth.group(1)!) ~/ 1000} kbps');
-      variants.add((uri: playlist.uri.resolve(path), label: label));
+      variants.add((uri: _hlsUri(playlist.uri, path), label: label));
     }
     if (variants.isNotEmpty) return variants;
-    _checkVod(playlist.lines);
+    _planHls(playlist);
     return [(uri: playlist.uri, label: '原始画质')];
   }
 
@@ -980,9 +1126,10 @@ class _HlsVideoDialogState extends State<HlsVideoDialog> {
 
 Future<({Uri uri, List<String> lines})> _readPlaylist(
   Uri uri,
-  String referer,
-) async {
-  final response = await _readManifest(uri, referer);
+  String referer, {
+  HttpClient? client,
+}) async {
+  final response = await _readManifest(uri, referer, client: client);
   final lines = const LineSplitter()
       .convert(response.text)
       .map((line) => line.trim())
@@ -1030,14 +1177,19 @@ Future<({Uri uri, String cacheKey})> _inspectDash(
   );
 }
 
-Future<({Uri uri, String text})> _readManifest(Uri uri, String referer) async {
+Future<({Uri uri, String text})> _readManifest(
+  Uri uri,
+  String referer, {
+  HttpClient? client,
+}) async {
   if (!['http', 'https'].contains(uri.scheme) || uri.userInfo.isNotEmpty) {
     throw const FormatException('播放列表地址无效');
   }
-  final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+  final connection =
+      client ?? (HttpClient()..connectionTimeout = const Duration(seconds: 10));
   const timeout = Duration(seconds: 15);
   try {
-    final request = await client.getUrl(uri).timeout(timeout);
+    final request = await connection.getUrl(uri).timeout(timeout);
     request.headers.set(HttpHeaders.refererHeader, referer);
     final response = await request.close().timeout(timeout);
     if (response.statusCode == 401 || response.statusCode == 403) {
@@ -1062,21 +1214,214 @@ Future<({Uri uri, String text})> _readManifest(Uri uri, String referer) async {
   } on SocketException {
     throw const FormatException('无法连接视频源');
   } finally {
-    client.close(force: true);
+    if (client == null) connection.close(force: true);
   }
 }
 
-void _checkVod(List<String> lines) {
-  if (lines.any(
-    (line) =>
-        (line.startsWith('#EXT-X-KEY:') ||
-            line.startsWith('#EXT-X-SESSION-KEY:')) &&
-        !RegExp(r'(?:^|[:,])METHOD=NONE(?:,|$)').hasMatch(line),
-  )) {
-    throw const FormatException('当前测试版只支持未加密的 HLS 视频');
+final _hlsCipher = AesCbc.with128bits(
+  macAlgorithm: MacAlgorithm.empty,
+  paddingAlgorithm: PaddingAlgorithm.zero,
+);
+
+Stream<List<int>> _decryptSegment(
+  Stream<List<int>> chunks,
+  SecretKey key,
+  BigInt iv,
+) async* {
+  const blockSize = AesCbc.blockLengthInBytes;
+  final buffer = Uint8List(64 * 1024);
+  var nonce = Uint8List(blockSize);
+  for (var index = blockSize - 1; index >= 0; index--) {
+    nonce[index] = iv.toUnsigned(8).toInt();
+    iv >>= 8;
   }
-  if (!lines.contains('#EXT-X-ENDLIST') ||
-      !lines.any((line) => line.startsWith('#EXTINF:'))) {
+
+  var length = 0;
+  await for (final chunk in chunks) {
+    var offset = 0;
+    while (offset < chunk.length) {
+      final count = min(buffer.length - length, chunk.length - offset);
+      buffer.setRange(length, length + count, chunk, offset);
+      length += count;
+      offset += count;
+      if (length != buffer.length) continue;
+
+      // Keep the last block to validate PKCS#7 padding at the end of the segment.
+      final end = length - blockSize;
+      yield await _hlsCipher.decrypt(
+        SecretBox(
+          Uint8List.sublistView(buffer, 0, end),
+          nonce: nonce,
+          mac: Mac.empty,
+        ),
+        secretKey: key,
+      );
+      nonce = buffer.sublist(end - blockSize, end);
+      buffer.setRange(0, blockSize, buffer, end);
+      length = blockSize;
+    }
+  }
+  if (length == 0 || length % blockSize != 0) {
+    throw const FormatException('加密视频分片不完整');
+  }
+  final tail = await _hlsCipher.decrypt(
+    SecretBox(
+      Uint8List.sublistView(buffer, 0, length),
+      nonce: nonce,
+      mac: Mac.empty,
+    ),
+    secretKey: key,
+  );
+  final padding = tail.last;
+  if (padding < 1 ||
+      padding > blockSize ||
+      tail.skip(tail.length - padding).any((byte) => byte != padding)) {
+    throw const FormatException('视频分片解密失败，密钥或分片不匹配');
+  }
+  yield tail.sublist(0, tail.length - padding);
+}
+
+Future<List<int>> _readHlsKey(
+  HttpClient client,
+  Uri uri,
+  String referer,
+  Duration timeout,
+) async {
+  final request = await client.getUrl(uri).timeout(timeout);
+  request.headers.set(HttpHeaders.refererHeader, referer);
+  final response = await request.close().timeout(timeout);
+  if (response.statusCode != HttpStatus.ok) {
+    throw FormatException('读取视频密钥失败（HTTP ${response.statusCode}）');
+  }
+  final bytes = <int>[];
+  await for (final chunk in response.timeout(timeout)) {
+    if (bytes.length + chunk.length > AesCbc.blockLengthInBytes) {
+      throw const FormatException('视频密钥格式无效');
+    }
+    bytes.addAll(chunk);
+  }
+  if (bytes.length == AesCbc.blockLengthInBytes) return bytes;
+  throw const FormatException('视频密钥格式无效');
+}
+
+_HlsKey? _parseHlsKey(Uri playlist, String fields) {
+  const invalidKey = FormatException('视频密钥配置无效');
+  final attributes = <String, String>{};
+  var offset = 0;
+  for (final match in RegExp(
+    r'([A-Z0-9-]+)=("[^"]*"|[^",]+)(?:,|$)',
+  ).allMatches(fields)) {
+    final name = match[1]!;
+    if (match.start != offset || attributes.containsKey(name)) throw invalidKey;
+    final value = match[2]!;
+    attributes[name] = value.startsWith('"')
+        ? value.substring(1, value.length - 1)
+        : value;
+    offset = match.end;
+  }
+  if (offset != fields.length || !attributes.containsKey('METHOD')) {
+    throw invalidKey;
+  }
+  if (attributes['METHOD'] == 'NONE') return null;
+  if (attributes['METHOD'] != 'AES-128' ||
+      (attributes['KEYFORMAT'] ?? 'identity') != 'identity' ||
+      (attributes['KEYFORMATVERSIONS'] ?? '1') != '1') {
+    throw const FormatException('此播放列表的加密方式暂不支持');
+  }
+  final uri = attributes['URI'];
+  if (uri == null || uri.isEmpty) throw invalidKey;
+  final iv = attributes['IV'];
+  if (iv != null && !RegExp(r'^0[xX][0-9a-fA-F]{1,32}$').hasMatch(iv)) {
+    throw invalidKey;
+  }
+  return _HlsKey(
+    _hlsUri(playlist, uri),
+    iv == null ? null : BigInt.parse(iv.substring(2), radix: 16),
+  );
+}
+
+({List<String> lines, Map<_HlsResource, String> resources}) _planHls(
+  ({Uri uri, List<String> lines}) playlist,
+) {
+  if (!playlist.lines.contains('#EXT-X-ENDLIST') ||
+      !playlist.lines.any((line) => line.startsWith('#EXTINF:'))) {
     throw const FormatException('当前测试版只支持已结束的 HLS 点播列表');
   }
+  final resources = <_HlsResource, String>{};
+  var sequence = BigInt.zero;
+  _HlsKey? key;
+  var byteRange = false;
+  String localResource(String reference, BigInt? iv) {
+    final uri = _hlsUri(playlist.uri, reference);
+    return resources.putIfAbsent((uri: uri, key: key, iv: iv), () {
+      final filename = uri.pathSegments.lastOrNull ?? '';
+      final extension = RegExp(
+        r'\.(m4s|mp4|ts|aac|mp3|m4a|vtt)$',
+        caseSensitive: false,
+      ).firstMatch(filename)?.group(0);
+      return 'segment-${resources.length}${extension ?? '.ts'}';
+    });
+  }
+
+  final local = <String>[];
+  for (final line in playlist.lines) {
+    final separator = line.indexOf(':');
+    final tag = separator < 0 ? line : line.substring(0, separator);
+    switch (tag) {
+      case '#EXT-X-KEY':
+        key = _parseHlsKey(
+          playlist.uri,
+          separator < 0 ? '' : line.substring(separator + 1),
+        );
+      case '#EXT-X-SESSION-KEY':
+        throw const FormatException('会话密钥只适用于 HLS 主播放列表');
+      case '#EXT-X-MEDIA-SEQUENCE':
+        final value = separator < 0 ? '' : line.substring(separator + 1);
+        final number = BigInt.tryParse(value);
+        if (!RegExp(r'^[0-9]{1,20}$').hasMatch(value) ||
+            number == null ||
+            number.bitLength > 64) {
+          throw const FormatException('无效的视频分片序号');
+        }
+        sequence = number;
+        local.add(line);
+      case '#EXT-X-BYTERANGE':
+        byteRange = true;
+        local.add(line);
+      case '#EXT-X-MAP':
+        final match = _mapUri.firstMatch(line);
+        if (match == null) throw const FormatException('无法识别视频初始化分片');
+        if (key != null &&
+            (key.iv == null || RegExp(r'(?:[:,])BYTERANGE=').hasMatch(line))) {
+          throw const FormatException('此播放列表的加密初始化分片暂不支持');
+        }
+        final name = localResource(match[1]!, key?.iv);
+        local.add(line.replaceRange(match.start, match.end, 'URI="$name"'));
+      default:
+        if (!line.startsWith('#')) {
+          if (key != null && byteRange) {
+            throw const FormatException('此播放列表的加密字节范围分片暂不支持');
+          }
+          local.add(
+            localResource(line, key == null ? null : key.iv ?? sequence),
+          );
+          sequence += BigInt.one;
+          byteRange = false;
+        } else if (_localHlsTags.contains(tag)) {
+          local.add(line);
+        }
+    }
+  }
+  if (resources.isEmpty) throw const FormatException('播放列表没有可下载的分片');
+  return (lines: local, resources: resources);
+}
+
+Uri _hlsUri(Uri playlist, String reference) {
+  final uri = playlist.resolve(reference);
+  if (!['http', 'https'].contains(uri.scheme) ||
+      uri.userInfo.isNotEmpty ||
+      uri.host.isEmpty) {
+    throw const FormatException('视频分片或密钥地址无效');
+  }
+  return uri;
 }

@@ -15,11 +15,13 @@ class BilibiliVideoDialog extends StatefulWidget {
     required this.link,
     required this.engine,
     this.useBrowserSession = false,
+    this.forCasting = false,
   });
 
   final BilibiliLink link;
-  final DownloadEngine engine;
+  final DownloadEngine? engine;
   final bool useBrowserSession;
+  final bool forCasting;
 
   @override
   State<BilibiliVideoDialog> createState() => _BilibiliVideoDialogState();
@@ -43,7 +45,30 @@ class _BilibiliVideoDialogState extends State<BilibiliVideoDialog> {
   }
 
   Future<BilibiliVideo> _restoreAccount() async {
-    if (Platform.isWindows) {
+    if (Platform.isAndroid) {
+      try {
+        final cookie = await const MethodChannel('clear_download/quark_login')
+            .invokeMethod<String>('bilibiliWebSession');
+        if (cookie != null && mounted) {
+          final candidate = BilibiliClient(cookie: cookie);
+          try {
+            final nickname = await candidate.accountName();
+            if (mounted) {
+              _client.close();
+              _client = candidate;
+              _nickname = nickname;
+            } else {
+              candidate.close();
+            }
+          } catch (_) {
+            candidate.close();
+          }
+        }
+      } on PlatformException {
+        // A missing web session does not prevent inspecting public videos.
+      }
+    }
+    if (Platform.isWindows || Platform.isMacOS) {
       if (widget.useBrowserSession) {
         BilibiliClient? browserClient;
         var restored = false;
@@ -74,7 +99,7 @@ class _BilibiliVideoDialogState extends State<BilibiliVideoDialog> {
       }
       if (!mounted) throw StateError('B 站解析窗口已关闭');
       try {
-        final saved = await widget.engine.bilibiliSession();
+        final saved = await widget.engine?.bilibiliSession();
         if (saved != null && mounted) {
           _client.close();
           _client = BilibiliClient(cookie: saved.cookie);
@@ -121,7 +146,9 @@ class _BilibiliVideoDialogState extends State<BilibiliVideoDialog> {
       if (!mounted || cookie == null) return;
       signedIn = BilibiliClient(cookie: cookie);
       final nickname = await signedIn.accountName();
-      await widget.engine.saveBilibiliSession(nickname, cookie);
+      if (Platform.isWindows || Platform.isMacOS) {
+        await widget.engine?.saveBilibiliSession(nickname, cookie);
+      }
       if (!mounted) return;
       setState(() => _changeSession(nickname, signedIn!));
       signedIn = null;
@@ -145,7 +172,12 @@ class _BilibiliVideoDialogState extends State<BilibiliVideoDialog> {
       _authError = null;
     });
     try {
-      await widget.engine.clearBilibiliSession();
+      if (Platform.isAndroid) {
+        await const MethodChannel('clear_download/quark_login')
+            .invokeMethod<void>('clearBilibiliWebSession');
+      } else {
+        await widget.engine?.clearBilibiliSession();
+      }
       if (mounted) setState(() => _changeSession(null, BilibiliClient()));
     } catch (_) {
       if (mounted) setState(() => _authError = '无法清除 B 站登录会话');
@@ -158,7 +190,12 @@ class _BilibiliVideoDialogState extends State<BilibiliVideoDialog> {
     _selected = index;
     _quality = quality;
     if (quality == null) _qualities = {};
-    final request = _client.media(video, video.parts[index], quality: quality);
+    final request = _client.media(
+      video,
+      video.parts[index],
+      quality: quality,
+      progressiveOnly: widget.forCasting || Platform.isAndroid,
+    );
     _media = request;
     request.then<void>((media) {
       if (!mounted || !identical(_media, request)) return;
@@ -194,6 +231,7 @@ class _BilibiliVideoDialogState extends State<BilibiliVideoDialog> {
           final part = video?.parts[_selected];
           return VideoDownloadDialog(
             site: 'B 站',
+            forCasting: widget.forCasting,
             selection: video == null || resolved == null || _authBusy
                 ? null
                 : (
@@ -204,7 +242,7 @@ class _BilibiliVideoDialogState extends State<BilibiliVideoDialog> {
                         : video.title,
                   ),
             children: [
-              if (Platform.isWindows) ...[
+              if (Platform.isWindows || Platform.isAndroid || Platform.isMacOS) ...[
                 Wrap(
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
@@ -270,6 +308,8 @@ class _BilibiliVideoDialogState extends State<BilibiliVideoDialog> {
                   const SizedBox(height: 12),
                   const LinearProgressIndicator(),
                 ] else if (resolved != null) ...[
+                  if (widget.forCasting)
+                    const Text('投屏使用音视频合一的码流，清晰度以 B 站返回为准'),
                   if (resolved.audioUrl != null)
                     const Text('音视频分轨，下载后自动合成 MP4'),
                   if (resolved.size > 0)

@@ -18,22 +18,15 @@ typedef QuarkDownloadFile = ({QuarkShareEntry entry, List<String> folders});
 class QuarkShareDialog extends StatefulWidget {
   const QuarkShareDialog({
     super.key,
-    required CloudShare this.share,
+    required this.share,
     this.cookie,
     this.client,
     this.resolveLink,
   });
 
-  const QuarkShareDialog.cloud({
-    super.key,
-    required String this.cookie,
-    this.client,
-  }) : share = null,
-       resolveLink = null;
-
-  final CloudShare? share;
+  final CloudShare share;
   final String? cookie;
-  final QuarkShareClient? client;
+  final SharePreviewClient? client;
   final Future<String> Function(
     QuarkShareSession session,
     QuarkShareEntry file,
@@ -46,7 +39,7 @@ class QuarkShareDialog extends StatefulWidget {
 
 class _QuarkShareDialogState extends State<QuarkShareDialog> {
   late final _client = widget.client ?? QuarkShareClient(cookie: widget.cookie);
-  late final _passcode = TextEditingController(text: widget.share?.passcode);
+  late final _passcode = TextEditingController(text: widget.share.passcode);
   final _scroll = ScrollController();
   final _path = <QuarkShareEntry>[];
   QuarkShareSession? _session;
@@ -80,16 +73,12 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
       _error = null;
     });
     try {
-      final share = widget.share;
-      final session = share == null
-          ? null
-          : _session ??
-                await _client.open(share, passcode: _passcode.text.trim());
+      final session =
+          _session ??
+          await _client.open(widget.share, passcode: _passcode.text.trim());
       if (!mounted) return;
       final directory = path.isEmpty ? '0' : path.last.id;
-      final entries = session == null
-          ? await _client.listCloud(directory: directory)
-          : await _client.list(session, directory: directory);
+      final entries = await _client.list(session, directory: directory);
       if (!mounted) return;
       if (_scroll.hasClients) _scroll.jumpTo(0);
       setState(() {
@@ -104,7 +93,9 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
     } catch (error) {
       if (!mounted) return;
       setState(() {
-        _error = error is QuarkShareException ? error.message : '无法连接夸克网盘，请重试';
+        _error = error is QuarkShareException
+            ? error.message
+            : '无法连接${widget.share.platform.label}，请重试';
         _loading = false;
       });
     }
@@ -122,7 +113,13 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
       final link = await resolve(session, file);
       if (!mounted) return;
       await Clipboard.setData(ClipboardData(text: link));
-      if (mounted) setState(() => _copyFeedback = '已复制临时直链，使用时可能需要夸克会话。');
+      if (mounted) {
+        setState(() {
+          _copyFeedback = widget.share.platform == CloudPlatform.quark
+              ? '已复制临时直链，使用时可能需要夸克会话。'
+              : '已复制临时直链，请尽快使用。';
+        });
+      }
     } catch (error) {
       if (mounted) {
         setState(
@@ -137,7 +134,8 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
   }
 
   Future<void> _confirmDownload() async {
-    if (_loading || _expanding || _selected.isEmpty) return;
+    final session = _session;
+    if (_loading || _expanding || _selected.isEmpty || session == null) return;
     setState(() {
       _expanding = true;
       _error = null;
@@ -149,19 +147,19 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
     final visitedFolders = <String>{};
     final skipped = <String>{};
     try {
-      final session = _session;
       while (folders.isNotEmpty && mounted) {
         final folder = folders.removeLast();
         if (!visitedFolders.add(folder.entry.id)) continue;
         final path = [...folder.folders, folder.entry.name];
-        final children = session == null
-            ? await _client.listCloud(directory: folder.entry.id)
-            : await _client.list(session, directory: folder.entry.id);
+        final children = await _client.list(
+          session,
+          directory: folder.entry.id,
+        );
         if (!mounted) return;
         for (final child in children) {
           if (child.isDirectory) {
             folders.add((entry: child, folders: path));
-          } else if (session == null || child.token.isNotEmpty) {
+          } else if (child.token.isNotEmpty) {
             files.putIfAbsent(child.id, () => (entry: child, folders: path));
           } else {
             skipped.add(child.id);
@@ -198,10 +196,11 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final isShare = widget.share != null;
-    final heading = isShare ? '夸克分享预览' : '夸克网盘文件';
+    final heading = widget.share.platform == CloudPlatform.quark
+        ? '夸克分享预览'
+        : '${widget.share.platform.label}分享预览';
     final title = _session?.title;
-    final root = isShare ? '分享根目录' : '我的网盘';
+    const root = '分享根目录';
     final breadcrumb = [root, ..._path.map((entry) => entry.name)].join(' / ');
     final busy = _loading || _expanding;
 
@@ -246,15 +245,26 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
             ),
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-              child: isShare && !_loaded
-                  ? TextField(
-                      controller: _passcode,
-                      enabled: !busy,
-                      decoration: const InputDecoration(
-                        labelText: '提取码',
-                        isDense: true,
-                      ),
-                      onSubmitted: (_) => _load([]),
+              child: !_loaded
+                  ? Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _passcode,
+                            enabled: !busy,
+                            decoration: const InputDecoration(
+                              labelText: '提取码',
+                              isDense: true,
+                            ),
+                            onSubmitted: (_) => _load([]),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton(
+                          onPressed: busy ? null : () => _load([]),
+                          child: const Text('提取'),
+                        ),
+                      ],
                     )
                   : DecoratedBox(
                       decoration: BoxDecoration(
@@ -373,11 +383,6 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
                 alignment: MainAxisAlignment.end,
                 spacing: 8,
                 children: [
-                  if (!_loaded && !busy)
-                    TextButton(
-                      onPressed: () => _load([]),
-                      child: Text(isShare ? '重新解析' : '重试'),
-                    ),
                   TextButton(
                     onPressed: () => Navigator.pop(context),
                     child: const Text('取消'),
@@ -407,8 +412,7 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
 
   Widget _buildEntry(QuarkShareEntry entry, ColorScheme colors) {
     final selected = _selected.containsKey(entry.id);
-    final downloadable =
-        entry.isDirectory || widget.share == null || entry.token.isNotEmpty;
+    final downloadable = entry.isDirectory || entry.token.isNotEmpty;
     final name = Text(entry.name, maxLines: 1, overflow: TextOverflow.ellipsis);
     final typeIcon = entry.isDirectory ? 'folder' : fileIconForName(entry.name);
     final canSelect = !_loading && !_expanding && downloadable;

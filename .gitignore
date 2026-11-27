@@ -4,6 +4,8 @@ build/
 .flutter-plugins-dependencies
 *.iml
 .idea/
+.DS_Store
+Thumbs.db
 downloads/
 dist/
 local-backups/
@@ -17,7 +19,17 @@ __pycache__/
 !.env.example
 *.pem
 *.key
+*.p12
+*.pfx
 *.jks
 *.keystore
 key.properties
 local.properties
+*.apk
+*.aab
+*.deb
+*.dmg
+*.msi
+
+# Independently versioned Android app.
+/lightly-android/

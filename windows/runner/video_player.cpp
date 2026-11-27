@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <windowsx.h>
 #include <commctrl.h>
 #include <dwmapi.h>
 
@@ -87,6 +88,7 @@ struct MpvClientMessage {
 };
 
 constexpr int kClientMessage = 16;
+constexpr int kVideoReconfig = 17;
 constexpr int kSeekStarted = 20;
 constexpr int kPlaybackRestart = 21;
 constexpr int kEndError = 4;
@@ -114,6 +116,8 @@ constexpr SpeedOption kSpeeds[] = {
 };
 constexpr UINT_PTR kRefresh = 1;
 constexpr UINT_PTR kFullscreenHintTimer = 2;
+constexpr UINT_PTR kFullscreenDockTimer = 3;
+constexpr UINT_PTR kVideoClickTimer = 4;
 constexpr UINT kClosePlayer = WM_APP + 1;
 constexpr UINT kPlaceTab = WM_APP + 2;
 constexpr UINT kApplyTabSpeed = WM_APP + 3;
@@ -121,6 +125,7 @@ constexpr UINT kSelectTrack = WM_APP + 4;
 constexpr UINT kAddSubtitle = WM_APP + 5;
 constexpr UINT kSeekTab = WM_APP + 6;
 constexpr UINT kVolumeTab = WM_APP + 7;
+constexpr UINT kPauseTab = WM_APP + 8;
 constexpr uint64_t kSubtitleReply = uint64_t{1} << 63;
 constexpr uint64_t kRestoreTrackReply = uint64_t{1} << 62;
 constexpr uint64_t kRestoreSubtitleReply = kRestoreTrackReply + 1;
@@ -137,6 +142,7 @@ struct VideoTab {
   HWND window = nullptr;
   RECT bounds{};
   int clip_bottom = 0;
+  RECT popup_clip{};
   int speed_index = 1;
   int fullscreen_flags = 0;
   int64_t position_ms = -1;
@@ -252,6 +258,7 @@ struct Player {
   HWND fullscreen_host = nullptr;
   HWND fullscreen_hint = nullptr;
   bool loaded = false;
+  bool fast_chroma = false;
   bool position_ready = false;
   bool subtitle_failed = false;
   ULONGLONG next_track_refresh = 0;
@@ -267,8 +274,12 @@ struct Player {
   DWORD windowed_corners = 0;
   RECT placed_bounds{};
   int applied_clip_bottom = 0;
+  RECT applied_popup_clip{};
   POINT fullscreen_pointer{};
   ULONGLONG fullscreen_activity = 0;
+  bool fullscreen_dock_visible = false;
+  ULONGLONG video_click_due = 0;
+  bool video_pressed = false;
   bool failed = false;
   ULONGLONG opening_started = 0;
   bool dragging = false;
@@ -301,6 +312,8 @@ struct Player {
   std::optional<SeekRequest> pending_seek;
   uint64_t next_seek_id = 1;
   std::wstring seek_result;
+  ULONGLONG seek_failure_until = 0;
+  double last_seek_target = 0;
 
   ~Player() {
     KeepDisplayOn(false);
@@ -344,26 +357,43 @@ struct Player {
   void Place(HWND window) {
     RECT bounds{};
     int clip_bottom = 0;
+    RECT popup{};
     {
       std::lock_guard guard(tab->mutex);
       bounds = tab->bounds;
       clip_bottom = tab->clip_bottom;
+      popup = tab->popup_clip;
     }
     const int width = bounds.right - bounds.left;
     const int height = bounds.bottom - bounds.top;
     if (width <= 0 || height <= 0) {
+      CancelVideoClick(window);
       if (fullscreen_host) LeaveFullscreen(window);
       ShowWindow(window, SW_HIDE);
       return;
     }
     const bool resized = width != placed_bounds.right - placed_bounds.left ||
                          height != placed_bounds.bottom - placed_bounds.top;
-    if (clip_bottom != applied_clip_bottom || (resized && clip_bottom > 0)) {
-      HRGN region = clip_bottom > 0
+    const bool has_popup = !IsRectEmpty(&popup);
+    if (clip_bottom != applied_clip_bottom ||
+        !EqualRect(&popup, &applied_popup_clip) ||
+        (resized && (clip_bottom > 0 || has_popup))) {
+      const bool needs_region = clip_bottom > 0 || has_popup;
+      HRGN region = needs_region
           ? CreateRectRgn(0, 0, width, std::max(0, height - clip_bottom))
           : nullptr;
-      if ((!clip_bottom || region) && SetWindowRgn(window, region, TRUE)) {
+      if (has_popup && region) {
+        const HRGN cutout = CreateRectRgnIndirect(&popup);
+        const bool combined = cutout && CombineRgn(region, region, cutout, RGN_DIFF) != ERROR;
+        if (cutout) DeleteObject(cutout);
+        if (!combined) {
+          DeleteObject(region);
+          region = nullptr;
+        }
+      }
+      if ((!needs_region || region) && SetWindowRgn(window, region, TRUE)) {
         applied_clip_bottom = clip_bottom;
+        applied_popup_clip = popup;
       } else if (region) {
         DeleteObject(region);
       }
@@ -446,19 +476,38 @@ struct Player {
     KeepDisplayOn(position_ready && !playback_paused && !failed);
     const auto now = GetTickCount64();
     POINT cursor{};
-    if (GetCursorPos(&cursor) &&
-        (cursor.x != fullscreen_pointer.x || cursor.y != fullscreen_pointer.y)) {
-      fullscreen_pointer = cursor;
-      fullscreen_activity = now;
+    bool show_dock = false;
+    if (GetCursorPos(&cursor)) {
+      if (cursor.x != fullscreen_pointer.x || cursor.y != fullscreen_pointer.y) {
+        fullscreen_pointer = cursor;
+        fullscreen_activity = now;
+      }
+      if (GetForegroundWindow() == fullscreen_host) {
+        RECT client{};
+        if (GetClientRect(fullscreen_host, &client) &&
+            ScreenToClient(fullscreen_host, &cursor)) {
+          const UINT dpi = GetDpiForWindow(fullscreen_host);
+          // Keep the hover area usable while the dock's clip grows from zero.
+          const int height = fullscreen_dock_visible
+              ? std::max(applied_clip_bottom, MulDiv(64, dpi, 96))
+              : MulDiv(8, dpi, 96);
+          client.top = std::max(client.top, client.bottom - height);
+          show_dock = PtInRect(&client, cursor) ||
+              (fullscreen_dock_visible && PtInRect(&applied_popup_clip, cursor));
+        }
+      }
     }
-    if (playback_paused || failed) fullscreen_activity = now;
+    fullscreen_dock_visible = show_dock;
+    if (show_dock || playback_paused || failed) fullscreen_activity = now;
     const bool hide = position_ready && !playback_paused && !failed &&
                       now - fullscreen_activity >= 5000;
     if (cursor_hidden != hide) {
       cursor_hidden = hide;
-      Send("set", "cursor-autohide", hide ? "always" : "no");
+      if (WindowFromPoint(fullscreen_pointer) == video) {
+        SetCursor(hide ? nullptr : LoadCursorW(nullptr, IDC_ARROW));
+      }
     }
-    PublishFullscreenFlags(hide ? 1 : 3);
+    PublishFullscreenFlags(show_dock ? 3 : 1);
   }
 
   void SyncFlutterContent(HWND host) {
@@ -473,11 +522,12 @@ struct Player {
     if (!fullscreen_host) return;
     const HWND host = fullscreen_host;
     HideFullscreenHint(window);
+    KillTimer(window, kFullscreenDockTimer);
     ShowWindow(window, SW_HIDE);
     fullscreen_host = nullptr;
+    fullscreen_dock_visible = false;
     cursor_hidden.reset();
     KeepDisplayOn(false);
-    if (handle) Send("set", "cursor-autohide", "no");
     SetWindowLongPtrW(host, GWL_STYLE, windowed_style);
     RestoreWindowDecoration(host);
     SetWindowPlacement(host, &windowed_placement);
@@ -486,14 +536,17 @@ struct Player {
                  windowed_bounds.bottom - windowed_bounds.top,
                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     SyncFlutterContent(host);
-    if (applied_clip_bottom > 0 && SetWindowRgn(window, nullptr, TRUE)) {
+    if ((applied_clip_bottom > 0 || !IsRectEmpty(&applied_popup_clip)) &&
+        SetWindowRgn(window, nullptr, TRUE)) {
       applied_clip_bottom = 0;
+      applied_popup_clip = {};
     }
     if (tab) {
       std::lock_guard guard(tab->mutex);
       tab->fullscreen_flags = 0;
       tab->bounds = {};
       tab->clip_bottom = 0;
+      tab->popup_clip = {};
     }
   }
 
@@ -527,7 +580,8 @@ struct Player {
     fullscreen_host = tab_parent;
     fullscreen_activity = GetTickCount64();
     GetCursorPos(&fullscreen_pointer);
-    PublishFullscreenFlags(3);
+    PublishFullscreenFlags(1);
+    SetTimer(window, kFullscreenDockTimer, 50, nullptr);
     ShowFullscreenHint(window, area);
     UpdateFullscreenPlayback();
   }
@@ -539,6 +593,24 @@ struct Player {
       Send("set", "pause", "no");
     } else {
       Send("cycle", "pause");
+    }
+  }
+
+  void CancelVideoClick(HWND window) {
+    video_click_due = 0;
+    KillTimer(window, kVideoClickTimer);
+  }
+
+  void QueueVideoClick(HWND window) {
+    if (!loaded || failed || !IsWindowVisible(window)) return;
+
+    // Windows reports a second click outside its double-click area separately.
+    if (video_click_due != 0) TogglePause();
+    const UINT delay = GetDoubleClickTime();
+    video_click_due = GetTickCount64() + delay;
+    if (!SetTimer(window, kVideoClickTimer, delay, nullptr)) {
+      CancelVideoClick(window);
+      TogglePause();
     }
   }
 
@@ -573,6 +645,15 @@ struct Player {
       case VK_RIGHT:
         Skip(5);
         return true;
+      case VK_UP:
+      case VK_DOWN:
+        if (loaded && !failed) {
+          Send("add", "volume", key == VK_UP ? "5" : "-5");
+        }
+        return true;
+      case 'M':
+        if (loaded && !failed) Send("cycle", "mute");
+        return true;
       default:
         return false;
     }
@@ -586,6 +667,9 @@ struct Player {
     else if (std::strcmp(action, "pause") == 0) HandleKey(window, VK_SPACE);
     else if (std::strcmp(action, "left") == 0) HandleKey(window, VK_LEFT);
     else if (std::strcmp(action, "right") == 0) HandleKey(window, VK_RIGHT);
+    else if (std::strcmp(action, "up") == 0) HandleKey(window, VK_UP);
+    else if (std::strcmp(action, "down") == 0) HandleKey(window, VK_DOWN);
+    else if (std::strcmp(action, "mute") == 0) HandleKey(window, 'M');
   }
 
   bool Start() {
@@ -601,6 +685,7 @@ struct Player {
       api->option(handle, "stop-screensaver", "no");
     }
     api->option(handle, "osc", "no");
+    api->option(handle, "volume-max", "100");
     api->option(handle, "input-default-bindings", "no");
     api->option(handle, "keep-open", "yes");
     if (resume_ms > 0) {
@@ -609,12 +694,14 @@ struct Player {
     }
     if (api->initialize(handle) < 0) return false;
     Send("define-section", "clear-player",
-         "MBTN_LEFT_DBL script-message clear-player-key fullscreen\n"
          "F11 script-message clear-player-key fullscreen\n"
          "ESC script-message clear-player-key escape\n"
          "SPACE script-message clear-player-key pause\n"
          "LEFT script-message clear-player-key left\n"
-         "RIGHT script-message clear-player-key right\n", "force");
+         "RIGHT script-message clear-player-key right\n"
+         "UP script-message clear-player-key up\n"
+         "DOWN script-message clear-player-key down\n"
+         "m script-message clear-player-key mute\n", "force");
     Send("enable-section", "clear-player");
     UpdateFullscreenPlayback();
     opening_started = GetTickCount64();
@@ -631,6 +718,7 @@ struct Player {
       seek_result = text;
     } else {
       seek_result = L"跳转未完成，可重新拖动";
+      seek_failure_until = now + 5000;
     }
     pending_seek.reset();
   }
@@ -884,7 +972,8 @@ struct Player {
   void PublishPlaybackPhase(const char* phase) {
     if (!tab) return;
     const std::string json = std::string("{\"phase\":\"") + phase +
-        "\",\"download\":" + (DownloadPreview() ? "true}" : "false}");
+        "\",\"download\":" + (DownloadPreview() ? "true" : "false") +
+        ",\"ended\":" + (ended ? "true}" : "false}");
     std::lock_guard guard(tab->mutex);
     tab->timeline_json = json;
   }
@@ -905,16 +994,20 @@ struct Player {
       PublishPlaybackPhase("unseekable");
       return;
     }
-    const char* phase = buffering ? "buffering" : "playing";
+    const char* phase = GetTickCount64() < seek_failure_until
+        ? "seek-failed" : buffering ? "buffering" : "playing";
     if (pending_seek) {
       position = pending_seek->target;
       phase = buffering ? "buffering" : pending_seek->fetching ? "fetching" : "seeking";
     }
     std::string json = "{\"duration\":" + std::to_string(duration) +
         ",\"position\":" + std::to_string(std::isfinite(position) ? position : 0) +
+        ",\"seekRevision\":" + std::to_string(next_seek_id) +
+        ",\"seekTarget\":" + std::to_string(last_seek_target) +
         ",\"phase\":\"" + phase + "\",\"download\":" +
         (DownloadPreview() ? "true" : "false") +
         ",\"paused\":" + (playback_paused ? "true" : "false") +
+        ",\"ended\":" + (ended ? "true" : "false") +
         ",\"muted\":" + (shown_mute ? "true" : "false") +
         ",\"volume\":" + std::to_string(shown_volume < 0 ? 100 : shown_volume) +
         ",\"ranges\":[";
@@ -927,6 +1020,21 @@ struct Player {
     json += "]}";
     std::lock_guard guard(tab->mutex);
     tab->timeline_json = std::move(json);
+  }
+
+  void UpdateChromaScaler() {
+    int64_t width = 0;
+    int64_t height = 0;
+    if (api->property(handle, "video-params/w", kInt64, &width) < 0 ||
+        api->property(handle, "video-params/h", kInt64, &height) < 0) {
+      return;
+    }
+    const bool use_fast_chroma = std::max(width, height) >= 3840 ||
+                                 std::min(width, height) >= 2160;
+    if (use_fast_chroma == fast_chroma) return;
+    // Limit the lighter chroma scaler to UHD sources while retaining mpv's luma scaling.
+    Send("set", "cscale", use_fast_chroma ? "bilinear" : "");
+    fast_chroma = use_fast_chroma;
   }
 
   void Tick(HWND window) {
@@ -953,6 +1061,7 @@ struct Player {
         loaded = true;
         RestoreTracks();
       }
+      if (event->id == kVideoReconfig) UpdateChromaScaler();
       if (event->id == kPlaybackRestart) position_ready = true;
       if (event->id == kEndFile && event->data &&
           *static_cast<const int*>(event->data) == kEndError) {
@@ -1048,15 +1157,71 @@ struct Player {
     const auto encoded = std::to_string(target);
     const auto id = next_seek_id++;
     const auto now = GetTickCount64();
+    last_seek_target = target;
     pending_seek = SeekRequest{id, target, now, now};
     pending_seek->fetching = DownloadPreview() && cache_known && !CacheContains(target);
     seek_result.clear();
+    seek_failure_until = 0;
     const char* args[] = {"seek", encoded.c_str(), "absolute+exact", nullptr};
-    if (api->command(handle, id, args) < 0) FinishSeek(false, now);
+    if (api->command(handle, id, args) < 0) {
+      FinishSeek(false, now);
+      double actual = 0;
+      api->property(handle, "time-pos", kDouble, &actual);
+      PublishTimeline(actual, false);
+      return;
+    }
     UpdateStatus(target, false, false, now);
     PublishTimeline(target, false);
   }
 };
+
+LRESULT CALLBACK VideoSurfaceProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+  if (message == WM_NCCREATE) {
+    auto* create = reinterpret_cast<const CREATESTRUCTW*>(lparam);
+    SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+  }
+  auto* player = reinterpret_cast<Player*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+  if (!player || player->closing) return DefWindowProcW(window, message, wparam, lparam);
+  switch (message) {
+    case WM_LBUTTONDBLCLK:
+      if (player->tab_parent) {
+        const HWND parent = GetParent(window);
+        player->video_pressed = false;
+        player->CancelVideoClick(parent);
+        player->ToggleFullscreen(parent);
+        return 0;
+      }
+      [[fallthrough]];
+    case WM_LBUTTONDOWN:
+      player->video_pressed = true;
+      SetCapture(window);
+      return 0;
+    case WM_LBUTTONUP: {
+      const bool pressed = player->video_pressed;
+      player->video_pressed = false;
+      if (GetCapture() == window) ReleaseCapture();
+      if (!pressed) return 0;
+      const POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+      RECT video_area{};
+      GetClientRect(window, &video_area);
+      video_area.bottom -= player->applied_clip_bottom;
+      if (PtInRect(&video_area, point) && !PtInRect(&player->applied_popup_clip, point)) {
+        player->QueueVideoClick(GetParent(window));
+      }
+      return 0;
+    }
+    case WM_CAPTURECHANGED:
+      player->video_pressed = false;
+      return 0;
+    case WM_SETCURSOR:
+      if (LOWORD(lparam) == HTCLIENT && player->cursor_hidden.value_or(false)) {
+        SetCursor(nullptr);
+        return TRUE;
+      }
+      break;
+  }
+  return DefWindowProcW(window, message, wparam, lparam);
+}
 
 LRESULT CALLBACK PlayerProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
   if (message == WM_NCCREATE) {
@@ -1094,6 +1259,11 @@ LRESULT CALLBACK PlayerProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         }
       }
       return 0;
+    case kPauseTab:
+      if (player->loaded && !player->failed && !player->closing) {
+        player->Send("set", "pause", wparam ? "yes" : "no");
+      }
+      return 0;
     case kSeekTab:
       if (player->loaded && !player->failed && !player->closing &&
           player->duration > 0) {
@@ -1101,8 +1271,19 @@ LRESULT CALLBACK PlayerProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       }
       return 0;
     case WM_TIMER:
+      if (wparam == kFullscreenDockTimer) {
+        player->UpdateFullscreenPlayback();
+        return 0;
+      }
       if (wparam == kFullscreenHintTimer) {
         player->HideFullscreenHint(window);
+        return 0;
+      }
+      if (wparam == kVideoClickTimer) {
+        if (player->video_click_due != 0 && GetTickCount64() >= player->video_click_due) {
+          player->CancelVideoClick(window);
+          player->TogglePause();
+        }
         return 0;
       }
       player->Tick(window);
@@ -1133,6 +1314,7 @@ LRESULT CALLBACK PlayerProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     case WM_CLOSE:
       if (player->closing) return 0;
       player->closing = true;
+      player->CancelVideoClick(window);
       KillTimer(window, kRefresh);
       player->LeaveFullscreen(window);
       ShowWindow(window, SW_HIDE);
@@ -1167,6 +1349,15 @@ void ShowPlayer(std::unique_ptr<Player> player, HWND owner) {
   InitCommonControlsEx(&controls);
   const auto instance = GetModuleHandleW(nullptr);
   constexpr wchar_t kClass[] = L"ClearDownloadMediaPlayer";
+  constexpr wchar_t kVideoClass[] = L"ClearDownloadVideoSurface";
+  WNDCLASSW video_type{};
+  video_type.style = CS_DBLCLKS;
+  video_type.lpfnWndProc = VideoSurfaceProc;
+  video_type.hInstance = instance;
+  video_type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  video_type.hbrBackground = reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+  video_type.lpszClassName = kVideoClass;
+  if (!RegisterClassW(&video_type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
   WNDCLASSW type{};
   type.hInstance = instance;
   type.lpfnWndProc = PlayerProc;
@@ -1183,9 +1374,10 @@ void ShowPlayer(std::unique_ptr<Player> player, HWND owner) {
       player.get());
   if (!window) return;
   if (embedded) player->tab_parent = owner;
-  player->video = CreateWindowExW(0, L"STATIC", nullptr, WS_CHILD | WS_VISIBLE |
-      WS_CLIPCHILDREN | WS_CLIPSIBLINGS | SS_BLACKRECT, 0, 0, 1, 1,
-      window, nullptr, instance, nullptr);
+  // mpv disables its rendering child when embedded via wid. This host receives mouse input.
+  player->video = CreateWindowExW(0, kVideoClass, nullptr, WS_CHILD | WS_VISIBLE |
+      WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 1, 1,
+      window, nullptr, instance, player.get());
   player->play = CreateWindowExW(0, L"BUTTON", L"暂停", WS_CHILD | WS_VISIBLE |
       WS_DISABLED | WS_TABSTOP, 0, 0, 1, 1, window,
       reinterpret_cast<HMENU>(static_cast<INT_PTR>(kPlay)), instance, nullptr);
@@ -1258,7 +1450,8 @@ void ShowPlayer(std::unique_ptr<Player> player, HWND owner) {
   MSG message{};
   while (GetMessageW(&message, nullptr, 0, 0) > 0) {
     if (message.message == WM_KEYDOWN && !player->UsesControlKeys(message)) {
-      const bool toggle_key = message.wParam == VK_SPACE || message.wParam == VK_F11;
+      const bool toggle_key = message.wParam == VK_SPACE ||
+                              message.wParam == VK_F11 || message.wParam == 'M';
       const bool held_toggle = toggle_key && (message.lParam & (1L << 30));
       if (held_toggle || player->HandleKey(window, message.wParam)) continue;
     }
@@ -1356,15 +1549,25 @@ extern "C" __declspec(dllexport) int clear_video_open_tab(const char* media, con
   return OpenPlayer(media, title, true);
 }
 
-extern "C" __declspec(dllexport) void clear_video_tab_geometry_for_mode(
-    int id, int left, int top, int width, int height, int clip_bottom, int fullscreen) {
+extern "C" __declspec(dllexport) void clear_video_tab_geometry_with_popup(
+    int id, int left, int top, int width, int height, int clip_bottom, int fullscreen,
+    int popup_left, int popup_top, int popup_right, int popup_bottom) {
   const auto tab = FindTab(id);
   if (!tab) return;
   std::lock_guard guard(tab->mutex);
   if (fullscreen >= 0 && fullscreen != (tab->fullscreen_flags & 1)) return;
   tab->bounds = {left, top, left + width, top + height};
   tab->clip_bottom = std::clamp(clip_bottom, 0, std::max(0, height));
+  const RECT popup{popup_left, popup_top, popup_right, popup_bottom};
+  const RECT viewport{0, 0, width, height};
+  IntersectRect(&tab->popup_clip, &popup, &viewport);
   if (tab->window) PostMessageW(tab->window, kPlaceTab, 0, 0);
+}
+
+extern "C" __declspec(dllexport) void clear_video_tab_geometry_for_mode(
+    int id, int left, int top, int width, int height, int clip_bottom, int fullscreen) {
+  clear_video_tab_geometry_with_popup(id, left, top, width, height, clip_bottom,
+                                      fullscreen, 0, 0, 0, 0);
 }
 
 extern "C" __declspec(dllexport) void clear_video_tab_geometry(
@@ -1397,6 +1600,15 @@ extern "C" __declspec(dllexport) void clear_video_tab_key(int id, int key) {
   std::lock_guard guard(tab->mutex);
   if (tab->window && !tab->closing) {
     PostMessageW(tab->window, WM_KEYDOWN, static_cast<WPARAM>(key), 0);
+  }
+}
+
+extern "C" __declspec(dllexport) void clear_video_tab_set_paused(int id, int paused) {
+  const auto tab = FindTab(id);
+  if (!tab) return;
+  std::lock_guard guard(tab->mutex);
+  if (tab->window && !tab->closing) {
+    PostMessageW(tab->window, kPauseTab, paused != 0, 0);
   }
 }
 

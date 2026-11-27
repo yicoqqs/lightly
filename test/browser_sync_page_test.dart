@@ -7,6 +7,23 @@ import 'package:clear_download/browser_sync_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+class _CloudRestoreSync extends BrowserSync {
+  _CloudRestoreSync(super.directory) {
+    loaded = true;
+    token = 'fixture-key';
+    gistId = 'fixture-gist';
+    password = 'fixture-password';
+    status = '设备同步文件发生冲突，请检查是否复制了整份用户数据目录';
+  }
+
+  int restores = 0;
+
+  @override
+  Future<void> restoreFromCloud() async {
+    restores++;
+  }
+}
+
 class _ConflictSync extends BrowserSync {
   _ConflictSync(super.directory) {
     loaded = true;
@@ -57,6 +74,32 @@ class _ConflictSync extends BrowserSync {
 }
 
 void main() {
+  testWidgets('cloud restore requires explicit confirmation', (tester) async {
+    final directory = Directory.systemTemp.createTempSync('sync-restore-page-');
+    final sync = _CloudRestoreSync(directory);
+    addTearDown(() {
+      sync.dispose();
+      directory.deleteSync(recursive: true);
+    });
+    await tester.pumpWidget(MaterialApp(
+      theme: ThemeData(splashFactory: NoSplash.splashFactory),
+      home: Scaffold(body: BrowserSyncPage(sync: sync)),
+    ));
+    final restore = find.text('以云端为准');
+    await tester.ensureVisible(restore);
+    await tester.tap(restore);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('本机独有的同步内容'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(sync.restores, 0);
+    await tester.tap(restore);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认从云端恢复'));
+    await tester.pumpAndSettle();
+    expect(sync.restores, 1);
+    await tester.pumpWidget(const SizedBox());
+  });
   testWidgets(
     'Disconnect confirms deletion and keeps rendering progress while clearing in the background',
     (tester) async {
@@ -133,7 +176,7 @@ void main() {
         isEmpty,
       );
       expect(find.text('断开同步'), findsOneWidget);
-      expect(find.text('已断开同步，本机书签、浏览历史和密码已清除，设置已恢复默认'), findsOneWidget);
+      expect(find.text('已断开同步，本机同步数据和登录会话已清除，设置已恢复默认'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     },
   );

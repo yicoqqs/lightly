@@ -27,7 +27,7 @@ Future<List<BrowserLogin>> loadBrowserLogins() async {
   });
 }
 
-/// Stores a login captured from a page form in the Windows credential store.
+/// Stores a site login in the platform credential store.
 Future<void> saveBrowserLogin({
   required String site,
   required String username,
@@ -339,7 +339,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                         icon: const Icon(Icons.add, size: 18),
                         label: const Text('添加密码'),
                       ),
-                      OutlinedButton.icon(
+                      if (!Platform.isAndroid) OutlinedButton.icon(
                         onPressed: _loading || _loadFailed || _importing
                             ? null
                             : _showImportOptions,

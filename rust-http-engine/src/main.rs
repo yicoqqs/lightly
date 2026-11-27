@@ -18,8 +18,15 @@ use tiny_http::{Header, Request, Response, Server};
 
 mod bt;
 mod preview;
+#[cfg(not(target_os = "android"))]
+mod quick_transfer;
+mod cloud_share;
 mod quark;
 mod quark_account;
+#[cfg(target_os = "linux")]
+mod linux_credentials;
+#[cfg(target_os = "macos")]
+mod macos_credentials;
 
 fn valid_hash(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit())
@@ -154,6 +161,8 @@ struct Task {
     source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quark_file: Option<quark::File>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cloud_file: Option<cloud_share::File>,
     #[serde(default)]
     douyin_video: bool,
     #[serde(default)]
@@ -312,7 +321,7 @@ fn status(task: &Task) -> Value {
         "retryCount": task.retry_count,
         "rangeSupported": task.range_supported,
         "sourceUrl": task.source,
-        "provider": if task.douyin_video { Some("douyin") } else if task.bilibili_video { Some("bilibili") } else { task.quark_file.as_ref().map(|_| "quark") },
+        "provider": if task.source.starts_with("baidu-cloud:") { Some("baidu") } else if task.douyin_video { Some("douyin") } else if task.bilibili_video { Some("bilibili") } else if task.cloud_file.is_some() { cloud_share::provider(&task.source).map(cloud_share::Provider::key) } else { task.quark_file.as_ref().map(|_| "quark") },
         "expectedSha256": task.expected_sha256,
         "integrityStatus": task.integrity_status,
         "addressStats": address_report(task),
@@ -494,6 +503,13 @@ fn probe(
     if let Some(file) = &task.quark_file {
         if file.size > 0 && task.total > 0 && task.total != file.size {
             return Err("夸克下载响应的文件大小与分享列表不一致".into());
+        }
+    }
+    if let Some(file) = &task.cloud_file {
+        if cloud_share::provider(&task.source) == Some(cloud_share::Provider::Uc)
+            && file.size > 0 && task.total > 0 && task.total != file.size
+        {
+            return Err("UC 网盘下载响应的文件大小与分享列表不一致".into());
         }
     }
     task.validator = response
@@ -980,8 +996,12 @@ fn mux_bilibili(
     }
     let program = std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("ffmpeg.exe")))
+        .and_then(|exe| exe.parent().map(|dir| dir.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" })))
         .filter(|path| path.is_file())
+        .or_else(|| {
+            let path = PathBuf::from("/usr/local/bin/ffmpeg");
+            (cfg!(target_os = "macos") && path.is_file()).then_some(path)
+        })
         .unwrap_or_else(|| PathBuf::from("ffmpeg"));
     let mut command = Command::new(program);
     command
@@ -1029,6 +1049,9 @@ fn run_inner(task: Shared, generation: u64, state_dir: &Path) -> Result<(), Stri
         }
         t.clone()
     };
+    if prepared.source.starts_with("baidu-cloud:") {
+        return Err("此版本已移除百度网盘下载".into());
+    }
     let video = if prepared.douyin_video {
         Some(VideoSite::Douyin)
     } else if prepared.bilibili_video {
@@ -1036,7 +1059,7 @@ fn run_inner(task: Shared, generation: u64, state_dir: &Path) -> Result<(), Stri
     } else {
         None
     };
-    let http = client(prepared.quark_file.is_some() || video.is_some(), video)?;
+    let http = client(prepared.quark_file.is_some() || prepared.cloud_file.is_some() || video.is_some(), video)?;
     fs::create_dir_all(&prepared.dir).map_err(|e| e.to_string())?;
     // Network probing can take time. Keep the shared task unlocked so status,
     // pause, and shutdown requests remain responsive while the source connects.
@@ -1052,6 +1075,10 @@ fn run_inner(task: Shared, generation: u64, state_dir: &Path) -> Result<(), Stri
             resolve_quark_download(&http, share_id.as_deref(), file, state_dir).map(Arc::new)
         })
         .transpose()?;
+    let quark_download = match &prepared.cloud_file {
+        Some(file) => Some(Arc::new(cloud_share::resolve(&prepared.source, file, state_dir)?)),
+        None => quark_download,
+    };
     // Keep the playback URL for future resumes, but avoid redirecting through
     // the playback endpoint for every range in the current download.
     let douyin_cdn = probe(&mut prepared, &http, quark_download.as_deref())?;
@@ -1421,6 +1448,26 @@ fn rpc(
             quark_account::clear(state_dir)?;
             Ok(Value::Null)
         }
+        "getUcAccount" => Ok(json!(
+            quark_account::load(&cloud_share::uc_account_dir(state_dir))?.map(|account| account.nickname)
+        )),
+        "setUcAccount" => {
+            let nickname = params.first().and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty() && name.len() <= 512)
+                .ok_or("UC 网盘账号名称无效")?;
+            let cookie = params.get(1).and_then(Value::as_str)
+                .filter(|cookie| !cookie.trim().is_empty() && cookie.len() <= 16384)
+                .filter(|cookie| HeaderValue::from_str(cookie).is_ok())
+                .ok_or("UC 网盘会话无效")?;
+            quark_account::store(&cloud_share::uc_account_dir(state_dir), &quark_account::Account {
+                nickname: nickname.to_owned(), cookie: cookie.to_owned(),
+            })?;
+            Ok(Value::Null)
+        }
+        "clearUcAccount" => {
+            quark_account::clear(&cloud_share::uc_account_dir(state_dir))?;
+            Ok(Value::Null)
+        }
         "setDownloadTaskLimit" | "setHttpTaskLimit" => {
             queue.limit = params
                 .first()
@@ -1445,7 +1492,7 @@ fn rpc(
         "getVersion" => {
             Ok(json!({"version": "clear-rust-0.2", "features": ["http", "bt", "magnet"]}))
         }
-        "addUri" | "addQuarkShareFile" | "addQuarkCloudFile" => {
+        "addUri" | "addQuarkShareFile" | "addQuarkCloudFile" | "addCloudShareFile" => {
             let source = params
                 .first()
                 .and_then(Value::as_array)
@@ -1477,7 +1524,19 @@ fn rpc(
             }) {
                 return Err("无效的 B 站音轨链接".into());
             }
-            let quark_file = if method != "addUri" {
+            let cloud_file = if method == "addCloudShareFile" {
+                let provider = cloud_share::provider(source).ok_or("无效的网盘分享链接")?;
+                let file: cloud_share::File = serde_json::from_value(
+                    params.get(2).ok_or("缺少分享文件信息")?.clone(),
+                ).map_err(|_| "无效的分享文件信息")?;
+                if !cloud_share::file_valid(provider, &file) {
+                    return Err("分享文件信息不完整".into());
+                }
+                Some(file)
+            } else {
+                None
+            };
+            let quark_file = if matches!(method, "addQuarkShareFile" | "addQuarkCloudFile") {
                 let mut file: quark::File =
                     serde_json::from_value(params.get(2).ok_or("缺少夸克文件信息")?.clone())
                         .map_err(|_| "无效的夸克文件信息")?;
@@ -1534,6 +1593,8 @@ fn rpc(
             } else if let Some(title) = bilibili_title {
                 let title: String = title.chars().take(70).collect();
                 format!("B站-{}.mp4", sanitize_filename(&title))
+            } else if let Some(file) = &cloud_file {
+                sanitize_filename(&file.name)
             } else {
                 quark_file.as_ref().map_or_else(
                     || {
@@ -1595,6 +1656,7 @@ fn rpc(
                 gid: gid.clone(),
                 source: source.to_string(),
                 quark_file,
+                cloud_file,
                 douyin_video: douyin_title.is_some(),
                 bilibili_video: bilibili_title.is_some(),
                 bilibili_audio: bilibili_audio.map(str::to_owned),
@@ -1783,9 +1845,28 @@ fn respond_json(request: Request, answer: Value) {
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<String> = std::env::args().collect();
-    if !(4..=5).contains(&args.len()) {
-        return Err("用法: clear_http_engine.exe <port> <secret> <state-dir> [task-limit]".into());
+    #[cfg(not(target_os = "android"))]
+    if quick_transfer::dispatch(&args)? {
+        return Ok(());
     }
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if args.len() == 4 && args[1] == "--quark-session" {
+        let result = quark_account::sync_account(Path::new(&args[2]), &args[3])?;
+        serde_json::to_writer(std::io::stdout().lock(), &result)?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 4 && args[1] == "--browser-credentials" {
+        let result = linux_credentials::browser_credentials(Path::new(&args[2]), &args[3])?;
+        serde_json::to_writer(std::io::stdout().lock(), &result)?;
+        return Ok(());
+    }
+    let max_args = if cfg!(target_os = "macos") { 6 } else { 5 };
+    if !(4..=max_args).contains(&args.len()) {
+        return Err("用法: clear_http_engine <port> <secret> <state-dir> [task-limit] [macOS parent-pid]".into());
+    }
+    #[cfg(target_os = "macos")]
+    let parent_pid = args.get(5).map(|pid| pid.parse::<i32>()).transpose()?;
     let port: u16 = args[1].parse()?;
     let secret = &args[2];
     let state_dir = PathBuf::from(&args[3]);
@@ -1830,6 +1911,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let server = Server::http(format!("127.0.0.1:{port}"))?;
     let mut last_tick = Instant::now();
     loop {
+        #[cfg(target_os = "macos")]
+        if parent_pid.is_some_and(|pid| {
+            extern "C" { fn getppid() -> i32; }
+            unsafe { getppid() != pid }
+        }) {
+            let _ = rpc("shutdown", &[], &mut tasks, &mut bt, &state_dir, &http_limit, &mut queue);
+            break;
+        }
         queue.dispatch(&tasks, &bt, &state_dir);
         if let Some(mut request) = server.recv_timeout(Duration::from_millis(250))? {
             if let Some((gid, token)) = request
@@ -1882,12 +1971,20 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                     continue;
                                 }
                             }
-                            if method == "resolveQuarkShareLink" {
+                            if matches!(method, "resolveQuarkShareLink" | "previewCloudShare" | "validateUcAccount") {
+                                let method = method.to_owned();
                                 let params = user_params.to_vec();
                                 let state_dir = state_dir.clone();
                                 thread::spawn(move || {
-                                    let answer = match resolve_quark_share_url(&params, &state_dir)
-                                    {
+                                    let result = match method.as_str() {
+                                        "previewCloudShare" => cloud_share::preview(&params, &state_dir),
+                                        "validateUcAccount" => params.first().and_then(Value::as_str)
+                                            .filter(|cookie| !cookie.is_empty() && cookie.len() <= 16384)
+                                            .ok_or_else(|| "UC 网盘会话无效".to_owned())
+                                            .and_then(cloud_share::uc_nickname).map(|name| json!(name)),
+                                        _ => resolve_quark_share_url(&params, &state_dir),
+                                    };
+                                    let answer = match result {
                                         Ok(url) => json!({"result": url}),
                                         Err(message) => json!({"error": {"message": message}}),
                                     };

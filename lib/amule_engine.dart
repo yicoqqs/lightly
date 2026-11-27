@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'desktop_paths.dart';
 import 'ed2k_engine.dart';
 import 'ed2k_process.dart';
 
@@ -26,30 +27,39 @@ class AmuleEngine {
       '$base${Platform.pathSeparator}$name';
 
   Future<void> _start() async {
-    final local = Platform.environment['LOCALAPPDATA'];
-    if (!Platform.isWindows || local == null || _disposed) {
+    final local = desktopDataPath;
+    final mac = Platform.isMacOS;
+    if ((!Platform.isWindows && !mac) || local == null || _disposed) {
       throw StateError('当前平台无法启动 aMule');
     }
+    final bundled = _path(
+      _path(File(Platform.resolvedExecutable).parent.path, 'amule'),
+      'bin',
+    );
+    final suffix = mac ? '' : '.exe';
     final bin =
         Platform.environment['CLEAR_DOWNLOAD_AMULE_BIN'] ??
-        _path(
-          _path(File(Platform.resolvedExecutable).parent.path, 'amule'),
-          'bin',
-        );
-    final daemon = File(_path(bin, 'amuled.exe'));
-    _cli = File(_path(bin, 'amulecmd.exe'));
+        (mac && !File(_path(bundled, 'amuled')).existsSync()
+            ? '/usr/local/bin'
+            : bundled);
+    final daemon = File(_path(bin, 'amuled$suffix'));
+    _cli = File(_path(bin, 'amulecmd$suffix'));
     if (!daemon.existsSync() || !_cli.existsSync()) {
-      throw StateError('程序目录缺少 aMule 下载引擎');
+      throw StateError(
+        mac ? '请先安装 aMule 的 amuled 和 amulecmd' : '程序目录缺少 aMule 下载引擎',
+      );
     }
     _root = Directory(
       Platform.environment['CLEAR_DOWNLOAD_AMULE_STATE_DIR'] ??
-          _path(_path(local, 'ClearDownload'), 'amule'),
+          _path(local, 'amule'),
     );
     await _root.create(recursive: true);
-    await stopOrphanedEd2kProcesses(
-      executable: 'amuled.exe',
-      storage: _root.path,
-    );
+    if (!mac) {
+      await stopOrphanedEd2kProcesses(
+        executable: 'amuled.exe',
+        storage: _root.path,
+      );
+    }
     final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     _port = socket.port;
     await socket.close();
@@ -57,12 +67,14 @@ class AmuleEngine {
       24,
       (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'),
     ).join();
-    final hash = await Process.run('powershell.exe', [
-      '-NoProfile',
-      '-NonInteractive',
-      '-Command',
-      "[BitConverter]::ToString([Security.Cryptography.MD5]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes('$_password'))).Replace('-','').ToLowerInvariant()",
-    ]);
+    final hash = mac
+        ? await Process.run('/sbin/md5', ['-q', '-s', _password])
+        : await Process.run('powershell.exe', [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            "[BitConverter]::ToString([Security.Cryptography.MD5]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes('$_password'))).Replace('-','').ToLowerInvariant()",
+          ]);
     final md5 = '${hash.stdout}'.trim();
     if (hash.exitCode != 0 || !RegExp(r'^[a-f0-9]{32}$').hasMatch(md5)) {
       throw StateError('无法初始化 aMule 控制接口');

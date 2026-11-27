@@ -1,7 +1,7 @@
 name: clear_download
 description: A simple cross-platform download manager.
 publish_to: none
-version: 0.4.3+19
+version: 0.4.3+21
 environment:
   sdk: '>=3.10.0 <4.0.0'
 dependencies:

@@ -1,6 +1,8 @@
 #include "flutter_window.h"
 
+#include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <windowsx.h>
@@ -8,6 +10,7 @@
 #include <functiondiscoverykeys_devpkey.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <cmath>
 #include <exception>
 #include <filesystem>
 #include <optional>
@@ -23,12 +26,96 @@
 #include "include/cef_navigation_entry.h"
 #include "include/cef_ssl_status.h"
 #include "include/cef_devtools_message_observer.h"
-#include "devtools_dock_menu.h"
+#include "../../native/cef_devtools_dock_menu.h"
 #include "douyin_webview.h"
 #include "quark_login_window.h"
 #include "browser_passwords.h"
+#include "utils.h"
+#include "../../native/cef_tab_screenshot.h"
 
 namespace {
+flutter::EncodableList TransferPathsFromDrop(HDROP drop) {
+  flutter::EncodableList paths;
+  if (!drop) return paths;
+  const UINT count = std::min<UINT>(5000, DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0));
+  for (UINT index = 0; index < count; ++index) {
+    const UINT length = DragQueryFileW(drop, index, nullptr, 0);
+    if (!length) continue;
+    std::wstring path(length + 1, L'\0');
+    if (DragQueryFileW(drop, index, path.data(), length + 1) != length) continue;
+    const auto utf8 = Utf8FromUtf16(path.c_str());
+    if (!utf8.empty()) paths.emplace_back(utf8);
+  }
+  return paths;
+}
+
+HRESULT PickTransferPaths(HWND owner, bool folder, const std::string* initial,
+                          flutter::EncodableList& paths) {
+  using Microsoft::WRL::ComPtr;
+  if (!IsWindow(owner)) return E_HANDLE;
+
+  ComPtr<IFileOpenDialog> dialog;
+  HRESULT status = CoCreateInstance(__uuidof(FileOpenDialog), nullptr,
+                                    CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
+  if (FAILED(status)) return status;
+  const FILEOPENDIALOGOPTIONS options =
+      FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR |
+      (folder ? FOS_PICKFOLDERS : (FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT));
+  status = dialog->SetOptions(options);
+  if (FAILED(status)) return status;
+  dialog->SetTitle(folder ? L"\u9009\u62E9\u6587\u4EF6\u5939"
+                          : L"\u9009\u62E9\u8981\u53D1\u9001\u7684\u6587\u4EF6");
+  if (folder && initial && !initial->empty()) {
+    const auto directory = CefString(*initial).ToWString();
+    ComPtr<IShellItem> item;
+    if (SUCCEEDED(SHCreateItemFromParsingName(directory.c_str(), nullptr,
+                                             IID_PPV_ARGS(&item)))) {
+      dialog->SetFolder(item.Get());
+    }
+  }
+
+  status = dialog->Show(owner);
+  if (status == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return S_OK;
+  if (FAILED(status)) return status;
+
+  ComPtr<IShellItemArray> items;
+  status = dialog->GetResults(&items);
+  if (FAILED(status)) return status;
+  DWORD count = 0;
+  status = items->GetCount(&count);
+  if (FAILED(status)) return status;
+  for (DWORD index = 0; index < count; ++index) {
+    ComPtr<IShellItem> item;
+    status = items->GetItemAt(index, &item);
+    if (FAILED(status)) return status;
+    PWSTR path = nullptr;
+    status = item->GetDisplayName(SIGDN_FILESYSPATH, &path);
+    if (FAILED(status)) return status;
+    const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> path_memory(
+        path, CoTaskMemFree);
+    auto utf8 = Utf8FromUtf16(path_memory.get());
+    if (utf8.empty()) return E_FAIL;
+    paths.emplace_back(std::move(utf8));
+  }
+  return S_OK;
+}
+
+bool IsLocalVideoFile(const std::wstring& path) {
+  const auto extension = path.find_last_of(L'.');
+  if (extension == std::wstring::npos) return false;
+  const auto* suffix = path.c_str() + extension;
+  for (const auto* supported : {L".mp4", L".mkv", L".mov", L".avi", L".webm",
+                               L".m4v", L".wmv", L".flv", L".mpg", L".mpeg",
+                               L".ts", L".m2ts", L".3gp", L".asf", L".rm",
+                               L".rmvb"}) {
+    if (_wcsicmp(suffix, supported) != 0) continue;
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+  }
+  return false;
+}
+
 constexpr wchar_t kBrowserSettingsKey[] = L"Software\\ClearDownload\\Browser";
 constexpr wchar_t kDevToolsDockValue[] = L"DevToolsDock";
 
@@ -80,12 +167,8 @@ class SiteCookieVisitor final : public CefCookieVisitor {
 };
 
 constexpr UINT_PTR kCefNavigationTimer = 0xC3F;
-constexpr UINT_PTR kCefWarmupTimer = 0xC40;
 constexpr UINT kCefNavigationPaintMs = 50;
-constexpr UINT kCefWarmupDelayMs = 650;
-constexpr UINT kCefWarmupInputQuietMs = 250;
 constexpr UINT kBookmarkTabIntervalMs = 140;
-constexpr UINT kRefreshBrowserPane = WM_APP + 83;
 constexpr UINT_PTR kBrowserPaneSubclass = 1;
 
 // A hidden CEF child may still receive position/show requests from Chromium.
@@ -221,30 +304,6 @@ class DockedDevToolsClient final : public CefClient,
   IMPLEMENT_REFCOUNTING(DockedDevToolsClient);
 };
 
-class TabScreenshotObserver : public CefDevToolsMessageObserver {
- public:
-  using Callback = std::function<void(std::string)>;
-  explicit TabScreenshotObserver(Callback callback)
-      : callback_(std::move(callback)) {}
-
-  void OnDevToolsMethodResult(CefRefPtr<CefBrowser>, int message_id,
-                              bool success, const void* result,
-                              size_t result_size) override {
-    if (message_id != kScreenshotMessage || !success) return;
-    auto data = CefParseJSON(CefString(std::string(
-        static_cast<const char*>(result), result_size)), JSON_PARSER_RFC);
-    if (data && data->GetType() == VTYPE_DICTIONARY) {
-      callback_(data->GetDictionary()->GetString("data").ToString());
-    }
-  }
-
-  static constexpr int kScreenshotMessage = 57019;
-
- private:
-  Callback callback_;
-  IMPLEMENT_REFCOUNTING(TabScreenshotObserver);
-};
-
 flutter::EncodableMap DefaultAudioInput() {
   using flutter::EncodableValue;
   using Microsoft::WRL::ComPtr;
@@ -368,38 +427,57 @@ class MicrophoneTestObserver final : public CefDevToolsMessageObserver {
   IMPLEMENT_REFCOUNTING(MicrophoneTestObserver);
 };
 
-LRESULT FrameHit(HWND window, LPARAM point) {
-  RECT bounds{};
-  GetWindowRect(window, &bounds);
-  const int x = GET_X_LPARAM(point) - bounds.left;
-  const int y = GET_Y_LPARAM(point) - bounds.top;
-  const int width = bounds.right - bounds.left;
-  const int height = bounds.bottom - bounds.top;
+SIZE ResizeFrameInsets(HWND window) {
   const UINT dpi = GetDpiForWindow(window);
-  if (!IsZoomed(window)) {
-    const int edge = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) +
-                     GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
-    const bool left = x < edge, right = x >= width - edge;
-    if (y < edge) return left ? HTTOPLEFT : right ? HTTOPRIGHT : HTTOP;
-    if (y >= height - edge) return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
-    if (left) return HTLEFT;
-    if (right) return HTRIGHT;
+  const int padding = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+  return {
+      GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + padding,
+      GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + padding,
+  };
+}
+
+LRESULT FrameHit(HWND window, LPARAM point) {
+  if (!window || IsZoomed(window) ||
+      !(GetWindowLongPtrW(window, GWL_STYLE) & WS_THICKFRAME)) {
+    return HTCLIENT;
   }
+  RECT bounds{};
+  if (!GetWindowRect(window, &bounds)) return HTCLIENT;
+  const int x = GET_X_LPARAM(point);
+  const int y = GET_Y_LPARAM(point);
+  const auto [horizontal, vertical] = ResizeFrameInsets(window);
+  const bool left = x < bounds.left + horizontal;
+  const bool right = x >= bounds.right - horizontal;
+  if (y < bounds.top + vertical) {
+    return left ? HTTOPLEFT : right ? HTTOPRIGHT : HTTOP;
+  }
+  if (y >= bounds.bottom - vertical) {
+    return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
+  }
+  if (left) return HTLEFT;
+  if (right) return HTRIGHT;
   return HTCLIENT;
 }
 
-LRESULT CALLBACK FlutterFrameHit(HWND child, UINT message, WPARAM wparam,
-                                LPARAM lparam, UINT_PTR, DWORD_PTR) {
-  if (message == WM_NCHITTEST && FrameHit(GetParent(child), lparam) != HTCLIENT) {
-    return HTTRANSPARENT;
+LRESULT CALLBACK FlutterTopResize(HWND child, UINT message, WPARAM wparam,
+                                  LPARAM lparam, UINT_PTR id, DWORD_PTR) {
+  if (message == WM_NCHITTEST) {
+    const auto hit = FrameHit(GetParent(child), lparam);
+    if (hit == HTTOP || hit == HTTOPLEFT || hit == HTTOPRIGHT) {
+      // The tab strip paints this area, but the top-level window resizes it.
+      return HTTRANSPARENT;
+    }
+  } else if (message == WM_NCDESTROY) {
+    RemoveWindowSubclass(child, FlutterTopResize, id);
   }
   return DefSubclassProc(child, message, wparam, lparam);
 }
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project,
-                             bool start_maximized)
-    : project_(project), start_maximized_(start_maximized) {
+                             bool start_maximized, bool private_window)
+    : project_(project), start_maximized_(start_maximized),
+      private_window_(private_window) {
   DWORD dock = 0;
   DWORD size = sizeof(dock);
   if (RegGetValueW(HKEY_CURRENT_USER, kBrowserSettingsKey, kDevToolsDockValue,
@@ -415,31 +493,28 @@ void FlutterWindow::CaptureTabPreview(int32_t id) {
   const auto found = browser_tabs_.find(id);
   if (found == browser_tabs_.end()) return;
   auto& tab = found->second;
-  const auto url = tab.browser->GetMainFrame()->GetURL().ToString();
+  const auto frame = GetLiveBrowserMainFrame(tab.browser);
+  if (!frame) return;
+  const auto url = frame->GetURL().ToString();
   if (url.empty() || url == "about:blank" || tab.browser->IsLoading()) return;
   const auto now = GetTickCount64();
   if (tab.preview_requested && now - tab.preview_requested < 1000) return;
   tab.preview_requested = now;
   auto host = tab.browser->GetHost();
   const auto browser_id = tab.browser->GetIdentifier();
-  tab.preview_registration = host->AddDevToolsMessageObserver(
-      new TabScreenshotObserver(
-          [this, id, browser_id, url,
-           lifetime = std::weak_ptr<int>(browser_lifetime_)](std::string image) {
-            if (lifetime.expired() || image.empty() || image.size() > 4 * 1024 * 1024) return;
-            const auto current = browser_tabs_.find(id);
-            if (current == browser_tabs_.end() ||
-                current->second.browser->GetIdentifier() != browser_id ||
-                current->second.browser->GetMainFrame()->GetURL().ToString() != url) return;
-            current->second.preview_url = url;
-            current->second.preview_image = std::move(image);
-          }));
-  auto params = CefDictionaryValue::Create();
-  params->SetString("format", "jpeg");
-  params->SetInt("quality", 45);
-  params->SetBool("fromSurface", true);
-  host->ExecuteDevToolsMethod(TabScreenshotObserver::kScreenshotMessage,
-                              "Page.captureScreenshot", params);
+  tab.preview_registration = lightly::TabScreenshotObserver::Capture(
+      host, 45,
+      [this, id, browser_id, url,
+       lifetime = std::weak_ptr<int>(browser_lifetime_)](std::string image) {
+        if (lifetime.expired() || image.empty()) return;
+        const auto current = browser_tabs_.find(id);
+        if (current == browser_tabs_.end() ||
+            current->second.browser->GetIdentifier() != browser_id) return;
+        const auto frame = GetLiveBrowserMainFrame(current->second.browser);
+        if (!frame || frame->GetURL().ToString() != url) return;
+        current->second.preview_url = url;
+        current->second.preview_image = std::move(image);
+      });
 }
 
 void FlutterWindow::ClearTabPreviewRegion() {
@@ -700,10 +775,11 @@ LRESULT CALLBACK FlutterWindow::DevToolsSplitterProc(
         GetCursorPos(&cursor);
         ScreenToClient(self->GetHandle(), &cursor);
         const auto area = self->GetClientArea();
+        const auto dpi = GetDpiForWindow(self->GetHandle());
         const int top = self->BrowserContentTop();
-        const int extent = horizontal ? area.bottom - top : area.right;
-        const int available = extent -
-            DevToolsSplitterHitSize(GetDpiForWindow(self->GetHandle()));
+        const int extent = horizontal ? area.bottom - top :
+            area.right - MulDiv(self->quick_transfer_right_, dpi, 96);
+        const int available = extent - DevToolsSplitterHitSize(dpi);
         const int pointer = horizontal ? cursor.y - top : cursor.x;
         if (available > 0) {
           auto& split = horizontal ? self->devtools_bottom_split_ :
@@ -965,7 +1041,17 @@ void FlutterWindow::LayoutBrowserTab() {
   const auto active = browser_tabs_.find(active_browser_tab_);
   if (active == browser_tabs_.end() || !active->second.has_navigation ||
       !GetHandle()) return;
-  if (active->second.site_panel_visible || !active->second.failed_url.empty()) {
+  if (browser_fullscreen_) {
+    const HWND pane = active->second.browser->GetHost()->GetWindowHandle();
+    if (!IsWindow(pane)) return;
+    SetWindowSubclass(pane, ConstrainBrowserPane, kBrowserPaneSubclass, 1);
+    PositionBrowserPane(pane, GetClientArea());
+    return;
+  }
+  const auto area = GetClientArea();
+  const auto dpi = GetDpiForWindow(GetHandle());
+  const LONG right = std::max<LONG>(0, area.right - MulDiv(quick_transfer_right_, dpi, 96));
+  if (right == 0 || active->second.site_panel_visible || !active->second.failed_url.empty()) {
     ParkBrowserPane(active->second.browser->GetHost()->GetWindowHandle());
     if (docked_devtools_ && docked_devtools_tab_ == active_browser_tab_ &&
         devtools_dock_ != DevToolsDock::window) {
@@ -974,9 +1060,8 @@ void FlutterWindow::LayoutBrowserTab() {
     }
     return;
   }
-  const auto area = GetClientArea();
   const int top = BrowserContentTop();
-  RECT page{0, top, area.right, std::max(static_cast<LONG>(top), area.bottom)};
+  RECT page{0, top, right, std::max(static_cast<LONG>(top), area.bottom)};
   if (docked_devtools_ && docked_devtools_tab_ == active_browser_tab_ &&
       devtools_dock_ != DevToolsDock::window) {
     LayoutDevTools(page);
@@ -985,7 +1070,6 @@ void FlutterWindow::LayoutBrowserTab() {
     SendDevToolsSplitter();
   }
   if (active->second.device != BrowserTab::Device::desktop) {
-    const auto dpi = GetDpiForWindow(GetHandle());
     const double left = page.left * 96.0 / dpi;
     const double width = (page.right - page.left) * 96.0 / dpi;
     if (browser_channel_ && (preview_bounds_tab_ != active_browser_tab_ ||
@@ -1018,6 +1102,41 @@ void FlutterWindow::LayoutBrowserTab() {
   }
 }
 
+void FlutterWindow::SetBrowserFullscreen(bool fullscreen) {
+  const HWND window = GetHandle();
+  if (!window || fullscreen == browser_fullscreen_) return;
+  if (fullscreen) {
+    MONITORINFO monitor{sizeof(monitor)};
+    if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+                         &monitor) ||
+        !GetWindowPlacement(window, &browser_windowed_placement_)) return;
+    browser_windowed_style_ = GetWindowLongPtrW(window, GWL_STYLE);
+    ClearTabPreviewRegion();
+    if (docked_devtools_ && devtools_dock_ != DevToolsDock::window) {
+      ShowWindow(docked_devtools_->GetHost()->GetWindowHandle(), SW_HIDE);
+    }
+    if (devtools_splitter_) ShowWindow(devtools_splitter_, SW_HIDE);
+    browser_fullscreen_ = true;
+    SetWindowLongPtrW(window, GWL_STYLE,
+                      (browser_windowed_style_ & ~static_cast<LONG_PTR>(
+                          WS_OVERLAPPEDWINDOW | WS_MAXIMIZE)) | WS_POPUP);
+    const RECT& bounds = monitor.rcMonitor;
+    if (!SetWindowPos(window, HWND_TOP, bounds.left, bounds.top,
+                      bounds.right - bounds.left, bounds.bottom - bounds.top,
+                      SWP_FRAMECHANGED | SWP_NOACTIVATE)) {
+      SetBrowserFullscreen(false);
+    }
+  } else {
+    browser_fullscreen_ = false;
+    SetWindowLongPtrW(window, GWL_STYLE, browser_windowed_style_);
+    SetWindowPlacement(window, &browser_windowed_placement_);
+    SetWindowPos(window, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                 SWP_FRAMECHANGED | SWP_NOACTIVATE);
+  }
+  LayoutBrowserTab();
+}
+
 namespace {
 bool AllowBrowserTabUrl(const CefString& target) {
   CefURLParts parts;
@@ -1036,37 +1155,67 @@ bool AllowBrowserNavigation(const CefString& target) {
 }
 }  // namespace
 
+CefRefPtr<CefRequestContext> FlutterWindow::GetBrowserContext() {
+  if (!private_window_) return BrowserContext(true);
+  if (!private_context_) private_context_ = BrowserContext(false);
+  return private_context_;
+}
+
+bool FlutterWindow::IsDroppedPdfUrl(int32_t id, const CefString& url) const {
+  const auto path = dropped_pdf_paths_.find(id);
+  if (path == dropped_pdf_paths_.end()) return false;
+  const auto address = url.ToString();
+  constexpr std::string_view prefix = "file:///";
+  if (!address.starts_with(prefix)) return false;
+  const auto encoded = address.substr(prefix.size(),
+                                      address.find_first_of("?#", prefix.size()) -
+                                          prefix.size());
+  auto decoded = CefURIDecode(
+      encoded, true, static_cast<cef_uri_unescape_rule_t>(
+                         UU_SPACES | UU_URL_SPECIAL_CHARS_EXCEPT_PATH_SEPARATORS))
+                     .ToWString();
+  std::replace(decoded.begin(), decoded.end(), L'/', L'\\');
+  return decoded == path->second;
+}
+
 bool FlutterWindow::CreateBrowserTab(int32_t id, std::string url) {
   using flutter::EncodableMap;
   using flutter::EncodableValue;
   pending_browser_tabs_.emplace(id, std::move(url));
   const bool cold = !IsCefInitialized();
   if (cold) TraceBrowserStartup("cef_start", id);
-  auto context = BrowserContext(true);
+  auto context = GetBrowserContext();
   if (cold) TraceBrowserStartup(context ? "cef_ready" : "cef_failed", id);
   TraceBrowserStartup("browser_create_requested", id);
+  const auto route = std::make_shared<BrowserTabRoute>(
+      BrowserTabRoute{this, id, browser_lifetime_});
   std::function<void(double)> on_first_paint;
   if (StartupTraceEnabled()) {
-    on_first_paint = [this, id, lifetime = std::weak_ptr<int>(browser_lifetime_)](
-                         double page_paint_ms) {
-      if (!lifetime.expired()) {
-        TraceBrowserStartup("first_contentful_paint", id, nullptr, page_paint_ms);
+    on_first_paint = [route](double page_paint_ms) {
+      if (auto* owner = route->Window()) {
+        owner->TraceBrowserStartup("first_contentful_paint", route->id, nullptr, page_paint_ms);
       }
     };
   }
   const bool started = OpenCefTabAsync(
       GetHandle(), context,
-      AllowBrowserNavigation,
-      [this, id, lifetime = std::weak_ptr<int>(browser_lifetime_)](
+      [route](const CefString& target) {
+        auto* owner = route->Window();
+        return AllowBrowserNavigation(target) ||
+               (owner && owner->IsDroppedPdfUrl(route->id, target));
+      },
+      [route](
                  CefRefPtr<CefBrowser> source, const CefString* title,
                  const CefString* favicon, double progress,
                  const CefString& failed_url, int error_code) {
-        if (lifetime.expired()) return;
-        auto tab = browser_tabs_.find(id);
-        if (!browser_channel_ || tab == browser_tabs_.end() ||
+        auto* owner = route->Window();
+        if (!owner || !owner->browser_channel_ || !source || !source->IsValid()) return;
+        const auto id = route->id;
+        auto tab = owner->browser_tabs_.find(id);
+        if (tab == owner->browser_tabs_.end() ||
             !tab->second.has_navigation ||
             source->GetIdentifier() != tab->second.browser->GetIdentifier()) return;
-        const auto frame = source->GetMainFrame();
+        const auto frame = GetLiveBrowserMainFrame(source);
         if (!frame && failed_url.empty()) return;
         if (title) tab->second.title = title->ToString();
         const bool was_failed = !tab->second.failed_url.empty();
@@ -1082,9 +1231,9 @@ bool FlutterWindow::CreateBrowserTab(int32_t id, std::string url) {
           tab->second.https_upgrade_failed =
               (https_only && https_only->GetBool()) || (balanced && balanced->GetBool());
         }
-        if (was_failed != failed && id == active_browser_tab_) {
-          ClearTabPreviewRegion();
-          LayoutBrowserTab();
+        if (was_failed != failed && id == owner->active_browser_tab_) {
+          owner->ClearTabPreviewRegion();
+          owner->LayoutBrowserTab();
         }
         auto url = failed ? tab->second.failed_url : frame->GetURL().ToString();
         if (!failed) {
@@ -1112,41 +1261,46 @@ bool FlutterWindow::CreateBrowserTab(int32_t id, std::string url) {
         };
         if (!failed && progress >= 0) state.emplace(EncodableValue("progress"), EncodableValue(progress));
         if (favicon) state.emplace(EncodableValue("favicon"), EncodableValue(favicon->ToString()));
-        browser_channel_->InvokeMethod("state", std::make_unique<EncodableValue>(std::move(state)));
-      }, [lifetime = std::weak_ptr<int>(browser_lifetime_)](
+        owner->browser_channel_->InvokeMethod("state", std::make_unique<EncodableValue>(std::move(state)));
+      }, [route](
                  std::string url, std::string name) {
-        if (lifetime.expired()) return;
+        if (!route->Window()) return;
         auto download = std::make_unique<std::pair<std::string, std::string>>(
             std::move(url), std::move(name));
         if (download_window) SendMessageW(download_window, kBrowserDownload, 0,
                                           reinterpret_cast<LPARAM>(download.get()));
-      }, [id, lifetime = std::weak_ptr<int>(browser_lifetime_)](
+      }, [route](
                  std::string frame_id, std::string page_url,
                  std::string command) {
-        if (lifetime.expired()) return;
+        auto* owner = route->Window();
+        if (!owner) return;
         auto cast = std::make_unique<
             std::tuple<int32_t, std::string, std::string, std::string>>(
-            id, std::move(frame_id), std::move(page_url), std::move(command));
-        if (download_window) SendMessageW(download_window, kBrowserCastCommand, 0,
-                                          reinterpret_cast<LPARAM>(cast.get()));
-      }, [this, id, lifetime = std::weak_ptr<int>(browser_lifetime_)](
+            route->id, std::move(frame_id), std::move(page_url), std::move(command));
+        SendMessageW(owner->GetHandle(), kBrowserCastCommand, 0,
+                     reinterpret_cast<LPARAM>(cast.get()));
+      }, [route](
               CefWindowInfo& info, CefRefPtr<CefClient>& client,
               bool* use_default_window) {
-        if (lifetime.expired() || id != active_browser_tab_) return;
-        if (docked_devtools_tab_ != id || info.parent_window != GetHandle() ||
+        auto* owner = route->Window();
+        const auto id = route->id;
+        if (!owner || id != owner->active_browser_tab_) return;
+        if (owner->docked_devtools_tab_ != id || info.parent_window != owner->GetHandle() ||
             !(info.style & WS_CHILD)) {
-          ConfigureDevToolsPopup(id, info, client);
+          owner->ConfigureDevToolsPopup(id, info, client);
         }
         *use_default_window = true;
-      }, [this, id, lifetime = std::weak_ptr<int>(browser_lifetime_)] {
-        if (lifetime.expired() || !browser_channel_ ||
-            id != active_browser_tab_) return;
-        browser_channel_->InvokeMethod("openPasswords", nullptr);
-      }, [this, id, lifetime = std::weak_ptr<int>(browser_lifetime_)](
+      }, [route] {
+        auto* owner = route->Window();
+        if (!owner || !owner->browser_channel_ ||
+            route->id != owner->active_browser_tab_) return;
+        owner->browser_channel_->InvokeMethod("openPasswords", nullptr);
+      }, [route](
              CefRefPtr<CefBrowser> source, const std::string& username,
              const std::string& password) {
-        if (lifetime.expired() || !browser_channel_ || !source) return;
-        const auto frame = source->GetMainFrame();
+        auto* owner = route->Window();
+        if (!owner || owner->private_window_ || !owner->browser_channel_ || !source) return;
+        const auto frame = GetLiveBrowserMainFrame(source);
         if (!frame) return;
         CefURLParts parts;
         if (!CefParseURL(frame->GetURL(), parts)) return;
@@ -1156,21 +1310,22 @@ bool FlutterWindow::CreateBrowserTab(int32_t id, std::string url) {
         auto site = CefString(&parts.origin).ToString();
         if (!site.empty() && site.back() == '/') site.pop_back();
         if (site.empty() || site.size() > 256) return;
-        browser_channel_->InvokeMethod("loginCaptured",
+        owner->browser_channel_->InvokeMethod("loginCaptured",
             std::make_unique<EncodableValue>(EncodableMap{
-                {EncodableValue("id"), EncodableValue(id)},
+                {EncodableValue("id"), EncodableValue(route->id)},
                 {EncodableValue("site"), EncodableValue(site)},
                 {EncodableValue("username"), EncodableValue(username)},
                 {EncodableValue("password"), EncodableValue(password)},
             }));
-      }, [this, id, lifetime = std::weak_ptr<int>(browser_lifetime_)](
+      }, [this, id, route](
               CefRefPtr<CefBrowser> browser) {
-        if (lifetime.expired()) {
+        if (!route->Window()) {
           browser->GetHost()->CloseBrowser(true);
           return;
         }
         const auto pending = pending_browser_tabs_.find(id);
         if (pending == pending_browser_tabs_.end()) {
+          route->owner = nullptr;
           browser->GetHost()->CloseBrowser(true);
           return;
         }
@@ -1178,6 +1333,7 @@ bool FlutterWindow::CreateBrowserTab(int32_t id, std::string url) {
         pending_browser_tabs_.erase(pending);
         BrowserTab tab;
         tab.browser = browser;
+        tab.route = route;
         tab.has_navigation = !target.empty();
         browser_tabs_.emplace(id, std::move(tab));
         TraceBrowserStartup("browser_ready", id);
@@ -1192,29 +1348,161 @@ bool FlutterWindow::CreateBrowserTab(int32_t id, std::string url) {
           PostMessageW(GetHandle(), kRefreshBrowserPane, id, browser->GetIdentifier());
         }
         if (!target.empty()) {
-          TraceBrowserStartup("navigation_started", id);
-          browser->GetMainFrame()->LoadURL(target);
+          if (auto frame = GetLiveBrowserMainFrame(browser)) {
+            TraceBrowserStartup("navigation_started", id);
+            frame->LoadURL(target);
+          } else {
+            browser->GetHost()->CloseBrowser(true);
+          }
         }
       }, std::move(on_first_paint),
-      [this, id, lifetime = std::weak_ptr<int>(browser_lifetime_)](
+      [route](
           CefRefPtr<CefBrowser> browser, bool playing) {
-        if (lifetime.expired() || !browser_channel_) return;
-        const auto tab = browser_tabs_.find(id);
-        if (tab == browser_tabs_.end() ||
+        auto* owner = route->Window();
+        if (!owner || !owner->browser_channel_) return;
+        const auto id = route->id;
+        const auto tab = owner->browser_tabs_.find(id);
+        if (tab == owner->browser_tabs_.end() ||
             tab->second.browser->GetIdentifier() != browser->GetIdentifier()) return;
-        browser_channel_->InvokeMethod("tabAudio", std::make_unique<EncodableValue>(
+        owner->browser_channel_->InvokeMethod("tabAudio", std::make_unique<EncodableValue>(
             EncodableMap{{EncodableValue("id"), EncodableValue(id)},
                          {EncodableValue("playing"), EncodableValue(playing)}}));
       },
-      [this, id, lifetime = std::weak_ptr<int>(browser_lifetime_)](
-          const CefString& url) {
-        if (lifetime.expired() || !browser_channel_ ||
-            id != active_browser_tab_ || !AllowBrowserTabUrl(url)) return;
-        browser_channel_->InvokeMethod("viewSource",
+      [route](const CefString& url) {
+        auto* owner = route->Window();
+        if (!owner || !owner->browser_channel_ ||
+            route->id != owner->active_browser_tab_ || !AllowBrowserTabUrl(url)) return;
+        owner->browser_channel_->InvokeMethod("viewSource",
             std::make_unique<EncodableValue>("view-source:" + url.ToString()));
+      },
+      [route](
+          CefRefPtr<CefBrowser> browser, bool fullscreen) {
+        auto* owner = route->Window();
+        const auto id = route->id;
+        if (!owner || id != owner->active_browser_tab_) return;
+        const auto tab = owner->browser_tabs_.find(id);
+        if (tab == owner->browser_tabs_.end() ||
+            tab->second.browser->GetIdentifier() != browser->GetIdentifier()) return;
+        owner->SetBrowserFullscreen(fullscreen);
+      },
+      [route](
+          const CefString& url, cef_window_open_disposition_t disposition) {
+        auto* owner = route->Window();
+        if (!owner || !owner->browser_channel_ || !AllowBrowserTabUrl(url)) return;
+        if (disposition == CEF_WOD_NEW_WINDOW ||
+            disposition == CEF_WOD_NEW_POPUP ||
+            disposition == CEF_WOD_OFF_THE_RECORD) {
+          auto address = std::make_unique<std::string>(url.ToString());
+          const bool private_window = owner->private_window_ || disposition == CEF_WOD_OFF_THE_RECORD;
+          if (PostThreadMessageW(GetCurrentThreadId(), kNewWindow, private_window,
+                                 reinterpret_cast<LPARAM>(address.get()))) {
+            address.release();
+          }
+          return;
+        }
+        owner->browser_channel_->InvokeMethod("openWebLink", std::make_unique<EncodableValue>(
+            EncodableMap{{EncodableValue("url"), EncodableValue(url.ToString())},
+                         {EncodableValue("background"),
+                          EncodableValue(disposition == CEF_WOD_NEW_BACKGROUND_TAB)}}));
+      }, [route](int browser_id) {
+        auto* owner = route->Window();
+        if (!owner) return;
+        const auto id = route->id;
+        const auto tab = owner->browser_tabs_.find(id);
+        if (tab == owner->browser_tabs_.end() ||
+            tab->second.browser->GetIdentifier() != browser_id) return;
+        route->owner = nullptr;
+        owner->browser_tabs_.erase(tab);
+        if (id == owner->docked_devtools_tab_) owner->CloseDockedDevTools();
+        if (id == owner->active_browser_tab_) {
+          owner->ClearTabPreviewRegion();
+          owner->SetBrowserFullscreen(false);
+        }
+        if (owner->browser_channel_) {
+          owner->browser_channel_->InvokeMethod("tabClosed",
+              std::make_unique<EncodableValue>(id));
+        }
       });
   if (!started) pending_browser_tabs_.erase(id);
   return started;
+}
+
+std::pair<FlutterWindow*, double> FlutterWindow::TabDropTarget(double x, double y) {
+  if (private_window_ || browser_fullscreen_ || !flutter_controller_ ||
+      !std::isfinite(x) || !std::isfinite(y) ||
+      std::abs(x) > 100000 || std::abs(y) > 100000) return {};
+  const HWND view = flutter_controller_->view()->GetNativeWindow();
+  const double scale = GetDpiForWindow(view) / 96.0;
+  POINT point{std::lround(x * scale), std::lround(y * scale)};
+  if (!ClientToScreen(view, &point)) return {};
+  const auto found = browser_windows_.find(GetAncestor(WindowFromPoint(point), GA_ROOT));
+  if (found == browser_windows_.end() || found->second == this) return {};
+  auto* target = found->second;
+  if (target->private_window_ || target->browser_fullscreen_ ||
+      !target->browser_channel_ || IsIconic(target->GetHandle())) return {};
+  const HWND target_view = target->flutter_controller_->view()->GetNativeWindow();
+  const UINT dpi = GetDpiForWindow(target_view);
+  if (!dpi || !ScreenToClient(target_view, &point)) return {};
+  const double target_x = point.x * 96.0 / dpi;
+  const double target_y = point.y * 96.0 / dpi;
+  const auto bounds = target->tab_strip_bounds_;
+  if (target_x < bounds.left || target_x >= bounds.right ||
+      target_y < bounds.top || target_y >= bounds.bottom) return {};
+  return {target, target_x};
+}
+
+void FlutterWindow::ClearTabDragTarget() {
+  const auto found = browser_windows_.find(tab_drag_target_);
+  tab_drag_target_ = nullptr;
+  if (found != browser_windows_.end() && found->second->browser_channel_) {
+    found->second->browser_channel_->InvokeMethod("tabDragHover", nullptr);
+  }
+}
+
+bool FlutterWindow::MoveBrowserTab(int32_t id, FlutterWindow& target, double x,
+                                   const flutter::EncodableMap& snapshot) {
+  using flutter::EncodableMap;
+  using flutter::EncodableValue;
+  if (id < 0 || pending_browser_tabs_.contains(id) || queued_navigations_.contains(id)) {
+    return false;
+  }
+  const auto requested = snapshot.find(EncodableValue("requestedPage"));
+  const auto* requested_page = requested == snapshot.end() ? nullptr :
+      std::get_if<bool>(&requested->second);
+  const auto active = browser_tabs_.find(id);
+  if (!requested_page || (*requested_page &&
+      (active == browser_tabs_.end() || !active->second.has_navigation))) return false;
+  const int32_t target_id = next_moved_tab_--;
+  if (active != browser_tabs_.end()) {
+    const auto pane = active->second.browser->GetHost()->GetWindowHandle();
+    if (!IsWindow(pane) || GetParent(pane) != GetHandle()) return false;
+    ClearTabPreviewRegion();
+    ParkBrowserPane(pane);
+    if (!SetParent(pane, target.GetHandle())) {
+      LayoutBrowserTab();
+      return false;
+    }
+    if (id == docked_devtools_tab_) CloseDockedDevTools();
+    ParkBrowserPane(pane);
+    auto tab = browser_tabs_.extract(active);
+    tab.key() = target_id;
+    auto& state = tab.mapped();
+    state.site_panel_visible = false;
+    *state.route = BrowserTabRoute{&target, target_id, target.browser_lifetime_};
+    target.browser_tabs_.insert(std::move(tab));
+  }
+  if (auto pdf = dropped_pdf_paths_.extract(id); !pdf.empty()) {
+    pdf.key() = target_id;
+    target.dropped_pdf_paths_.insert(std::move(pdf));
+  }
+  if (id == active_browser_tab_) active_browser_tab_ = -2;
+  auto payload = snapshot;
+  payload[EncodableValue("id")] = EncodableValue(target_id);
+  payload[EncodableValue("x")] = EncodableValue(x);
+  target.browser_channel_->InvokeMethod("tabReceived",
+      std::make_unique<EncodableValue>(std::move(payload)));
+  SetForegroundWindow(target.GetHandle());
+  return true;
 }
 
 void FlutterWindow::TraceBrowserStartup(const char* stage, int32_t tab,
@@ -1270,13 +1558,91 @@ void FlutterWindow::ConfigureBrowserTabs() {
       &flutter::StandardMethodCodec::GetInstance());
   browser_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
     const auto* args = call.arguments() ? std::get_if<EncodableMap>(call.arguments()) : nullptr;
+    const auto& method = call.method_name();
+    if (method == "pickQuickTransferPaths") {
+      if (!args) {
+        result->Error("invalid_picker_options");
+        return;
+      }
+      const auto mode = args->find(EncodableValue("folder"));
+      const auto* folder = mode == args->end() ? nullptr : std::get_if<bool>(&mode->second);
+      if (!folder) {
+        result->Error("invalid_picker_options");
+        return;
+      }
+      const auto start = args->find(EncodableValue("initial"));
+      const auto* initial = start == args->end() ? nullptr : std::get_if<std::string>(&start->second);
+      flutter::EncodableList paths;
+      if (FAILED(PickTransferPaths(GetHandle(), *folder, initial, paths))) {
+        result->Error("picker_failed");
+        return;
+      }
+      result->Success(EncodableValue(std::move(paths)));
+      return;
+    }
     const auto id_key = EncodableValue("id");
     if (!args || !args->contains(id_key) || !std::holds_alternative<int32_t>(args->at(id_key))) {
       result->Error("invalid_tab");
       return;
     }
     const auto id = std::get<int32_t>(args->at(id_key));
-    const auto& method = call.method_name();
+    if (method == "quickTransferClipboardFiles") {
+      if (!OpenClipboard(GetHandle())) {
+        result->Error("clipboard_unavailable");
+        return;
+      }
+      auto paths = TransferPathsFromDrop(
+          reinterpret_cast<HDROP>(GetClipboardData(CF_HDROP)));
+      CloseClipboard();
+      result->Success(EncodableValue(std::move(paths)));
+      return;
+    }
+    if (method == "setQuickTransferLayout") {
+      const auto integer = [&](const char* key) {
+        const auto entry = args->find(EncodableValue(key));
+        const auto* value = entry == args->end() ? nullptr : std::get_if<int32_t>(&entry->second);
+        return value ? std::clamp(*value, 0, 32768) : 0;
+      };
+      const auto entry = args->find(EncodableValue("drop"));
+      const auto* drop = entry == args->end() ? nullptr : std::get_if<bool>(&entry->second);
+      quick_transfer_right_ = integer("right");
+      quick_transfer_top_ = integer("top");
+      quick_transfer_drop_ = drop && *drop;
+      LayoutBrowserTab();
+      result->Success(EncodableValue(true));
+      return;
+    }
+    if (method == "tabStripBounds" || method == "tabDragUpdate" ||
+        method == "tabDragDrop" || method == "tabDragCancel") {
+      const auto number = [&](const char* key) {
+        const auto entry = args->find(EncodableValue(key));
+        const auto* value = entry == args->end() ? nullptr : std::get_if<double>(&entry->second);
+        return value && std::isfinite(*value) ? *value : 0.0;
+      };
+      if (method == "tabStripBounds") {
+        tab_strip_bounds_ = {number("left"), number("top"), number("right"), number("bottom")};
+      } else if (method == "tabDragCancel") {
+        ClearTabDragTarget();
+      } else {
+        const auto [target, x] = TabDropTarget(number("x"), number("y"));
+        if (method == "tabDragDrop") {
+          ClearTabDragTarget();
+          result->Success(EncodableValue(target && MoveBrowserTab(id, *target, x, *args)));
+          return;
+        }
+        const auto target_window = target ? target->GetHandle() : nullptr;
+        if (tab_drag_target_ != target_window) ClearTabDragTarget();
+        if (target) {
+          tab_drag_target_ = target_window;
+          const auto pinned = args->find(EncodableValue("pinned"));
+          target->browser_channel_->InvokeMethod("tabDragHover", std::make_unique<EncodableValue>(
+              EncodableMap{{EncodableValue("x"), EncodableValue(x)},
+                           {EncodableValue("pinned"), pinned == args->end() ? EncodableValue(false) : pinned->second}}));
+        }
+      }
+      result->Success();
+      return;
+    }
     if (method == "showBookmarksBar" || method == "hideBookmarksBar") {
       bookmarks_bar_visible_ = method == "showBookmarksBar";
       LayoutBrowserTab();
@@ -1288,7 +1654,7 @@ void FlutterWindow::ConfigureBrowserTabs() {
       constexpr char kCookieMode[] = "profile.cookie_controls_mode";
       constexpr char kHttpsOnly[] = "https_only_mode_enabled";
       constexpr char kCookieExceptions[] = "profile.content_settings.exceptions.cookies";
-      auto context = BrowserContext(true);
+      auto context = GetBrowserContext();
       if (!context) {
         result->Error("runtime_unavailable");
         return;
@@ -1401,7 +1767,7 @@ void FlutterWindow::ConfigureBrowserTabs() {
         return;
       }
       auto& tab = found->second;
-      const auto frame = tab.browser->GetMainFrame();
+      const auto frame = GetLiveBrowserMainFrame(tab.browser);
       CefURLParts page, requested;
       if (!frame || !CefParseURL(frame->GetURL(), page) ||
           !CefParseURL(*expected, requested) ||
@@ -1481,7 +1847,7 @@ void FlutterWindow::ConfigureBrowserTabs() {
       return;
     }
     if (method == "sitePermissionRules" || method == "removeSitePermissionRule") {
-      auto context = BrowserContext(true);
+      auto context = GetBrowserContext();
       if (!context) {
         result->Error("runtime_unavailable");
         return;
@@ -1556,7 +1922,7 @@ void FlutterWindow::ConfigureBrowserTabs() {
         result->Error("invalid_site_origin");
         return;
       }
-      auto context = BrowserContext(true);
+      auto context = GetBrowserContext();
       if (!context) {
         result->Error("runtime_unavailable");
         return;
@@ -1654,7 +2020,7 @@ void FlutterWindow::ConfigureBrowserTabs() {
         result->Error("invalid_data_type");
         return;
       }
-      auto context = BrowserContext(true);
+      auto context = GetBrowserContext();
       if (!context) {
         result->Error("runtime_unavailable");
         return;
@@ -1679,7 +2045,8 @@ void FlutterWindow::ConfigureBrowserTabs() {
       return;
     }
     if (method == "bilibiliBrowserSession") {
-      ReadBilibiliBrowserSession(std::move(result));
+      if (private_window_) result->Success();
+      else ReadBilibiliBrowserSession(std::move(result));
       return;
     }
     if (method == "takeDownloads") {
@@ -1697,42 +2064,45 @@ void FlutterWindow::ConfigureBrowserTabs() {
     if (method == "castState") {
       const auto json_key = EncodableValue("json");
       const auto frame_key = EncodableValue("frameId");
-      if (args->contains(json_key) && args->contains(frame_key) &&
-          std::holds_alternative<std::string>(args->at(json_key)) &&
-          std::holds_alternative<std::string>(args->at(frame_key))) {
-        const auto json = std::get<std::string>(args->at(json_key));
-        const auto frame_id = std::get<std::string>(args->at(frame_key));
-        const auto tab = browser_tabs_.find(id);
-        if (tab != browser_tabs_.end() && tab->second.browser) {
-          const auto frame = tab->second.browser->GetFrameByIdentifier(frame_id);
-          if (frame) {
-            std::string literal;
-            literal.reserve(json.size() + 8);
-            literal += '"';
-            for (const char ch : json) {
-              switch (ch) {
-                case '\\': literal += "\\\\"; break;
-                case '"': literal += "\\\""; break;
-                case '\n': literal += "\\n"; break;
-                case '\r': literal += "\\r"; break;
-                case '\t': literal += "\\t"; break;
-                default: literal += ch; break;
-              }
-            }
-            literal += '"';
-            frame->ExecuteJavaScript(
-                std::string("window.__clearDownloadCastState?.(JSON.parse(") +
-                    literal + "));",
-                frame->GetURL(), 1);
-          }
-        }
+      if (!args->contains(json_key) || !args->contains(frame_key) ||
+          !std::holds_alternative<std::string>(args->at(json_key)) ||
+          !std::holds_alternative<std::string>(args->at(frame_key))) {
+        result->Error("invalid_cast_state");
+        return;
       }
+      const auto tab = browser_tabs_.find(id);
+      const auto frame = tab != browser_tabs_.end() && tab->second.browser
+          ? tab->second.browser->GetFrameByIdentifier(
+                std::get<std::string>(args->at(frame_key)))
+          : nullptr;
+      if (!frame || !frame->IsValid()) {
+        result->Error("cast_frame_closed");
+        return;
+      }
+      const auto parsed = CefParseJSON(
+          std::get<std::string>(args->at(json_key)), JSON_PARSER_RFC);
+      if (!parsed || parsed->GetType() != VTYPE_DICTIONARY) {
+        result->Error("invalid_cast_state");
+        return;
+      }
+      const auto state = CefWriteJSON(parsed, JSON_WRITER_DEFAULT).ToString();
+      frame->ExecuteJavaScript(
+          "document.dispatchEvent(new CustomEvent('clear-download-cast-state', "
+          "{detail:" + state + "}));", frame->GetURL(), 1);
       result->Success();
+      return;
+    }
+    if (method == "windowsCast") {
+      const auto opened = ShellExecuteW(GetHandle(), L"open", L"ms-settings:display",
+                                        nullptr, nullptr, SW_SHOWNORMAL);
+      if (reinterpret_cast<INT_PTR>(opened) > 32) result->Success();
+      else result->Error("windows_cast_unavailable");
       return;
     }
     if (method == "newWindow" || method == "showDownloads") {
       PostThreadMessageW(GetCurrentThreadId(),
-          method == "newWindow" ? kNewWindow : kShowDownloads, 0, 0);
+          method == "newWindow" ? kNewWindow : kShowDownloads,
+          method == "newWindow" && private_window_, 0);
       result->Success();
       return;
     }
@@ -1770,14 +2140,51 @@ void FlutterWindow::ConfigureBrowserTabs() {
                           std::move(result));
       return;
     }
+    if (method == "captureBookmarkBackground") {
+      if (id != active_browser_tab_ || existing == browser_tabs_.end()) {
+        result->Success();
+        return;
+      }
+      auto& tab = existing->second;
+      const auto frame = GetLiveBrowserMainFrame(tab.browser);
+      if (!frame || !tab.failed_url.empty() || tab.site_panel_visible ||
+          !IsWindowVisible(tab.browser->GetHost()->GetWindowHandle())) {
+        result->Success();
+        return;
+      }
+      const auto url = frame->GetURL().ToString();
+      const auto browser_id = tab.browser->GetIdentifier();
+      auto reply = std::shared_ptr<flutter::MethodResult<EncodableValue>>(std::move(result));
+      tab.bookmark_background_registration = lightly::TabScreenshotObserver::Capture(
+          tab.browser->GetHost(), 65,
+          [this, id, url, browser_id, reply,
+           lifetime = std::weak_ptr<int>(browser_lifetime_)](std::string image) {
+            if (lifetime.expired()) return;
+            const auto current = browser_tabs_.find(id);
+            if (active_browser_tab_ != id || current == browser_tabs_.end() ||
+                current->second.browser->GetIdentifier() != browser_id) {
+              reply->Success();
+              return;
+            }
+            const auto frame = GetLiveBrowserMainFrame(current->second.browser);
+            if (!frame || frame->GetURL().ToString() != url || image.empty()) {
+              reply->Success();
+              return;
+            }
+            reply->Success(EncodableValue(std::move(image)));
+          });
+      if (!tab.bookmark_background_registration) reply->Success();
+      return;
+    }
     if (method == "tabPreviewImage") {
       if (existing == browser_tabs_.end()) {
         result->Success();
         return;
       }
       auto& tab = existing->second;
+      const auto frame = GetLiveBrowserMainFrame(tab.browser);
       CaptureTabPreview(id);
-      if (tab.preview_url == tab.browser->GetMainFrame()->GetURL().ToString()) {
+      if (frame && tab.preview_url == frame->GetURL().ToString()) {
         result->Success(EncodableValue(tab.preview_image));
       } else {
         result->Success();
@@ -1853,7 +2260,12 @@ void FlutterWindow::ConfigureBrowserTabs() {
       auto& tab = existing->second;
       auto browser = tab.browser;
       const bool failed = !tab.failed_url.empty();
-      const auto url = failed ? tab.failed_url : browser->GetMainFrame()->GetURL().ToString();
+      const auto frame = GetLiveBrowserMainFrame(browser);
+      if (!browser->IsValid() || (!frame && !failed)) {
+        result->Success();
+        return;
+      }
+      const auto url = failed ? tab.failed_url : frame->GetURL().ToString();
       if (!tab.preview_requested && id == active_browser_tab_) {
         CaptureTabPreview(id);
       }
@@ -1870,8 +2282,9 @@ void FlutterWindow::ConfigureBrowserTabs() {
                 auto found = browser_tabs_.find(id);
                 if (found == browser_tabs_.end()) return;
                 auto& current = found->second;
-                if (current.browser->GetIdentifier() == browser_id &&
-                    current.browser->GetMainFrame()->GetURL().ToString() == url &&
+                const auto frame = GetLiveBrowserMainFrame(current.browser);
+                if (current.browser->GetIdentifier() == browser_id && frame &&
+                    frame->GetURL().ToString() == url &&
                     current.favicon.empty()) {
                   current.url = url;
                   current.favicon = png.ToString();
@@ -1900,12 +2313,17 @@ void FlutterWindow::ConfigureBrowserTabs() {
       if (id != active_browser_tab_) CloseDockedDevTools();
       const auto previous = browser_tabs_.find(active_browser_tab_);
       if (previous != browser_tabs_.end() && active_browser_tab_ != id) {
+        if (browser_fullscreen_) {
+          previous->second.browser->GetHost()->ExitFullscreen(true);
+          SetBrowserFullscreen(false);
+        }
         CaptureTabPreview(active_browser_tab_);
         ParkBrowserPane(previous->second.browser->GetHost()->GetWindowHandle());
       }
       active_browser_tab_ = id;
       LayoutBrowserTab();
     } else if (method == "close") {
+      dropped_pdf_paths_.erase(id);
       pending_browser_tabs_.erase(id);
       if (const auto queued = queued_navigations_.find(id);
           queued != queued_navigations_.end()) {
@@ -1913,9 +2331,11 @@ void FlutterWindow::ConfigureBrowserTabs() {
         queued_navigations_.erase(queued);
       }
       if (existing != browser_tabs_.end()) {
+        if (id == active_browser_tab_) SetBrowserFullscreen(false);
         if (id == docked_devtools_tab_) CloseDockedDevTools();
         if (id == active_browser_tab_) ClearTabPreviewRegion();
         auto browser = existing->second.browser;
+        existing->second.route->owner = nullptr;
         browser_tabs_.erase(existing);
         ParkBrowserPane(browser->GetHost()->GetWindowHandle());
         browser->GetHost()->CloseBrowser(true);
@@ -1927,9 +2347,10 @@ void FlutterWindow::ConfigureBrowserTabs() {
       const auto source_entry = args->find(EncodableValue("source"));
       const auto* source = source_entry == args->end() ? nullptr :
           std::get_if<std::string>(&source_entry->second);
-      const bool bookmark_batch = source && *source == "bookmark_batch";
-      if (id < 0 || (!bookmark_batch && id != active_browser_tab_) || !address ||
-          !AllowBrowserNavigation(*address)) {
+      const bool background = source && (*source == "bookmark_batch" ||
+                                         *source == "link_background");
+      if (id < 0 || (!background && id != active_browser_tab_) || !address ||
+          (!AllowBrowserNavigation(*address) && !IsDroppedPdfUrl(id, *address))) {
         result->Error("invalid_address");
         return;
       }
@@ -1938,6 +2359,11 @@ void FlutterWindow::ConfigureBrowserTabs() {
       TraceBrowserStartup("navigation_requested", id,
                           source ? source->c_str() : "manual");
       if (existing != browser_tabs_.end()) {
+        const auto frame = GetLiveBrowserMainFrame(existing->second.browser);
+        if (!frame) {
+          result->Error("page_unavailable");
+          return;
+        }
         existing->second.preview_requested = 0;
         existing->second.preview_image.clear();
         existing->second.preview_url.clear();
@@ -1947,11 +2373,11 @@ void FlutterWindow::ConfigureBrowserTabs() {
           LayoutBrowserTab();
         }
         TraceBrowserStartup("navigation_started", id);
-        existing->second.browser->GetMainFrame()->LoadURL(url);
+        frame->LoadURL(url);
       } else {
         if (pending != pending_browser_tabs_.end()) {
           pending->second = url;
-        } else if (bookmark_batch || !IsCefInitialized() || queued_navigations_.contains(id)) {
+        } else if (background || !IsCefInitialized() || queued_navigations_.contains(id)) {
           // Paint the tab strip first and space out native child creation.
           if (queued_navigations_.empty()) {
             if (!SetTimer(GetHandle(), kCefNavigationTimer, kCefNavigationPaintMs, nullptr)) {
@@ -2069,7 +2495,7 @@ void FlutterWindow::ConfigureBrowserTabs() {
         if (method == "reload") {
           const auto& failed_url = existing->second.failed_url;
           if (failed_url.empty()) browser->Reload();
-          else browser->GetMainFrame()->LoadURL(failed_url);
+          else if (auto frame = GetLiveBrowserMainFrame(browser)) frame->LoadURL(failed_url);
         }
       }
     } else {
@@ -2087,11 +2513,10 @@ bool FlutterWindow::OnCreate() {
   browser_lifetime_ = std::make_shared<int>(0);
   // DWM suppresses the rounded corners when the window is maximized.
   constexpr DWORD kCornerPreference = 33;
-  constexpr DWORD kBorderColor = 34;
   constexpr int kRound = 2;
-  constexpr COLORREF kFrameColor = RGB(166, 151, 187);
+  constexpr COLORREF kNoBorder = DWMWA_COLOR_NONE;
   DwmSetWindowAttribute(GetHandle(), kCornerPreference, &kRound, sizeof(kRound));
-  DwmSetWindowAttribute(GetHandle(), kBorderColor, &kFrameColor, sizeof(kFrameColor));
+  DwmSetWindowAttribute(GetHandle(), DWMWA_BORDER_COLOR, &kNoBorder, sizeof(kNoBorder));
 
   // Lay out the first frame at the maximized size while the window is hidden.
   // Retain the original normal bounds for the Windows Restore command.
@@ -2157,7 +2582,60 @@ bool FlutterWindow::OnCreate() {
   flutter::MethodChannel<flutter::EncodableValue> explorer_channel(
       flutter_controller_->engine()->messenger(), "clear_download/explorer",
       &flutter::StandardMethodCodec::GetInstance());
-  explorer_channel.SetMethodCallHandler([](const auto& call, auto result) {
+  explorer_channel.SetMethodCallHandler([this](const auto& call, auto result) {
+    if (call.method_name() == "openXunleiShare") {
+      const auto* args = call.arguments()
+          ? std::get_if<flutter::EncodableMap>(call.arguments()) : nullptr;
+      const auto argument = [args](const char* key) -> const std::string* {
+        if (!args) return nullptr;
+        const auto entry = args->find(flutter::EncodableValue(key));
+        return entry == args->end()
+            ? nullptr : std::get_if<std::string>(&entry->second);
+      };
+      constexpr auto alphanumeric =
+          "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+      const auto* id = argument("id");
+      const auto* passcode = argument("passcode");
+      if (!id || id->empty() ||
+          id->find_first_not_of(std::string(alphanumeric) + "_-") != std::string::npos ||
+          !passcode || passcode->find_first_not_of(alphanumeric) != std::string::npos) {
+        result->Error("invalid_xunlei_share");
+        return;
+      }
+      auto url = L"https://pan.xunlei.com/s/" + std::wstring(id->begin(), id->end());
+      if (!passcode->empty()) {
+        url += L"?pass_code=" + std::wstring(passcode->begin(), passcode->end());
+      }
+      const auto opened = ShellExecuteW(GetHandle(), L"open", url.c_str(),
+                                        nullptr, nullptr, SW_SHOWNORMAL);
+      if (reinterpret_cast<INT_PTR>(opened) > 32) result->Success();
+      else result->Error("xunlei_browser_unavailable");
+      return;
+    }
+    if (call.method_name() == "openDirectory") {
+      const auto* path = call.arguments()
+                             ? std::get_if<std::string>(call.arguments())
+                             : nullptr;
+      if (!path || path->empty()) {
+        result->Error("invalid_directory");
+        return;
+      }
+      const auto directory = CefString(*path).ToWString();
+      const auto attributes = GetFileAttributesW(directory.c_str());
+      if (attributes == INVALID_FILE_ATTRIBUTES ||
+          !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        result->Error("directory_unavailable");
+        return;
+      }
+      const auto opened = ShellExecuteW(GetHandle(), L"open", directory.c_str(),
+                                        nullptr, nullptr, SW_SHOWNORMAL);
+      if (reinterpret_cast<INT_PTR>(opened) > 32) {
+        result->Success(flutter::EncodableValue(true));
+      } else {
+        result->Error("directory_unavailable");
+      }
+      return;
+    }
     if (call.method_name() != "select") {
       result->NotImplemented();
       return;
@@ -2189,7 +2667,8 @@ bool FlutterWindow::OnCreate() {
     const auto& method = call.method_name();
     if (method == "hasDouyinSession") {
       ReadDouyinBrowserSession(std::move(result));
-    } else if (method != "open" && method != "openBilibili" && method != "openDouyin") {
+    } else if (method != "open" && method != "openBilibili" &&
+               method != "openDouyin" && method != "openUc") {
       result->NotImplemented();
     } else if (quark_login_ && quark_login_->IsOpen()) {
       result->Error("already_open");
@@ -2197,6 +2676,7 @@ bool FlutterWindow::OnCreate() {
       quark_login_ = QuarkLoginWindow::Open(
           GetHandle(), std::move(result),
           method == "openDouyin" ? LoginSite::Douyin :
+          method == "openUc" ? LoginSite::Uc :
           method == "openBilibili" ? LoginSite::Bilibili : LoginSite::Quark);
     }
   });
@@ -2204,8 +2684,18 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "clear_download/douyin",
       &flutter::StandardMethodCodec::GetInstance());
   douyin_channel.SetMethodCallHandler([this](const auto& call, auto result) {
+    using Value = flutter::EncodableValue;
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    const std::string* request_id = nullptr;
+    if (args) {
+      const auto entry = args->find(Value("requestId"));
+      if (entry != args->end()) request_id = std::get_if<std::string>(&entry->second);
+    }
     if (call.method_name() == "cancel") {
-      if (douyin_) douyin_->Close();
+      if (douyin_ && request_id && *request_id == douyin_request_id_) {
+        douyin_request_id_.clear();
+        douyin_->Close();
+      }
       result->Success();
       return;
     }
@@ -2217,9 +2707,7 @@ bool FlutterWindow::OnCreate() {
       result->Error("already_open");
       return;
     }
-    using Value = flutter::EncodableValue;
-    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
-    if (!args) {
+    if (!request_id || request_id->empty()) {
       result->Error("invalid_work");
       return;
     }
@@ -2231,12 +2719,16 @@ bool FlutterWindow::OnCreate() {
       result->Error("invalid_work");
       return;
     }
+    douyin_request_id_ = *request_id;
     douyin_ = DouyinWebView::Start(GetHandle(), std::get<std::string>(url->second),
                                  std::get<std::string>(script->second),
                                  std::move(result));
   });
-  SetChildContent(flutter_controller_->view()->GetNativeWindow());
-  SetWindowSubclass(flutter_controller_->view()->GetNativeWindow(), FlutterFrameHit, 1, 0);
+  const HWND flutter_view = flutter_controller_->view()->GetNativeWindow();
+  SetChildContent(flutter_view);
+  browser_windows_[GetHandle()] = this;
+  SetWindowSubclass(flutter_view, FlutterTopResize, 1, 0);
+  DragAcceptFiles(GetHandle(), TRUE);
   SetWindowPos(GetHandle(), nullptr, 0, 0, 0, 0,
                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 
@@ -2259,29 +2751,24 @@ bool FlutterWindow::OnCreate() {
     TraceBrowserStartup("flutter_controller_ready", -1, nullptr, -1,
                         flutter_controller_ready_tick_);
     TraceBrowserStartup("flutter_ready");
-    // A configured homepage or immediate user navigation can initialize CEF
-    // first. Otherwise prewarm it once the first frame is visible and input is idle.
     if (browser_channel_) {
       browser_channel_->InvokeMethod("startupBrowserReady",
           std::make_unique<flutter::EncodableValue>(false));
     }
-    if (!IsCefInitialized()) {
-      SetTimer(GetHandle(), kCefWarmupTimer, kCefWarmupDelayMs, nullptr);
-    }
   });
 
-  // Flutter can complete the first frame before the "show window" callback is
-  // registered. The following call ensures a frame is pending to ensure the
-  // window is shown. It is a no-op if the first frame hasn't completed yet.
+  // Request another frame if Flutter rendered before the callback was set.
   flutter_controller_->ForceRedraw();
 
   return true;
 }
 
 void FlutterWindow::OnDestroy() {
+  ClearTabDragTarget();
+  std::erase_if(browser_windows_, [this](const auto& entry) { return entry.second == this; });
   if (const auto hwnd = GetHandle()) {
+    DragAcceptFiles(hwnd, FALSE);
     KillTimer(hwnd, kCefNavigationTimer);
-    KillTimer(hwnd, kCefWarmupTimer);
   }
   if (last_active_window == GetHandle()) last_active_window = nullptr;
   ClearTabPreviewRegion();
@@ -2297,6 +2784,7 @@ void FlutterWindow::OnDestroy() {
   for (auto& [id, tab] : tabs) {
     tab.browser->GetHost()->CloseBrowser(true);
   }
+  private_context_ = nullptr;
   if (douyin_) {
     douyin_->Close();
     douyin_.reset();
@@ -2320,6 +2808,78 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == WM_COPYDATA) {
+    const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+    if (!browser_channel_ || !data || data->dwData != kOpenVideoCopyData ||
+        !data->lpData || data->cbData < sizeof(wchar_t) ||
+        data->cbData > 32768 * sizeof(wchar_t) ||
+        data->cbData % sizeof(wchar_t) != 0) return FALSE;
+    const auto* text = static_cast<const wchar_t*>(data->lpData);
+    const auto length = data->cbData / sizeof(wchar_t) - 1;
+    if (text[length] != L'\0') return FALSE;
+    const std::wstring path(text, length);
+    if (path.find(L'\0') != std::wstring::npos || !IsLocalVideoFile(path)) return FALSE;
+    const auto utf8_path = Utf8FromUtf16(path.c_str());
+    if (utf8_path.empty()) return FALSE;
+    browser_channel_->InvokeMethod("openLocalVideo",
+        std::make_unique<flutter::EncodableValue>(utf8_path));
+    return TRUE;
+  }
+  if (message == WM_DROPFILES) {
+    const auto drop = reinterpret_cast<HDROP>(wparam);
+    POINT point{};
+    const auto dpi = GetDpiForWindow(hwnd);
+    if (quick_transfer_drop_ && !browser_fullscreen_ && browser_channel_ &&
+        DragQueryPoint(drop, &point) &&
+        point.x >= GetClientArea().right - MulDiv(quick_transfer_right_, dpi, 96) &&
+        point.y >= MulDiv(quick_transfer_top_, dpi, 96)) {
+      auto paths = TransferPathsFromDrop(drop);
+      DragFinish(drop);
+      browser_channel_->InvokeMethod("quickTransferDrop",
+          std::make_unique<flutter::EncodableValue>(std::move(paths)));
+      return 0;
+    }
+    const auto id = active_browser_tab_;
+    const auto tab = browser_tabs_.find(id);
+    const bool empty = id >= 0 && browser_channel_ &&
+                       (tab == browser_tabs_.end() || !tab->second.has_navigation) &&
+                       !pending_browser_tabs_.contains(id) &&
+                       !queued_navigations_.contains(id) &&
+                       !dropped_pdf_paths_.contains(id);
+    const UINT count = browser_channel_ ? DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0) : 0;
+    for (UINT index = 0; index < count; ++index) {
+      const UINT length = DragQueryFileW(drop, index, nullptr, 0);
+      if (!length) continue;
+      std::wstring path(length + 1, L'\0');
+      if (DragQueryFileW(drop, index, path.data(), length + 1) != length) continue;
+      path.resize(length);
+      if (IsLocalVideoFile(path)) {
+        const auto utf8_path = Utf8FromUtf16(path.c_str());
+        if (utf8_path.empty()) continue;
+        browser_channel_->InvokeMethod("openLocalVideo",
+            std::make_unique<flutter::EncodableValue>(utf8_path));
+        break;
+      }
+      if (!empty || path.size() < 4 ||
+          _wcsicmp(path.c_str() + path.size() - 4, L".pdf") != 0) {
+        continue;
+      }
+      const DWORD attributes = GetFileAttributesW(path.c_str());
+      if (attributes == INVALID_FILE_ATTRIBUTES ||
+          (attributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+      using flutter::EncodableMap;
+      using flutter::EncodableValue;
+      const auto utf8_path = Utf8FromUtf16(path.c_str());
+      if (utf8_path.empty()) continue;
+      dropped_pdf_paths_.emplace(id, std::move(path));
+      browser_channel_->InvokeMethod("openDroppedPdf", std::make_unique<EncodableValue>(
+          EncodableMap{{EncodableValue("id"), EncodableValue(id)},
+                       {EncodableValue("path"), EncodableValue(utf8_path)}}));
+      break;
+    }
+    DragFinish(drop);
+    return 0;
+  }
   if (message == kActivateWindow) {
     if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
     else if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOW);
@@ -2334,27 +2894,6 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       LayoutBrowserTab();
       if (flutter_controller_) flutter_controller_->ForceRedraw();
     }
-    return 0;
-  }
-  if (message == WM_TIMER && wparam == kCefWarmupTimer) {
-    KillTimer(hwnd, kCefWarmupTimer);
-    if (IsCefInitialized() || !queued_navigations_.empty()) return 0;
-    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
-      SetTimer(hwnd, kCefWarmupTimer, kCefWarmupDelayMs, nullptr);
-      return 0;
-    }
-    LASTINPUTINFO input{};
-    input.cbSize = sizeof(input);
-    if (GetLastInputInfo(&input)) {
-      const DWORD idle = GetTickCount() - input.dwTime;
-      if (idle < kCefWarmupInputQuietMs) {
-        SetTimer(hwnd, kCefWarmupTimer, kCefWarmupInputQuietMs - idle, nullptr);
-        return 0;
-      }
-    }
-    TraceBrowserStartup("cef_warmup_start", -1, "idle");
-    const auto context = BrowserContext(true);
-    TraceBrowserStartup(context ? "cef_warmup_ready" : "cef_warmup_failed", -1, "idle");
     return 0;
   }
   if (message == WM_TIMER && wparam == kCefNavigationTimer) {
@@ -2438,16 +2977,27 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
   if (message == WM_NCCALCSIZE && wparam) {
     auto& area = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam)->rgrc[0];
+    // Both CEF fullscreen and the embedded player use a borderless host.
+    if (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_POPUP) return 0;
     if (IsZoomed(hwnd)) {
       MONITORINFO monitor{};
       monitor.cbSize = sizeof(monitor);
       if (GetMonitorInfoW(MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST), &monitor)) {
         area = monitor.rcWork;
       }
+    } else {
+      // The side and bottom resize borders stay outside the hosted views.
+      // At the top, paint the tab strip up to the window edge.
+      const auto [horizontal, vertical] = ResizeFrameInsets(hwnd);
+      area.left += horizontal;
+      area.right -= horizontal;
+      area.bottom -= vertical;
     }
     return 0;
   }
-  if (message == WM_NCHITTEST) return FrameHit(hwnd, lparam);
+  if (message == WM_NCHITTEST) {
+    return browser_fullscreen_ ? HTCLIENT : FrameHit(hwnd, lparam);
+  }
   if (message == WM_SIZE && wparam != SIZE_MINIMIZED && browser_channel_) {
     browser_channel_->InvokeMethod("windowState",
         std::make_unique<flutter::EncodableValue>(IsZoomed(hwnd) != FALSE));

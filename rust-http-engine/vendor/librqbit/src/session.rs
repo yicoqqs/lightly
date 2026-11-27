@@ -18,7 +18,7 @@ use crate::{
     bitv_factory::{BitVFactory, NonPersistentBitVFactory},
     create_torrent,
     create_torrent_file::CreateTorrentResult,
-    dht_utils::{ReadMetainfoResult, read_metainfo_from_peer_receiver},
+    dht_utils::{MagnetPeerStats, ReadMetainfoResult, read_metainfo_from_peer_receiver},
     ip_ranges::IpRanges,
     limits::{Limits, LimitsConfig},
     listen::{Accept, ListenerOptions},
@@ -249,6 +249,9 @@ fn merge_two_optional_streams<T>(
 // Serialize/deserialize is for Tauri.
 #[derive(Default, Serialize, Deserialize)]
 pub struct AddTorrentOptions {
+    /// Collect peer-discovery counts and refresh DHT once for a magnet preview.
+    #[serde(skip)]
+    pub magnet_peer_stats: Option<Arc<MagnetPeerStats>>,
     /// Optional per-task directory for piece bitfields without session auto-restore.
     #[serde(skip)]
     pub fastresume_folder: Option<PathBuf>,
@@ -728,6 +731,21 @@ impl Session {
                     b
                 };
 
+                #[cfg(target_os = "android")]
+                let builder = {
+                    // The Android engine runs as a native executable, without a JVM.
+                    let roots = rustls::RootCertStore::from_iter(
+                        webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+                    );
+                    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+                        rustls::crypto::aws_lc_rs::default_provider(),
+                    ))
+                    .with_safe_default_protocol_versions()?
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+                    builder.tls_backend_preconfigured(tls)
+                };
+
                 builder
                     .user_agent(&client_name_and_version)
                     .build()
@@ -1126,6 +1144,7 @@ impl Session {
                         trackers: magnet
                             .trackers
                             .into_iter()
+                            .chain(opts.trackers.iter().flatten().cloned())
                             .filter_map(|t| url::Url::parse(&t).ok())
                             .collect(),
                         metadata: None,
@@ -1253,6 +1272,7 @@ impl Session {
                 opts.force_tracker_interval,
                 opts.initial_peers.clone().unwrap_or_default(),
                 private,
+                opts.magnet_peer_stats.as_ref(),
             )
         };
 
@@ -1272,7 +1292,13 @@ impl Session {
                         "no known way to resolve peers (no DHT, no trackers, no initial_peers)",
                     )?;
                     let resolved_magnet = self
-                        .resolve_magnet(info_hash, peer_rx, &trackers, opts.peer_opts)
+                        .resolve_magnet(
+                            info_hash,
+                            peer_rx,
+                            &trackers,
+                            opts.peer_opts,
+                            opts.magnet_peer_stats.as_deref(),
+                        )
                         .await?;
 
                     // Add back seen_peers into the peer stream, as we consumed some peers
@@ -1554,6 +1580,7 @@ impl Session {
             t.shared().options.force_tracker_interval,
             t.shared().options.initial_peers.clone(),
             is_private,
+            None,
         )
     }
 
@@ -1566,12 +1593,43 @@ impl Session {
         force_tracker_interval: Option<Duration>,
         initial_peers: Vec<SocketAddr>,
         is_private: bool,
+        magnet_preview: Option<&Arc<MagnetPeerStats>>,
     ) -> Option<PeerStream> {
         let dht_rx = if is_private {
             None
         } else {
             self.dht.as_ref().map(|dht| {
-                dht.get_peers(info_hash, if announce { self.announce_port } else { None })
+                let peers =
+                    dht.get_peers(info_hash, if announce { self.announce_port } else { None });
+                let Some(stats) = magnet_preview.cloned() else {
+                    return peers.boxed();
+                };
+                let dht = dht.clone();
+                // The underlying walk can wait up to 60 seconds between routing-table
+                // snapshots. Start a fresh walk after the table has had time to warm up.
+                let refresh = tokio::time::Instant::now() + Duration::from_secs(20);
+                futures::stream::unfold((peers, Some(refresh)), move |(mut peers, mut refresh)| {
+                    let dht = dht.clone();
+                    async move {
+                        let peer = if let Some(deadline) = refresh {
+                            match tokio::time::timeout_at(deadline, peers.next()).await {
+                                Ok(peer) => peer,
+                                Err(_) => {
+                                    peers = dht.get_peers(info_hash, None);
+                                    refresh = None;
+                                    peers.next().await
+                                }
+                            }
+                        } else {
+                            peers.next().await
+                        };
+                        peer.map(|addr| (addr, (peers, refresh)))
+                    }
+                })
+                .inspect(move |_| {
+                    stats.dht_addresses.fetch_add(1, Ordering::Relaxed);
+                })
+                .boxed()
             })
         };
 
@@ -1587,12 +1645,14 @@ impl Session {
             trackers.clear();
         }
 
-        if is_private && trackers.len() > 1 {
-            warn!(
-                ?info_hash,
-                "private trackers are not fully implemented, so using only the first tracker"
-            );
-            trackers.truncate(1);
+        if is_private {
+            if trackers.len() > 1 {
+                warn!(
+                    ?info_hash,
+                    "private trackers are not fully implemented, so using only the first tracker"
+                );
+                trackers.truncate(1);
+            }
         } else if !self.disable_trackers {
             trackers.extend(self.trackers.iter().cloned());
         }
@@ -1610,7 +1670,15 @@ impl Session {
             self.announce_port().unwrap_or(4240),
             self.reqwest_client.clone(),
             self.udp_tracker_client.clone(),
-        );
+        )
+        .map(|peers| {
+            let stats = magnet_preview.cloned();
+            peers.inspect(move |_| {
+                if let Some(stats) = &stats {
+                    stats.tracker_addresses.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        });
 
         let initial_peers_rx = if initial_peers.is_empty() {
             None
@@ -1671,6 +1739,7 @@ impl Session {
         peer_rx: PeerStream,
         trackers: &[url::Url],
         peer_opts: Option<PeerConnectionOptions>,
+        stats: Option<&MagnetPeerStats>,
     ) -> anyhow::Result<ResolveMagnetResult> {
         match read_metainfo_from_peer_receiver(
             self.peer_id,
@@ -1680,6 +1749,7 @@ impl Session {
             Some(self.merge_peer_opts(peer_opts)),
             self.connector.clone(),
             self.client_name_and_version.clone(),
+            stats,
         )
         .await
         {

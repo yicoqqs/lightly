@@ -21,7 +21,8 @@ foreach ($process in $processes) {
   $app = if ($name -eq 'amuled.exe') {
     Split-Path -Parent (Split-Path -Parent $bin)
   } else { $bin }
-  if (!(Test-Path -LiteralPath (Join-Path $app 'clear_download.exe'))) { continue }
+  if (!(Test-Path -LiteralPath (Join-Path $app 'lightly.exe')) -and
+      !(Test-Path -LiteralPath (Join-Path $app 'clear_download.exe'))) { continue }
   $flag = if ($name -eq 'amuled.exe') { '--config-dir' } else { '-d' }
   $match = [regex]::Match($process.CommandLine, '(?:^|\s)' + $flag + '\s+(?:"([^"]+)"|(\S+))')
   if (!$match.Success) { continue }

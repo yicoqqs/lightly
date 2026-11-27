@@ -2,7 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+
 import 'cast_server.dart';
+import 'video_playlist.dart';
 
 /// A DLNA MediaRenderer found on the local network.
 class CastDevice {
@@ -77,20 +80,39 @@ class DlnaDiscovery {
 
   final Duration timeout;
 
-  Stream<CastDevice> discover() {
+  Stream<CastDevice> discover({CastDevice? recent}) {
     final controller = StreamController<CastDevice>();
-    unawaited(_run(controller));
+    unawaited(_run(controller, recent));
     return controller.stream;
   }
 
-  Future<void> _run(StreamController<CastDevice> controller) async {
+  Future<void> _run(
+    StreamController<CastDevice> controller,
+    CastDevice? recent,
+  ) async {
     Timer? pumpTimer;
     Timer? finishTimer;
     final locations = <String>{};
     final seen = <String>{};
+    final devices = <CastDevice>{};
     final resolving = <Future<void>>[];
     final sockets = <RawDatagramSocket>[];
     final listeners = <StreamSubscription<RawSocketEvent>>[];
+
+    void publish(CastDevice device) {
+      if (!controller.isClosed && devices.add(device)) controller.add(device);
+    }
+
+    if (recent != null) {
+      const probeTimeout = Duration(seconds: 2);
+      resolving.add(
+        describeDevice(recent.location.toString(), timeout: probeTimeout)
+            .timeout(probeTimeout, onTimeout: () => null)
+            .then((device) {
+              if (device != null && device == recent) publish(device);
+            }),
+      );
+    }
 
     void collect(RawDatagramSocket socket) {
       listeners.add(
@@ -115,8 +137,9 @@ class DlnaDiscovery {
 
     void search() {
       const multicast = '239.255.255.250';
-      for (final target in const [
+      for (final target in [
         'urn:schemas-upnp-org:device:MediaRenderer:1',
+        if (Platform.isWindows) 'urn:schemas-upnp-org:service:AVTransport:1',
         'ssdp:all',
       ]) {
         final message =
@@ -147,9 +170,7 @@ class DlnaDiscovery {
         resolving.add(
           describeDevice(location)
               .then((device) {
-                if (device != null && !controller.isClosed) {
-                  controller.add(device);
-                }
+                if (device != null) publish(device);
               })
               .catchError((Object _) {}),
         );
@@ -181,9 +202,22 @@ class DlnaDiscovery {
             final socket = await RawDatagramSocket.bind(address, 0);
             socket.broadcastEnabled = true;
             try {
-              socket.joinMulticast(multicast, interface);
+              if (Platform.isWindows) {
+                // A local bind sets the source address; Windows can still
+                // choose a different outgoing interface for multicast traffic.
+                socket.setRawOption(
+                  RawSocketOption(
+                    RawSocketOption.levelIPv4,
+                    RawSocketOption.IPv4MulticastInterface,
+                    address.rawAddress,
+                  ),
+                );
+                socket.multicastHops = 2;
+              } else {
+                socket.joinMulticast(multicast, interface);
+              }
             } catch (_) {
-              // Notifications are best-effort; M-SEARCH replies are unicast.
+              // Continue using the system's route if the option is unavailable.
             }
             sockets.add(socket);
             collect(socket);
@@ -222,6 +256,7 @@ class DlnaDiscovery {
       pumpTimer?.cancel();
       finishTimer?.cancel();
       await closeAll();
+      await Future.wait(resolving);
       if (!controller.isClosed) {
         controller.addError(error, stack);
         await controller.close();
@@ -250,10 +285,7 @@ Future<CastDevice?> describeDevice(
   try {
     final request = await client.getUrl(Uri.parse(location));
     final response = await request.close().timeout(timeout);
-    if (response.statusCode != 200) {
-      await response.drain<void>();
-      return null;
-    }
+    if (response.statusCode != 200) return null;
     final xml = await utf8.decoder.bind(response).join().timeout(timeout);
     return parseDeviceDescription(xml, location);
   } catch (_) {
@@ -313,7 +345,10 @@ Map<String, String> _controlUrls(String xml) {
 
 Uri? _resolveUri(Uri base, String value) {
   try {
-    return base.resolve(value);
+    // Some TVs publish an underscore-prefixed URN as a relative HTTP path.
+    // Mark it as relative so the colon isn't parsed as a URI scheme.
+    final path = value.startsWith('_urn:') ? './$value' : value;
+    return base.resolve(path);
   } catch (_) {
     return null;
   }
@@ -377,7 +412,11 @@ class DlnaController {
     await _action('Play', {'InstanceID': '0', 'Speed': '1'});
     if (from != null && from > const Duration(seconds: 1)) {
       await Future<void>.delayed(const Duration(milliseconds: 700));
-      await seek(from);
+      try {
+        await seek(from);
+      } catch (_) {
+        // Some renderers accept Play before they support seeking.
+      }
     }
   }
 
@@ -506,34 +545,354 @@ class DlnaController {
   }
 }
 
+Future<bool> _readPaused(DlnaController controller, bool fallback) async {
+  try {
+    return switch (await controller.transportState()) {
+      'PAUSED_PLAYBACK' => true,
+      'PLAYING' => false,
+      _ => fallback,
+    };
+  } catch (_) {
+    return fallback;
+  }
+}
+
+Future<void> _releaseCastDevice(
+  DlnaController controller,
+  CastServer server, {
+  required bool stop,
+}) async {
+  if (stop) {
+    try {
+      await controller.stop();
+    } catch (_) {
+      // A disconnected renderer cannot acknowledge Stop.
+    }
+  }
+  await controller.dispose();
+  try {
+    await server.close();
+  } catch (_) {
+    // A failed cleanup must not undo the active device selection.
+  }
+}
+
 /// One active cast: the local media server plus the renderer session.
-class CastSession {
-  CastSession._(this.device, this._controller, this._server);
+class CastSession extends ChangeNotifier {
+  CastSession._(
+    this._controller,
+    this._server, {
+    required String media,
+    required String title,
+    required Duration? position,
+    VideoPlaylist? playlist,
+    int Function(String)? resumePosition,
+    void Function(String, int)? savePosition,
+  }) : _playlist = playlist,
+       _media = media,
+       _title = title,
+       _lastPosition = position,
+       _resumePosition = resumePosition,
+       _savePosition = savePosition {
+    if (playlist != null) {
+      _endWatch = Timer.periodic(const Duration(seconds: 2), (_) {
+        unawaited(_checkEnd());
+      });
+    }
+  }
 
-  final CastDevice device;
-  final DlnaController _controller;
-  final CastServer _server;
+  DlnaController _controller;
+  CastServer _server;
+  String? _mime;
+  VideoPlaylist? _playlist;
+  final int Function(String)? _resumePosition;
+  final void Function(String, int)? _savePosition;
+  String _media;
+  String _title;
+  Duration? _lastPosition;
+  Duration? _lastDuration;
+  String? _lastTransport;
+  Timer? _endWatch;
+  Future<void>? _pendingChange;
+  bool _closing = false;
+  bool _checkingEnd = false;
+  bool _sawPlayback = false;
+  int _endChecks = 0;
+  bool _handledEnd = false;
+  String? _playlistError;
 
+  CastDevice get device => _controller.device;
   String get mediaUrl => _server.playUrl;
+  String get media => _media;
+  String get title => _title;
+  bool get active => !_closing;
+  bool get switching => _pendingChange != null;
+  VideoPlaylist? get playlist => _playlist;
+  String? get playlistError => _playlistError;
 
-  Future<void> pause() => _controller.pause();
+  Future<void> pause() async {
+    await _controller.pause();
+    _lastTransport = 'PAUSED_PLAYBACK';
+  }
 
-  Future<void> resume() => _controller.play();
+  Future<void> resume() async {
+    await _controller.play();
+    _lastTransport = 'PLAYING';
+    _handledEnd = false;
+    _endChecks = 0;
+  }
 
-  Future<void> seek(Duration position) => _controller.seek(position);
+  Future<void> seek(Duration position) async {
+    final server = _server;
+    await _controller.seek(position);
+    if (identical(server, _server) && !switching) _lastPosition = position;
+  }
 
   Future<void> setVolume(int level) => _controller.setVolume(level);
 
   Future<int?> getVolume() => _controller.getVolume();
 
-  Future<({Duration? position, Duration? duration})> positionInfo() =>
-      _controller.positionInfo();
+  Future<({Duration? position, Duration? duration})> positionInfo() async {
+    final server = _server;
+    final info = await _controller.positionInfo();
+    if (identical(server, _server) && !switching) {
+      if (info.position case final position?
+          when position > Duration.zero || _lastPosition == null) {
+        _lastPosition = position;
+      }
+      if (info.duration case final duration? when duration > Duration.zero) {
+        _lastDuration = duration;
+      }
+    }
+    return info;
+  }
 
-  Future<String> transportState() => _controller.transportState();
+  Future<String> transportState() async {
+    final server = _server;
+    final state = await _controller.transportState();
+    if (identical(server, _server) && !switching) _lastTransport = state;
+    return state;
+  }
 
   Future<Duration?> position() => _controller.position();
 
-  Future<void> stop() async {
+  Future<void> refreshPlaylist() async {
+    final previous = _playlist;
+    if (!active || switching || previous == null) return;
+    final server = _server;
+    final refreshed = await VideoPlaylist.load(_media);
+    if (!active ||
+        switching ||
+        !identical(server, _server) ||
+        refreshed == null ||
+        listEquals(previous.items, refreshed.items))
+      return;
+    _playlist = refreshed..setMode(previous.mode);
+    notifyListeners();
+  }
+
+  void setPlaylistMode(VideoPlaylistMode mode) {
+    if (!active || switching || _playlist == null) return;
+    _playlist!.setMode(mode);
+    notifyListeners();
+  }
+
+  Future<void> playPlaylistItem(int index) => _changeEpisode(index);
+
+  Future<void> _changeEpisode(int index, {bool naturalEnd = false}) async {
+    final list = playlist;
+    if (!active ||
+        switching ||
+        list == null ||
+        index < 0 ||
+        index >= list.items.length ||
+        (!naturalEnd && index == list.currentIndex)) {
+      return;
+    }
+    final change = Completer<void>();
+    _pendingChange = change.future;
+    _playlistError = null;
+    notifyListeners();
+    CastServer? next;
+    final previous = _server;
+    var changingRenderer = false;
+    try {
+      final item = list.items[index];
+      if (!await File(item.path).exists()) {
+        throw const FileSystemException('视频文件不存在');
+      }
+      final previousPosition = naturalEnd ? null : await _readPosition();
+      next = await CastServer.start(
+        media: item.path,
+        page: '',
+        title: item.name,
+        host: device.host,
+      );
+      final resume = naturalEnd && index == list.currentIndex
+          ? Duration.zero
+          : Duration(milliseconds: _resumePosition?.call(item.path) ?? 0);
+      changingRenderer = true;
+      await _setMedia(next, item.name);
+      await _controller.play(from: resume);
+      if (previousPosition != null)
+        _savePosition?.call(_media, previousPosition.inMilliseconds);
+      _server = next;
+      next = null;
+      _media = item.path;
+      _title = item.name;
+      _mime = null;
+      list.currentIndex = index;
+      _lastPosition = resume;
+      _lastDuration = null;
+      _lastTransport = null;
+      _endChecks = 0;
+      _sawPlayback = false;
+      _handledEnd = false;
+      try {
+        await previous.close();
+      } catch (_) {
+        // The TV already switched to the new source.
+      }
+    } catch (_) {
+      if (changingRenderer && next != null && !naturalEnd) {
+        try {
+          await _setMedia(previous, _title, mime: _mime);
+          await _controller.play(from: _lastPosition);
+          if (_lastTransport == 'PAUSED_PLAYBACK') await _controller.pause();
+        } catch (_) {
+          // The original source remains available for another attempt.
+        }
+      }
+      _playlistError = naturalEnd ? '无法自动切换视频，请手动选择' : '无法切换视频，请重试';
+      rethrow;
+    } finally {
+      try {
+        await next?.close();
+      } finally {
+        _pendingChange = null;
+        change.complete();
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> _switchDevice(CastDevice device) async {
+    if (switching) throw StateError('正在切换投屏，请稍后重试');
+    final change = Completer<void>();
+    _pendingChange = change.future;
+    notifyListeners();
+    final previousController = _controller;
+    final previousServer = _server;
+    try {
+      final (position, paused) = await (
+        _readPosition(),
+        _readPaused(previousController, _lastTransport == 'PAUSED_PLAYBACK'),
+      ).wait;
+      final server = await previousServer.forDevice(device.host);
+      final controller = DlnaController(device);
+      var accepted = false;
+      try {
+        await controller.setMedia(
+          url: server.playUrl,
+          title: title,
+          mime: _mime ?? CastServer.contentTypeFor(CastManager._nameOf(server.playUrl)),
+        );
+        accepted = true;
+        await controller.play(from: position);
+        if (paused) await controller.pause();
+      } catch (_) {
+        await _releaseCastDevice(controller, server, stop: accepted);
+        rethrow;
+      }
+
+      _controller = controller;
+      _server = server;
+      _lastPosition = position;
+      _lastTransport = paused ? 'PAUSED_PLAYBACK' : 'PLAYING';
+      _endChecks = 0;
+      _sawPlayback = false;
+      _handledEnd = false;
+      await _releaseCastDevice(previousController, previousServer, stop: true);
+    } finally {
+      _pendingChange = null;
+      change.complete();
+      notifyListeners();
+    }
+  }
+
+  Future<void> _checkEnd() async {
+    if (!active || switching || _checkingEnd) return;
+    _checkingEnd = true;
+    final server = _server;
+    try {
+      final state = await transportState();
+      if (!active || switching || !identical(server, _server)) return;
+      if (state != 'STOPPED') {
+        _endChecks = 0;
+        if (state == 'PLAYING') {
+          _sawPlayback = true;
+          _handledEnd = false;
+          await positionInfo();
+        }
+        return;
+      }
+      final position = _lastPosition;
+      final duration = _lastDuration;
+      // Some TVs report STOPPED after a manual stop or reset the clock to zero.
+      // Advance only after playback was observed near the end of the file.
+      if (!_sawPlayback ||
+          _handledEnd ||
+          position == null ||
+          duration == null ||
+          position <= Duration.zero ||
+          position < duration - const Duration(seconds: 5) ||
+          ++_endChecks < 2) {
+        return;
+      }
+      _handledEnd = true;
+      _lastPosition = Duration.zero;
+      _savePosition?.call(_media, 0);
+      if (playlist?.nextOnEnd case final next?) {
+        await _changeEpisode(next, naturalEnd: true);
+      }
+    } catch (_) {
+      _endChecks = 0;
+    } finally {
+      _checkingEnd = false;
+    }
+  }
+
+  Future<void> _setMedia(CastServer server, String title, {String? mime}) =>
+      _controller.setMedia(
+        url: server.playUrl,
+        title: title,
+        mime: mime ?? CastServer.contentTypeFor(
+          Uri.parse(server.playUrl).pathSegments.last,
+        ),
+      );
+
+  Future<Duration?> _readPosition() async {
+    if (_handledEnd) return _lastPosition;
+    try {
+      final position = await _controller.position();
+      if (position != null &&
+          (position > Duration.zero || _lastPosition == null)) {
+        return _lastPosition = position;
+      }
+    } catch (_) {
+      // A renderer may stop reporting its final playback time.
+    }
+    return _lastPosition;
+  }
+
+  Future<Duration?> _finish({required bool readPosition}) async {
+    _closing = true;
+    _endWatch?.cancel();
+    notifyListeners();
+    await _pendingChange;
+    final position = readPosition || playlist != null
+        ? await _readPosition()
+        : null;
     try {
       await _controller.stop();
     } catch (_) {
@@ -541,6 +900,8 @@ class CastSession {
     }
     await _controller.dispose();
     await _server.close();
+    if (position != null) _savePosition?.call(_media, position.inMilliseconds);
+    return position;
   }
 }
 
@@ -552,6 +913,16 @@ class CastManager {
 
   CastSession? _session;
   CastSession? get session => _session;
+  Future<void> _lifecycle = Future.value();
+
+  Future<T> _changeSession<T>(Future<T> Function() change) {
+    final pending = _lifecycle.then((_) => change());
+    _lifecycle = pending.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return pending;
+  }
 
   /// The most recently used device, persisted across launches.
   CastDevice? get lastDevice {
@@ -559,7 +930,8 @@ class CastManager {
       final file = _castDeviceFile();
       if (!file.existsSync()) return null;
       final data = jsonDecode(file.readAsStringSync());
-      return CastDevice.fromJson(Map<String, Object?>.from(data as Map));
+      final device = CastDevice.fromJson(Map<String, Object?>.from(data as Map));
+      return device != null && !_isLocalOnly(device) ? device : null;
     } catch (_) {
       return null;
     }
@@ -572,8 +944,10 @@ class CastManager {
     required String title,
     Duration? position,
     String? mime,
-  }) async {
-    await stop();
+    VideoPlaylist? playlist,
+    int Function(String path)? resumePosition,
+    void Function(String path, int positionMs)? savePosition,
+  }) => _changeSession(() async {
     final server = await CastServer.start(
       media: media,
       page: page,
@@ -582,6 +956,11 @@ class CastManager {
     );
     final controller = DlnaController(device);
     try {
+      final previous = _session;
+      if (previous != null) {
+        _session = null;
+        await previous._finish(readPosition: false);
+      }
       await controller.setMedia(
         url: server.playUrl,
         title: title,
@@ -593,29 +972,47 @@ class CastManager {
       await server.close();
       rethrow;
     }
-    final session = CastSession._(device, controller, server);
+    final session = CastSession._(
+      controller,
+      server,
+      media: media,
+      title: title,
+      position: position,
+      playlist: playlist,
+      resumePosition: resumePosition,
+      savePosition: savePosition,
+    ).._mime = mime;
     _session = session;
     unawaited(_saveDevice(device));
     return session;
-  }
+  });
+
+  Future<void> switchDevice({
+    required CastSession expected,
+    required CastDevice device,
+  }) => _changeSession(() async {
+    if (!identical(_session, expected) || !expected.active) {
+      throw StateError('投屏已结束');
+    }
+    if (expected.device == device) return;
+    await expected._switchDevice(device);
+    unawaited(_saveDevice(device));
+  });
 
   /// Stops the current cast, returning the TV position at the moment it
   /// stopped (best effort) so the caller can resume local playback there.
-  Future<Duration?> stop() async {
+  Future<Duration?> stop({CastSession? expected}) => _changeSession(() async {
     final session = _session;
-    _session = null;
-    if (session == null) return null;
-    Duration? position;
-    try {
-      position = await session.position();
-    } catch (_) {
-      // Reading the position must not block stopping.
+    if (session == null ||
+        (expected != null && !identical(session, expected))) {
+      return null;
     }
-    await session.stop();
-    return position;
-  }
+    _session = null;
+    return session._finish(readPosition: true);
+  });
 
   Future<void> _saveDevice(CastDevice device) async {
+    if (_isLocalOnly(device)) return;
     try {
       final file = _castDeviceFile();
       await file.parent.create(recursive: true);
@@ -624,6 +1021,11 @@ class CastManager {
       // Persistence is best-effort.
     }
   }
+
+  static bool _isLocalOnly(CastDevice device) =>
+      Platform.isWindows &&
+      (device.host == 'localhost' ||
+          InternetAddress.tryParse(device.host)?.isLoopback == true);
 
   static File _castDeviceFile() {
     final local = Platform.environment['LOCALAPPDATA'];

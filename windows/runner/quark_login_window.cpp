@@ -21,6 +21,8 @@ using Result = flutter::MethodResult<flutter::EncodableValue>;
 constexpr wchar_t kWindowClass[] = L"ClearDownloadQuarkLogin";
 constexpr wchar_t kLoginUrl[] = L"https://pan.quark.cn/?fr=pc&platform=pc";
 constexpr wchar_t kCookieUrl[] = L"https://pan.quark.cn/account/info";
+constexpr wchar_t kUcLoginUrl[] = L"https://drive.uc.cn/";
+constexpr wchar_t kUcCookieUrl[] = L"https://drive.uc.cn/account/info";
 constexpr UINT_PTR kCookieTimer = 1;
 constexpr UINT kSessionDetected = WM_APP + 1;
 
@@ -40,6 +42,7 @@ bool IsLoginUri(const wchar_t* url, LoginSite site) {
                            root.size() + 1, L"." + root) == 0);
   };
   if (site == LoginSite::Douyin) return matches(L"douyin.com");
+  if (site == LoginSite::Uc) return matches(L"uc.cn");
   return site == LoginSite::Bilibili ? matches(L"bilibili.com")
                   : matches(L"quark.cn") || matches(L"uc.cn");
 }
@@ -94,6 +97,7 @@ class LoginWindow final : public QuarkLoginWindow,
     HWND window = CreateWindowExW(
         WS_EX_DLGMODALFRAME, kWindowClass,
         site_ == LoginSite::Douyin ? L"\u8F7B - \u6296\u97F3\u767B\u5F55" :
+        site_ == LoginSite::Uc ? L"\u8F7B - UC \u7F51\u76D8\u767B\u5F55" :
         site_ == LoginSite::Bilibili ? L"\u8F7B - B \u7AD9\u767B\u5F55"
                   : L"\u8F7B - \u5938\u514B\u767B\u5F55",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -107,8 +111,10 @@ class LoginWindow final : public QuarkLoginWindow,
     ApplyAppCaptionColors(window);
     ShowWindow(window, SW_SHOW);
     const wchar_t* url = site_ == LoginSite::Douyin ? L"https://www.douyin.com/" :
+        site_ == LoginSite::Uc ? kUcLoginUrl :
         site_ == LoginSite::Bilibili ? L"https://passport.bilibili.com/login" : kLoginUrl;
-    browser_ = OpenCefBrowser(hwnd_, url, BrowserContext(site_ == LoginSite::Douyin),
+    auto context = BrowserContext(site_ == LoginSite::Douyin);
+    browser_ = OpenCefBrowser(hwnd_, url, context,
         [site = site_](const CefString& target) {
           return IsLoginUri(target.ToWString().c_str(), site);
         }, true);
@@ -191,6 +197,7 @@ class LoginWindow final : public QuarkLoginWindow,
     if (!manager) return;
     checking_ = true;
     const wchar_t* url = site_ == LoginSite::Douyin ? L"https://www.douyin.com/" :
+        site_ == LoginSite::Uc ? kUcCookieUrl :
         site_ == LoginSite::Bilibili ? L"https://api.bilibili.com/x/web-interface/nav" :
                                       kCookieUrl;
     manager->VisitUrlCookies(url, true, new LoginCookies(

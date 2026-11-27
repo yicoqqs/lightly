@@ -1,10 +1,14 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
 import 'package:cryptography/cryptography.dart';
+import 'package:flutter/services.dart';
 
+import 'android_storage.dart';
 import 'amule_engine.dart';
+import 'desktop_paths.dart';
 import 'ed2k_engine.dart';
 import 'quark_share.dart';
 
@@ -84,34 +88,48 @@ class DownloadEngine {
       await _callAt(_port, 'setDownloadTaskLimit', [_taskLimit]);
       return;
     }
-    if (!Platform.isWindows) throw StateError('当前平台尚未接入下载引擎');
-    final appDir = File(Platform.resolvedExecutable).parent;
+    final android = Platform.isAndroid;
+    if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS && !android) {
+      throw StateError('当前平台尚未接入下载引擎');
+    }
+    final appDir = android
+        ? Directory(AndroidStorage.nativeLibraries)
+        : File(Platform.resolvedExecutable).parent;
     final override =
         Platform.environment['CLEAR_DOWNLOAD_ENGINE_PATH'] ??
         Platform.environment['CLEAR_DOWNLOAD_HTTP_ENGINE_PATH'];
     final binary = File(
       override ??
-          '${appDir.path}${Platform.pathSeparator}clear_http_engine.exe',
+          (android
+              ? '${appDir.path}/libclear_http_engine.so'
+              : '${appDir.path}${Platform.pathSeparator}'
+                    'clear_http_engine${Platform.isWindows ? '.exe' : ''}'),
     );
     if (!await binary.exists()) throw StateError('程序目录缺少 Rust 下载引擎');
-    final local = Platform.environment['LOCALAPPDATA'];
-    if (local == null) throw StateError('无法确定 Windows 用户目录');
+    final local = android
+        ? AndroidStorage.files
+        : desktopDataPath;
+    if (local == null) throw StateError('无法确定用户数据目录');
     final stateDir = Directory(
       Platform.environment['CLEAR_DOWNLOAD_ENGINE_STATE_DIR'] ??
           Platform.environment['CLEAR_DOWNLOAD_HTTP_STATE_DIR'] ??
-          '$local${Platform.pathSeparator}ClearDownload${Platform.pathSeparator}http-tasks',
+          '$local${Platform.pathSeparator}http-tasks',
     );
     await stateDir.create(recursive: true);
     final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     _port = socket.port;
     await socket.close();
     try {
-      final process = await Process.start(binary.path, [
-        '$_port',
-        secret,
-        stateDir.path,
-        '$_taskLimit',
-      ], mode: ProcessStartMode.detached);
+      final process = await Process.start(
+        binary.path,
+        ['$_port', secret, stateDir.path, '$_taskLimit', if (Platform.isMacOS) '$pid'],
+        mode: Platform.isMacOS ? ProcessStartMode.normal : ProcessStartMode.detached,
+      );
+      if (Platform.isMacOS) {
+        unawaited(process.stdin.close());
+        unawaited(process.stdout.drain<void>());
+        unawaited(process.stderr.drain<void>());
+      }
       _ownedPid = process.pid;
     } on ProcessException {
       throw StateError('无法启动 Rust 下载引擎');
@@ -123,7 +141,30 @@ class DownloadEngine {
         if (_httpLimitBytes > 0) {
           await _callAt(_port, 'setHttpDownloadLimit', [_httpLimitBytes]);
         }
-        if (override == null) await _launchWatchdog(appDir, _ownedPid!, _port);
+        if (android) {
+          try {
+            await _syncAndroidQuarkSession();
+          } on PlatformException {
+            // An unavailable Keystore session must not block unrelated downloads.
+          } on StateError {
+            // Reconnecting the account can repair an invalid stored session.
+          }
+            try {
+              final uc = await androidQuarkLogin.invokeMapMethod<String, String>(
+                'readUcAccount',
+              );
+              if (uc != null) {
+                await _callAt(_port, 'setUcAccount', [uc['nickname'], uc['cookie']]);
+              }
+            } on PlatformException {
+              // UC can still preview and download as a guest.
+            } on StateError {
+              // An expired or invalid session can be reconnected from settings.
+            }
+        }
+        if (Platform.isWindows && override == null) {
+          await _launchWatchdog(appDir, _ownedPid!, _port);
+        }
         return;
       } catch (error) {
         lastError = error;
@@ -133,6 +174,33 @@ class DownloadEngine {
     if (_ownedPid case final pid?) Process.killPid(pid);
     _ownedPid = null;
     throw StateError('Rust 下载引擎未响应：$lastError');
+  }
+
+  Future<void> _androidQuarkUpdate = Future.value();
+
+  Future<void> _syncAndroidQuarkSession() {
+    final update = _androidQuarkUpdate.then((_) async {
+      final account = await androidQuarkLogin.invokeMapMethod<String, String>(
+        'readSyncAccount',
+      );
+      if (account == null) {
+        await _callAt(_port, 'clearQuarkAccount');
+      } else {
+        await _callAt(_port, 'setQuarkAccount', [
+          account['nickname'],
+          account['cookie'],
+        ]);
+      }
+    });
+    _androidQuarkUpdate = update.then<void>((_) {}, onError: (Object _) {});
+    return update;
+  }
+
+  Future<void> updateAndroidQuarkSession() async {
+    if (Platform.isAndroid && _ready != null) {
+      await ensureReady();
+      await _syncAndroidQuarkSession();
+    }
   }
 
   Future<void> _launchWatchdog(
@@ -210,6 +278,8 @@ class DownloadEngine {
         seconds: switch (method) {
           'resolveMagnet' => 65,
           'resolveQuarkShareLink' => 25,
+          'previewCloudShare' => 60,
+          'validateUcAccount' => 20,
           _ => 10,
         },
       ),
@@ -318,6 +388,31 @@ class DownloadEngine {
             _quarkFileInfo(session, file),
           ])
           as String;
+
+  Future<String> addCloudShareFile(
+    String source, {
+    required String directory,
+    required int connections,
+    required String passcode,
+    required QuarkShareEntry file,
+  }) async =>
+      await call('addCloudShareFile', [
+            [source],
+            {'dir': directory, 'split': '${connections.clamp(1, 32)}'},
+            _cloudShareFile(file, passcode),
+          ])
+          as String;
+
+  static Map<String, Object> _cloudShareFile(
+    QuarkShareEntry file,
+    String passcode,
+  ) => {
+    'id': file.id,
+    'name': file.name,
+    'size': file.size,
+    'directory': file.parentId,
+    'passcode': passcode,
+  };
 
   Future<String> resolveQuarkShareLink(
     String source,

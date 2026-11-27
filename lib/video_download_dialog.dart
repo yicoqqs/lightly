@@ -8,11 +8,13 @@ class VideoDownloadDialog extends StatelessWidget {
     required this.site,
     required this.children,
     this.selection,
+    this.forCasting = false,
   });
 
   final String site;
   final List<Widget> children;
   final VideoSelection? selection;
+  final bool forCasting;
 
   @override
   Widget build(BuildContext context) => AlertDialog(
@@ -35,8 +37,8 @@ class VideoDownloadDialog extends StatelessWidget {
       if (selection != null)
         FilledButton.icon(
           onPressed: () => Navigator.pop(context, selection),
-          icon: const Icon(Icons.download),
-          label: const Text('下载视频'),
+          icon: Icon(forCasting ? Icons.cast : Icons.download),
+          label: Text(forCasting ? '开始投屏' : '下载视频'),
         ),
     ],
   );

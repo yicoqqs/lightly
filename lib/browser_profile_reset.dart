@@ -4,7 +4,6 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import 'bookmark_store.dart';
-import 'download_settings.dart';
 
 typedef ProfileResetNotice = ({String directory, String revision});
 final browserProfileResets = ValueNotifier<ProfileResetNotice?>(null);
@@ -23,7 +22,10 @@ bool sameProfileDirectory(String a, String b) {
 
 /// Called only in a worker isolate. Leaves downloaded files and CEF sessions
 /// alone; resets user-authored browser data and settings atomically per file.
-String resetLocalBrowserFiles(String directory) {
+String resetLocalBrowserFiles(
+  String directory, {
+  required Map<String, dynamic> downloadSettings,
+}) {
   final root = Directory(directory);
   final defaults = <String, Object?>{
     'bookmarks.json': {
@@ -43,7 +45,7 @@ String resetLocalBrowserFiles(String directory) {
       'recordHistory': true,
     },
     'bookmarks-bar.json': false,
-    'settings.json': DownloadSettings.defaults().toJson(),
+    'settings.json': downloadSettings,
   };
   for (final entry in defaults.entries) {
     final file = File('${root.path}/${entry.key}');

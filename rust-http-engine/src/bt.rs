@@ -3,8 +3,8 @@ use librqbit::storage::{
     filesystem::FilesystemStorageFactory, BoxStorageFactory, StorageFactory, TorrentStorage,
 };
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, ManagedTorrent, ManagedTorrentShared,
-    Session, SessionOptions, TorrentMetadata, TorrentStatsState,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, MagnetPeerStats, ManagedTorrent,
+    ManagedTorrentShared, Session, SessionOptions, TorrentMetadata, TorrentStatsState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -12,7 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{atomic::Ordering, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Request, Response};
 use tokio::runtime::Runtime;
@@ -43,6 +43,8 @@ struct BtTask {
 }
 
 type Shared = Arc<Mutex<BtTask>>;
+
+const TRACKERLESS_HTTPS_FALLBACK: &str = "https://tracker.tamersunion.org/announce";
 
 struct PreviewPeers {
     hash: String,
@@ -298,10 +300,17 @@ impl BtEngine {
         let session = self.session.clone();
         let preview_peers = self.preview_peers.clone();
         self.runtime.spawn(async move {
+            let stats = Arc::new(MagnetPeerStats::default());
             let result = async {
-                librqbit::Magnet::parse(&source).map_err(|e| format!("磁力链接无效：{e}"))?;
+                let magnet =
+                    librqbit::Magnet::parse(&source).map_err(|e| format!("磁力链接无效：{e}"))?;
                 let options = AddTorrentOptions {
                     list_only: true,
+                    magnet_peer_stats: Some(stats.clone()),
+                    trackers: magnet
+                        .trackers
+                        .is_empty()
+                        .then(|| vec![TRACKERLESS_HTTPS_FALLBACK.to_string()]),
                     ..Default::default()
                 };
                 let response = tokio::time::timeout(
@@ -309,7 +318,14 @@ impl BtEngine {
                     session.add_torrent(AddTorrent::from_url(source), Some(options)),
                 )
                 .await
-                .map_err(|_| "解析超时，未找到可提供种子信息的节点".to_string())?
+                .map_err(|_| {
+                    let candidates = stats.unique_addresses.load(Ordering::Relaxed);
+                    if candidates == 0 {
+                        "解析超时：没有收到可尝试的 BT 节点地址".to_string()
+                    } else {
+                        format!("解析超时：发现 {candidates} 个候选节点，未收到完整的种子信息")
+                    }
+                })?
                 .map_err(|e| format!("无法解析磁力链接：{e:#}"))?;
                 let AddTorrentResponse::ListOnly(preview) = response else {
                     return Err("无法读取种子文件列表".to_string());
@@ -341,9 +357,17 @@ impl BtEngine {
                 Ok(json!({"files": files, "torrent": STANDARD.encode(preview.torrent_bytes)}))
             }
             .await;
+            let dht = session.get_dht().map(|dht| dht.stats());
+            let diagnostics = json!({
+                "dhtAddresses": stats.dht_addresses.load(Ordering::Relaxed),
+                "trackerAddresses": stats.tracker_addresses.load(Ordering::Relaxed),
+                "uniqueAddresses": stats.unique_addresses.load(Ordering::Relaxed),
+                "failedMetadataRequests": stats.failed_metadata_requests.load(Ordering::Relaxed),
+                "dhtRoutingNodes": dht.as_ref().map_or(0, |dht| dht.routing_table_size + dht.routing_table_size_v6),
+            });
             let answer = match result {
                 Ok(value) => json!({"result": value}),
-                Err(message) => json!({"error": {"message": message}}),
+                Err(message) => json!({"error": {"message": message, "diagnostics": diagnostics}}),
             };
             let header =
                 Header::from_bytes("Content-Type", "application/json").expect("valid content type");
@@ -370,6 +394,16 @@ impl BtEngine {
             ..Default::default()
         };
         if let Some(dht) = options.dht.as_mut() {
+            dht.bootstrap_addrs = Some(
+                [
+                    "dht.transmissionbt.com:6881",
+                    "dht.libtorrent.org:25401",
+                    "router.bittorrent.com:6881",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            );
             // Each engine owns its cache; a persisted port may be occupied by
             // another running instance, so bind a fresh port on each launch.
             dht.port = Some(0);

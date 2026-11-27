@@ -1,14 +1,13 @@
 import 'dart:io';
 
-import 'package:flutter/services.dart';
-
+import 'android_storage.dart';
 import 'download_engine.dart';
 
 class QuarkLoginPlatform {
   const QuarkLoginPlatform(this.engine);
 
   final DownloadEngine engine;
-  static const _channel = MethodChannel('clear_download/quark_login');
+  static const _channel = androidQuarkLogin;
 
   Future<String?> openBrowser() => _channel.invokeMethod<String>('open');
 
@@ -26,12 +25,18 @@ class QuarkLoginPlatform {
         'name': name,
         'cookie': cookie,
       });
+      await engine.updateAndroidQuarkSession();
       return name;
     }
     return engine.saveQuarkAccount(name, cookie);
   }
 
-  Future<void> clear() => Platform.isAndroid
-      ? _channel.invokeMethod<void>('clear')
-      : engine.clearQuarkAccount();
+  Future<void> clear() async {
+    if (Platform.isAndroid) {
+      await _channel.invokeMethod<void>('clear');
+      await engine.updateAndroidQuarkSession();
+    } else {
+      await engine.clearQuarkAccount();
+    }
+  }
 }

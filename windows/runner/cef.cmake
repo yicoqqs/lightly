@@ -82,7 +82,7 @@ add_custom_command(OUTPUT "${CEF_LAUNCHER}"
     "$<TARGET_FILE:${BINARY_NAME}>"
   DEPENDS set_bootstrap_icon ${BINARY_NAME} "${CEF_BINARY_DIR_RELEASE}/bootstrap.exe"
     "${CMAKE_CURRENT_SOURCE_DIR}/resources/app_icon.ico" VERBATIM)
-add_custom_target(clear_download_runtime ALL
+add_custom_target(${BINARY_NAME}_runtime ALL
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different
     ${CEF_BUNDLE_FILES} ${CEF_RESOURCE_FILES} "${CEF_BUNDLE_DIR}"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CEF_BUNDLE_DIR}/locales"

@@ -1,6 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'android_storage.dart';
+import 'desktop_paths.dart';
+
 /// Stores task metadata separately from the Rust engine's resume state.
 class TaskHistoryStore {
   TaskHistoryStore(this.file, {this.recoverLegacyFiles = false});
@@ -13,12 +16,14 @@ class TaskHistoryStore {
   Future<void>? _writing;
 
   factory TaskHistoryStore.forCurrentUser() {
-    final local = Platform.environment['LOCALAPPDATA'];
+    if (Platform.isAndroid) {
+      return TaskHistoryStore(File('${AndroidStorage.files}/tasks.json'));
+    }
+    final local = desktopDataPath;
     if (local == null) return TaskHistoryStore.memory();
     return TaskHistoryStore(
       File(
-        '$local${Platform.pathSeparator}ClearDownload'
-        '${Platform.pathSeparator}tasks.json',
+        '$local${Platform.pathSeparator}tasks.json',
       ),
       recoverLegacyFiles: true,
     );

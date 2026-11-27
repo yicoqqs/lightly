@@ -60,6 +60,78 @@ File? _taskOutputFile(Directory destination, String? outputPath) {
       : File('${destination.path}${Platform.pathSeparator}$outputPath');
 }
 
+Future<void> removeEmptyDownloadFolders(
+  String selectedPath,
+  Iterable<Directory> fileParents,
+) async {
+  final root = Directory(selectedPath.replaceAll('/', Platform.pathSeparator));
+  if (!root.isAbsolute ||
+      selectedPath.split('/').any((part) => part == '.' || part == '..') ||
+      !await root.exists()) {
+    return;
+  }
+
+  String key(Directory directory) {
+    final uri = directory.absolute.uri.normalizePath().toString();
+    return Platform.isWindows ? uri.toLowerCase() : uri;
+  }
+
+  final rootKey = key(root);
+  final parentKey = key(root.parent);
+  if (parentKey == rootKey) return;
+  final resolvedParentKey = key(
+    Directory(await root.parent.resolveSymbolicLinks()),
+  );
+  for (final parent in [...fileParents, root]) {
+    var directory = Directory.fromUri(parent.absolute.uri.normalizePath());
+    while (true) {
+      final directoryKey = key(directory);
+      if (!directoryKey.startsWith(rootKey)) break;
+      try {
+        if (await directory.exists()) {
+          final resolved = Directory(await directory.resolveSymbolicLinks());
+          // Allow aliases above the selected folder, but skip redirects within it.
+          final expectedKey =
+              '$resolvedParentKey${directoryKey.substring(parentKey.length)}';
+          if (key(resolved) != expectedKey ||
+              !await directory.list(followLinks: false).isEmpty) {
+            break;
+          }
+          // A file may appear after the emptiness check, so delete non-recursively.
+          await directory.delete(recursive: false);
+        }
+      } on FileSystemException {
+        if (await directory.exists()) {
+          if (await directory.list(followLinks: false).isEmpty) rethrow;
+          break;
+        }
+      }
+      if (directoryKey == rootKey) break;
+      directory = directory.parent;
+    }
+  }
+}
+
+const _explorer = MethodChannel('clear_download/explorer');
+
+Future<bool> _selectInExplorer(FileSystemEntity entry) async =>
+    await _explorer.invokeMethod<bool>('select', entry.absolute.path) == true;
+
+Future<void> revealDownloadFolderInExplorer(String path) async {
+  final folder = Directory(path.replaceAll('/', Platform.pathSeparator));
+  if (!folder.isAbsolute) {
+    throw FileSystemException('下载目录路径无效', folder.path);
+  }
+  if (await folder.exists()) {
+    try {
+      if (await _selectInExplorer(folder)) return;
+    } on MissingPluginException {
+      // Fall back to opening the containing directory.
+    }
+  }
+  await openDownloadDirectory(folder.parent);
+}
+
 Future<void> revealTaskInExplorer({
   required String downloadDirectory,
   String? outputPath,
@@ -70,26 +142,41 @@ Future<void> revealTaskInExplorer({
   final partial = gid != null && RegExp(r'^http-[a-zA-Z0-9-]+$').hasMatch(gid)
       ? File('${destination.path}${Platform.pathSeparator}$gid.clear-part')
       : null;
-  const shell = MethodChannel('clear_download/explorer');
   for (final file in [output, partial]) {
     if (file == null || !await file.exists()) continue;
     try {
-      if (await shell.invokeMethod<bool>('select', file.absolute.path) ==
-          true) {
-        return;
-      }
+      if (await _selectInExplorer(file)) return;
     } on MissingPluginException {
       break;
     }
   }
-  final folder = folderForTask(
-    downloadDirectory: downloadDirectory,
-    outputPath: outputPath,
+  await openDownloadDirectory(
+    folderForTask(downloadDirectory: downloadDirectory, outputPath: outputPath),
   );
+}
+
+Future<void> openDownloadDirectory(Directory folder) async {
   if (!await folder.exists()) {
     throw FileSystemException('目录尚未创建', folder.path);
   }
-  await Process.start('explorer.exe', [
+  if (Platform.isWindows) {
+    final path = folder.absolute.path.replaceAll('/', r'\');
+    try {
+      if (await _explorer.invokeMethod<bool>('openDirectory', path) == true) {
+        return;
+      }
+    } on MissingPluginException {
+      // The legacy runner opens the normalized path in Explorer directly.
+    } on PlatformException {
+      throw FileSystemException('无法打开目录', path);
+    }
+    await Process.start('explorer.exe', [
+      path,
+    ], mode: ProcessStartMode.detached);
+    return;
+  }
+  final opener = Platform.isMacOS ? '/usr/bin/open' : 'xdg-open';
+  await Process.start(opener, [
     folder.absolute.path,
   ], mode: ProcessStartMode.detached);
 }

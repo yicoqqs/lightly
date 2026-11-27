@@ -2,15 +2,17 @@
 AppId={{08B4C1C3-493A-4368-9406-14562447D2D7}
 AppName=轻
 AppVersion=0.4.3
-DefaultDirName={localappdata}\Programs\ClearDownload
+DefaultDirName={localappdata}\Programs\lightly
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
+ChangesAssociations=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist
-OutputBaseFilename=lightly-0.4.3-Setup-x64
+OutputBaseFilename=lightly-Setup-x64
+VersionInfoProductName=lightly
 SetupIconFile=..\windows\runner\resources\app_icon.ico
-UninstallDisplayIcon={app}\clear_download.dll
+UninstallDisplayIcon={app}\lightly.dll
 Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
@@ -19,18 +21,108 @@ AppMutex=Local\ClearDownload_7D531805_8E7B_4D22_91B3_AFE779EF8CE0
 [Languages]
 Name: "zh"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
+[CustomMessages]
+AppName=轻
+PlayWithLightly=用轻播放
+
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; Flags: unchecked
 
 [Files]
 #ifndef StageName
-  #define StageName "clear-download-0.4.3-cef-windows"
+  #define StageName "lightly-0.4.3-cef-windows"
 #endif
 Source: "..\dist\{#StageName}\*"; DestDir: "{app}"; Excludes: "observe-thunder-connections.ps1,gopeed.exe,Gopeed-SOURCE.txt,Gopeed-LICENSE.txt"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{userprograms}\轻"; Filename: "{app}\clear_download.exe"; WorkingDir: "{app}"; IconFilename: "{app}\clear_download.dll"
-Name: "{userdesktop}\轻"; Filename: "{app}\clear_download.exe"; WorkingDir: "{app}"; IconFilename: "{app}\clear_download.dll"; Tasks: desktopicon
+Name: "{userprograms}\轻"; Filename: "{app}\lightly.exe"; WorkingDir: "{app}"; IconFilename: "{app}\lightly.dll"
+Name: "{userdesktop}\轻"; Filename: "{app}\lightly.exe"; WorkingDir: "{app}"; IconFilename: "{app}\lightly.dll"; Tasks: desktopicon
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "{cm:AppName}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe\DefaultIcon"; ValueType: string; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe\shell\open\command"; ValueType: string; ValueData: """{app}\lightly.exe"" --open-video ""%1"""
+Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe\SupportedTypes"; ValueType: string; ValueName: ".mp4"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe\SupportedTypes"; ValueType: string; ValueName: ".mkv"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe\SupportedTypes"; ValueType: string; ValueName: ".mov"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe\SupportedTypes"; ValueType: string; ValueName: ".avi"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe\SupportedTypes"; ValueType: string; ValueName: ".webm"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe\SupportedTypes"; ValueType: string; ValueName: ".m4v"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe\SupportedTypes"; ValueType: string; ValueName: ".wmv"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe\SupportedTypes"; ValueType: string; ValueName: ".flv"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe\SupportedTypes"; ValueType: string; ValueName: ".mpg"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe\SupportedTypes"; ValueType: string; ValueName: ".mpeg"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe\SupportedTypes"; ValueType: string; ValueName: ".ts"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe\SupportedTypes"; ValueType: string; ValueName: ".m2ts"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe\SupportedTypes"; ValueType: string; ValueName: ".3gp"; ValueData: ""
+
+Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe\SupportedTypes"; ValueType: string; ValueName: ".asf"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe\SupportedTypes"; ValueType: string; ValueName: ".rm"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe\SupportedTypes"; ValueType: string; ValueName: ".rmvb"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mp4\shell\ClearDownload.Play"; ValueType: string; ValueData: "{cm:PlayWithLightly}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mp4\shell\ClearDownload.Play"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mp4\shell\ClearDownload.Play"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mp4\shell\ClearDownload.Play\command"; ValueType: string; ValueData: """{app}\lightly.exe"" --open-video ""%1"""
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mkv\shell\ClearDownload.Play"; ValueType: string; ValueData: "{cm:PlayWithLightly}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mkv\shell\ClearDownload.Play"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mkv\shell\ClearDownload.Play"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mkv\shell\ClearDownload.Play\command"; ValueType: string; ValueData: """{app}\lightly.exe"" --open-video ""%1"""
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mov\shell\ClearDownload.Play"; ValueType: string; ValueData: "{cm:PlayWithLightly}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mov\shell\ClearDownload.Play"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mov\shell\ClearDownload.Play"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mov\shell\ClearDownload.Play\command"; ValueType: string; ValueData: """{app}\lightly.exe"" --open-video ""%1"""
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.avi\shell\ClearDownload.Play"; ValueType: string; ValueData: "{cm:PlayWithLightly}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.avi\shell\ClearDownload.Play"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.avi\shell\ClearDownload.Play"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.avi\shell\ClearDownload.Play\command"; ValueType: string; ValueData: """{app}\lightly.exe"" --open-video ""%1"""
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.webm\shell\ClearDownload.Play"; ValueType: string; ValueData: "{cm:PlayWithLightly}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.webm\shell\ClearDownload.Play"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.webm\shell\ClearDownload.Play"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.webm\shell\ClearDownload.Play\command"; ValueType: string; ValueData: """{app}\lightly.exe"" --open-video ""%1"""
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.m4v\shell\ClearDownload.Play"; ValueType: string; ValueData: "{cm:PlayWithLightly}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.m4v\shell\ClearDownload.Play"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.m4v\shell\ClearDownload.Play"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.m4v\shell\ClearDownload.Play\command"; ValueType: string; ValueData: """{app}\lightly.exe"" --open-video ""%1"""
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.wmv\shell\ClearDownload.Play"; ValueType: string; ValueData: "{cm:PlayWithLightly}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.wmv\shell\ClearDownload.Play"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.wmv\shell\ClearDownload.Play"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.wmv\shell\ClearDownload.Play\command"; ValueType: string; ValueData: """{app}\lightly.exe"" --open-video ""%1"""
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.flv\shell\ClearDownload.Play"; ValueType: string; ValueData: "{cm:PlayWithLightly}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.flv\shell\ClearDownload.Play"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.flv\shell\ClearDownload.Play"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.flv\shell\ClearDownload.Play\command"; ValueType: string; ValueData: """{app}\lightly.exe"" --open-video ""%1"""
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mpg\shell\ClearDownload.Play"; ValueType: string; ValueData: "{cm:PlayWithLightly}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mpg\shell\ClearDownload.Play"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mpg\shell\ClearDownload.Play"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mpg\shell\ClearDownload.Play\command"; ValueType: string; ValueData: """{app}\lightly.exe"" --open-video ""%1"""
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mpeg\shell\ClearDownload.Play"; ValueType: string; ValueData: "{cm:PlayWithLightly}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mpeg\shell\ClearDownload.Play"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mpeg\shell\ClearDownload.Play"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mpeg\shell\ClearDownload.Play\command"; ValueType: string; ValueData: """{app}\lightly.exe"" --open-video ""%1"""
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.ts\shell\ClearDownload.Play"; ValueType: string; ValueData: "{cm:PlayWithLightly}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.ts\shell\ClearDownload.Play"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.ts\shell\ClearDownload.Play"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.ts\shell\ClearDownload.Play\command"; ValueType: string; ValueData: """{app}\lightly.exe"" --open-video ""%1"""
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.m2ts\shell\ClearDownload.Play"; ValueType: string; ValueData: "{cm:PlayWithLightly}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.m2ts\shell\ClearDownload.Play"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.m2ts\shell\ClearDownload.Play"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.m2ts\shell\ClearDownload.Play\command"; ValueType: string; ValueData: """{app}\lightly.exe"" --open-video ""%1"""
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.3gp\shell\ClearDownload.Play"; ValueType: string; ValueData: "{cm:PlayWithLightly}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.3gp\shell\ClearDownload.Play"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.3gp\shell\ClearDownload.Play"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.3gp\shell\ClearDownload.Play\command"; ValueType: string; ValueData: """{app}\lightly.exe"" --open-video ""%1"""
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.asf\shell\ClearDownload.Play"; ValueType: string; ValueData: "{cm:PlayWithLightly}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.asf\shell\ClearDownload.Play"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.asf\shell\ClearDownload.Play"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.asf\shell\ClearDownload.Play\command"; ValueType: string; ValueData: """{app}\lightly.exe"" --open-video ""%1"""
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.rm\shell\ClearDownload.Play"; ValueType: string; ValueData: "{cm:PlayWithLightly}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.rm\shell\ClearDownload.Play"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.rm\shell\ClearDownload.Play"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.rm\shell\ClearDownload.Play\command"; ValueType: string; ValueData: """{app}\lightly.exe"" --open-video ""%1"""
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.rmvb\shell\ClearDownload.Play"; ValueType: string; ValueData: "{cm:PlayWithLightly}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.rmvb\shell\ClearDownload.Play"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.rmvb\shell\ClearDownload.Play"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.rmvb\shell\ClearDownload.Play\command"; ValueType: string; ValueData: """{app}\lightly.exe"" --open-video ""%1"""
 
 [InstallDelete]
 Type: filesandordirs; Name: "{app}\webview2-runtime"
@@ -41,6 +133,27 @@ Type: files; Name: "{app}\Gopeed-LICENSE.txt"
 [Code]
 var
   RemoveUserData: Boolean;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  LegacyApplication: String;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    { Keep existing file associations pointing at the renamed executable. }
+    LegacyApplication := 'Software\Classes\Applications\clear_download.exe';
+    if RegKeyExists(HKCU, LegacyApplication) then
+    begin
+      RegWriteStringValue(HKCU, LegacyApplication + '\shell\open\command', '',
+        '"' + ExpandConstant('{app}\lightly.exe') + '" --open-video "%1"');
+      RegWriteStringValue(HKCU, LegacyApplication + '\DefaultIcon', '',
+        ExpandConstant('{app}\lightly.dll') + ',0');
+    end;
+    DeleteFile(ExpandConstant('{app}\clear_download.exe'));
+    DeleteFile(ExpandConstant('{app}\clear_download.dll'));
+    DeleteFile(ExpandConstant('{app}\clear_download_cleanup.exe'));
+  end;
+end;
 
 function InitializeUninstall: Boolean;
 var
@@ -99,7 +212,7 @@ var
 begin
   if (CurUninstallStep = usUninstall) and RemoveUserData then
   begin
-    if not Exec(ExpandConstant('{app}\clear_download_cleanup.exe'), '--purge-user-data',
+    if not Exec(ExpandConstant('{app}\lightly_cleanup.exe'), '--purge-user-data',
       ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) then
       RaiseException('无法启动本机数据清理工具，卸载已停止。请重新安装此版本后重试。');
     if ExitCode = 3 then

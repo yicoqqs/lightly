@@ -196,6 +196,7 @@ class BilibiliClient {
     BilibiliVideo video,
     BilibiliPart part, {
     int? quality,
+    bool progressiveOnly = false,
   }) async {
     final query = {
       'bvid': video.id,
@@ -203,7 +204,7 @@ class BilibiliClient {
       'qn': '${quality ?? (cookie.isEmpty ? 80 : 127)}',
       'fnver': '0',
     };
-    if (cookie.isNotEmpty) {
+    if (cookie.isNotEmpty && !progressiveOnly) {
       final data = await _api('/x/player/playurl', {
         ...query,
         'fnval': '4048',

@@ -2,16 +2,18 @@ enum CloudPlatform {
   quark('夸克网盘'),
   uc('UC 网盘'),
   xunlei('迅雷网盘'),
-  baidu('百度网盘'),
   c139('139 网盘'),
   pan123('123 云盘'),
   pan115('115 网盘'),
-  guangya('光鸭云盘'),
   ilanzou('蓝奏云优享版'),
   lanzou('蓝奏云');
 
   const CloudPlatform(this.label);
   final String label;
+
+  bool get hasNativeSharePreview =>
+      this == uc || this == lanzou;
+  bool get hasDirectSharePreview => this == quark || hasNativeSharePreview;
 }
 
 class CloudShare {
@@ -29,8 +31,13 @@ class CloudShare {
   static final _textCode = RegExp(
     r'(?:提取码|访问码|密码)\s*[:：]?\s*([a-zA-Z0-9]{4,8})\b',
   );
+  static final _downloadSource = RegExp(
+    r'''https?://[^\s，。；）<>"']+|(?:magnet|ed2k):''',
+    caseSensitive: false,
+  );
   static final _simpleId = RegExp(r'^[a-zA-Z0-9]+$');
   static final _shareId = RegExp(r'^[a-zA-Z0-9_-]+$');
+  static final _xunleiCode = RegExp(r'^[a-zA-Z0-9]+$');
   static final _pan123Key = RegExp(r'^[a-zA-Z0-9]+-[a-zA-Z0-9]+$');
   static final _pan115Code = RegExp(r'^sw[a-zA-Z0-9]+$', caseSensitive: false);
   static final _pan115Command = RegExp(
@@ -66,6 +73,19 @@ class CloudShare {
     return null;
   }
 
+  // 迅雷的复制内容可能把链接、提取码和使用说明分到多行。
+  static CloudShare? singleXunleiPaste(String text) {
+    if (_downloadSource.allMatches(text).take(2).length != 1) return null;
+    final share = parse(text);
+    return share?.platform == CloudPlatform.xunlei ? share : null;
+  }
+
+  static CloudShare? singlePreviewPaste(String text) {
+    if (_downloadSource.allMatches(text).take(2).length != 1) return null;
+    final share = parse(text);
+    return share?.platform.hasDirectSharePreview == true ? share : null;
+  }
+
   static CloudShare? _parseUri(Uri uri, String? textCode) {
     final host = uri.host.toLowerCase();
     final bareHost = host.startsWith('www.') ? host.substring(4) : host;
@@ -82,11 +102,13 @@ class CloudShare {
       case 'drive.uc.cn':
         return share(CloudPlatform.uc, _simpleId, id);
       case 'pan.xunlei.com':
-        return share(CloudPlatform.xunlei, _shareId, id);
-      case 'pan.baidu.com':
-        return id.startsWith('1')
-            ? share(CloudPlatform.baidu, _shareId, id.substring(1))
-            : null;
+        if (!_shareId.hasMatch(id) || uri.hasPort) return null;
+        final passcode = [query['pass_code'], query['pwd'], textCode]
+            .whereType<String>()
+            .map((value) => value.trim())
+            .where(_xunleiCode.hasMatch)
+            .firstOrNull;
+        return CloudShare(CloudPlatform.xunlei, uri, id, passcode);
       case 'yun.139.com':
         if (!uri.path.startsWith('/shareweb/')) return null;
         final matched = _c139Id.firstMatch('${uri.path}/${uri.fragment}');
@@ -116,9 +138,6 @@ class CloudShare {
       return command == null
           ? null
           : CloudShare(CloudPlatform.pan115, uri, command[1]!, command[2]);
-    }
-    if (bareHost == 'guangyapan.com') {
-      return share(CloudPlatform.guangya, _shareId, id);
     }
     final isPremium = _ilanzouHost.hasMatch(host);
     if (isPremium || _lanzouHost.hasMatch(host)) {

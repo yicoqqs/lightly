@@ -95,7 +95,7 @@ const wchar_t* WindowClassRegistrar::GetWindowClass() {
     window_class.cbClsExtra = 0;
     window_class.cbWndExtra = 0;
     window_class.hInstance = GetModuleHandle(nullptr);
-    window_class.hIcon = LoadIcon(GetModuleHandleW(L"clear_download.dll"),
+    window_class.hIcon = LoadIcon(GetModuleHandleW(L"lightly.dll"),
                                   MAKEINTRESOURCE(IDI_APP_ICON));
     window_class.hbrBackground = 0;
     window_class.lpszMenuName = nullptr;
@@ -144,7 +144,7 @@ bool Win32Window::Create(const std::wstring& title,
     return false;
   }
 
-  const HMODULE icon_module = GetModuleHandleW(L"clear_download.dll");
+  const HMODULE icon_module = GetModuleHandleW(L"lightly.dll");
   const auto set_icon = [&](WPARAM kind, int width, int height) {
     const auto icon = LoadImageW(icon_module, MAKEINTRESOURCEW(IDI_APP_ICON),
                                  IMAGE_ICON, GetSystemMetricsForDpi(width, dpi),

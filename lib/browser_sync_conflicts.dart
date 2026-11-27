@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'browser_sync_merge.dart';
 import 'browser_sync_state.dart';
+import 'quark_session_sync.dart';
 
 class SyncConflictOption {
   const SyncConflictOption({
@@ -145,6 +146,7 @@ class SyncConflictReview {
   }
 
   static String _title(List<String> path) {
+    if (path.first == quarkSessionSyncKey) return '网盘登录会话';
     if (path.first.startsWith('login:')) return '登录账号';
     if (path.first == 'file:bookmarks-bar.json') return '设置 · 显示书签栏';
     if (path.first == 'file:bookmarks.json') {
@@ -160,6 +162,7 @@ class SyncConflictReview {
   }
 
   static String _subtitle(List<String> path) {
+    if (path.first == quarkSessionSyncKey) return '夸克网盘';
     if (path.first.startsWith('login:')) {
       final account = jsonDecode(path.first.substring(6)) as List;
       return '${_safe(account[0])} · ${account[1] == '' ? '未填写用户名' : _safe(account[1])}';
@@ -172,6 +175,13 @@ class SyncConflictReview {
 
   static String _summary(List<String> path, Map value) {
     if (value['deleted'] == true) return '已删除';
+    if (path.first == quarkSessionSyncKey) {
+      final account = value['value'];
+      final nickname = account is Map ? account['nickname'] : null;
+      return nickname is String
+          ? '${_safe(nickname)}（会话内容已隐藏）'
+          : '已保存的会话（内容已隐藏）';
+    }
     if (path.first.startsWith('login:') ||
         RegExp(
           r'password|token|secret|key',
