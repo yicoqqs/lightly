@@ -10,6 +10,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+Map<String, Object> _navigationArgs(int id, String url, {String? source}) => {
+  'id': id,
+  'url': url,
+  if (Platform.isMacOS) 'private': false,
+  if (source != null) 'source': source,
+};
+
 void main() {
   const channel = MethodChannel('clear_download/browser');
   const url = 'https://example.com/bookmark';
@@ -1398,7 +1405,7 @@ void main() {
     await tester.tap(find.text('克隆标签页'));
     await tester.pumpAndSettle();
     expect(tabs, findsNWidgets(2));
-    expect(navigation.last, {'id': 1, 'url': url});
+    expect(navigation.last, _navigationArgs(1, url));
 
     await tester.tap(find.byTooltip('新建标签页'));
     await tester.pumpAndSettle();
@@ -1490,7 +1497,7 @@ void main() {
     await openTabMenu(find.byKey(const ValueKey(1)));
     await tester.tap(find.text('恢复刚关闭的标签页'));
     await tester.pumpAndSettle();
-    expect(navigation.last, {'id': 2, 'url': url});
+    expect(navigation.last, _navigationArgs(2, url));
 
     await tester.tap(
       find.descendant(
@@ -1506,7 +1513,7 @@ void main() {
       (_) {},
     );
     await tester.pumpAndSettle();
-    expect(navigation.last, {'id': 3, 'url': url});
+    expect(navigation.last, _navigationArgs(3, url));
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -1535,7 +1542,7 @@ void main() {
 
     expect(
       calls.where((call) => call.method == 'navigate').single.arguments,
-      {'id': 1, 'url': sourceUrl},
+      _navigationArgs(1, sourceUrl),
     );
     expect(calls.where((call) => call.method == 'close'), isEmpty);
     await tester.pumpWidget(const SizedBox.shrink());
@@ -1557,11 +1564,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         calls.where((call) => call.method == 'navigate').single.arguments,
-        {
-          'id': background ? 2 : 1,
-          'url': target,
-          if (background) 'source': 'link_background',
-        },
+        _navigationArgs(
+          background ? 2 : 1,
+          target,
+          source: background ? 'link_background' : null,
+        ),
       );
       expect(
         calls.where((call) => call.method == 'select'),
@@ -2024,9 +2031,7 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       }
       await tester.pumpAndSettle();
-      expect(navigation, [
-        {'id': 0, 'url': url},
-      ]);
+      expect(navigation, [_navigationArgs(0, url)]);
       await tester.pumpWidget(const SizedBox.shrink());
     });
   }

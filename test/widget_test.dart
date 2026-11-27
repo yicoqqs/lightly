@@ -170,7 +170,7 @@ void main() {
         .instance
         .defaultBinaryMessenger;
     final channel = MethodChannel(
-      Platform.isWindows
+      Platform.isWindows || Platform.isMacOS
           ? 'clear_download/explorer'
           : 'clear_download/android_downloads',
     );
