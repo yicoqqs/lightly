@@ -10,7 +10,7 @@ func httpURL(_ text: String?) -> URL? {
 }
 
 @MainActor
-final class MacBrowser: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+final class MacBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
   @MainActor
   private final class Tab {
     let web: WKWebView
@@ -38,7 +38,6 @@ final class MacBrowser: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
   private var coversPage = false
   private var menuVisible = false
   private var startupReported = false
-  private var closingWindow = false
   private var resizeObserver: NSObjectProtocol?
 
   init(window: NSWindow, host: NSView, messenger: FlutterBinaryMessenger) {
@@ -46,7 +45,6 @@ final class MacBrowser: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     self.host = host
     channel = FlutterMethodChannel(name: "clear_download/browser", binaryMessenger: messenger)
     super.init()
-    window.delegate = self
     channel.setMethodCallHandler { [weak self] call, result in
       self?.handle(call, result: result)
     }
@@ -64,13 +62,10 @@ final class MacBrowser: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     if let observer = resizeObserver { NotificationCenter.default.removeObserver(observer) }
   }
 
-  func windowShouldClose(_ sender: NSWindow) -> Bool {
-    guard !closingWindow else { return false }
-    closingWindow = true
-    channel.invokeMethod("prepareWindowClose", arguments: nil) { [weak sender] _ in
-      DispatchQueue.main.async { sender?.close() }
+  func prepareForWindowClose(_ completion: @escaping () -> Void) {
+    channel.invokeMethod("prepareWindowClose", arguments: nil) { _ in
+      DispatchQueue.main.async { completion() }
     }
-    return false
   }
 
   private func store(_ id: Int) -> WKWebsiteDataStore {

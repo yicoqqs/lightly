@@ -4,6 +4,7 @@ import FlutterMacOS
 class MainFlutterWindow: NSWindow {
   private var browser: MacBrowser?
   private var services: MacServices?
+  private var closingWindow = false
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -17,5 +18,24 @@ class MainFlutterWindow: NSWindow {
     services = MacServices(window: self, messenger: messenger)
 
     super.awakeFromNib()
+    standardWindowButton(.closeButton)?.target = self
+    standardWindowButton(.closeButton)?.action = #selector(performClose(_:))
+  }
+
+  override func performClose(_ sender: Any?) {
+    guard let browser = browser else {
+      super.performClose(sender)
+      return
+    }
+    guard !closingWindow else { return }
+    closingWindow = true
+    browser.prepareForWindowClose { [weak self] in
+      self?.finishClosingWindow()
+    }
+  }
+
+  private func finishClosingWindow() {
+    closingWindow = false
+    super.performClose(nil)
   }
 }
