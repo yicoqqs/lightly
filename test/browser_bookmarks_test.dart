@@ -45,6 +45,13 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    expect(
+      find.byTooltip('搜索所有标签页 (Ctrl+Shift+A)'),
+      findsOneWidget,
+    );
+    for (final label in ['最小化', '最大化', '关闭窗口']) {
+      expect(find.byTooltip(label), Platform.isMacOS ? findsNothing : findsOneWidget);
+    }
     expect(find.byIcon(Icons.star_border), findsOneWidget);
     final menu = find.byTooltip('浏览器菜单');
     expect(tester.getRect(menu).right, greaterThan(450));
@@ -1375,10 +1382,12 @@ void main() {
       bounds.bottom.round(),
     ]);
 
-    await tester.tap(find.byTooltip('关闭窗口'));
-    await tester.pumpAndSettle();
-    expect(calls.where((call) => call.method == 'exit'), hasLength(1));
-    expect(find.text('浏览历史'), findsNothing);
+    if (!Platform.isMacOS) {
+      await tester.tap(find.byTooltip('关闭窗口'));
+      await tester.pumpAndSettle();
+      expect(calls.where((call) => call.method == 'exit'), hasLength(1));
+      expect(find.text('浏览历史'), findsNothing);
+    }
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -1774,10 +1783,12 @@ void main() {
     await tester.tap(find.widgetWithText(TextButton, '测试目录'));
     await tester.pumpAndSettle();
     expect(find.text('目录书签'), findsOneWidget);
-    await tester.tap(find.byTooltip('关闭窗口'));
-    await tester.pumpAndSettle();
-    expect(find.text('目录书签'), findsNothing);
-    expect(calls.where((call) => call.method == 'exit'), hasLength(1));
+    if (!Platform.isMacOS) {
+      await tester.tap(find.byTooltip('关闭窗口'));
+      await tester.pumpAndSettle();
+      expect(find.text('目录书签'), findsNothing);
+      expect(calls.where((call) => call.method == 'exit'), hasLength(1));
+    }
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

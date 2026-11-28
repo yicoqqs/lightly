@@ -10,7 +10,7 @@ func httpURL(_ text: String?) -> URL? {
 }
 
 @MainActor
-final class MacBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+final class MacBrowser: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
   @MainActor
   private final class Tab {
     let web: WKWebView
@@ -38,6 +38,7 @@ final class MacBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownload
   private var coversPage = false
   private var menuVisible = false
   private var startupReported = false
+  private var closingWindow = false
   private var resizeObserver: NSObjectProtocol?
 
   init(window: NSWindow, host: NSView, messenger: FlutterBinaryMessenger) {
@@ -45,6 +46,7 @@ final class MacBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownload
     self.host = host
     channel = FlutterMethodChannel(name: "clear_download/browser", binaryMessenger: messenger)
     super.init()
+    window.delegate = self
     channel.setMethodCallHandler { [weak self] call, result in
       self?.handle(call, result: result)
     }
@@ -60,6 +62,15 @@ final class MacBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownload
 
   deinit {
     if let observer = resizeObserver { NotificationCenter.default.removeObserver(observer) }
+  }
+
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    guard !closingWindow else { return false }
+    closingWindow = true
+    channel.invokeMethod("prepareWindowClose", arguments: nil) { [weak sender] _ in
+      DispatchQueue.main.async { sender?.close() }
+    }
+    return false
   }
 
   private func store(_ id: Int) -> WKWebsiteDataStore {
@@ -190,9 +201,7 @@ final class MacBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownload
         window?.performDrag(with: event)
       }
     case "exit":
-      channel.invokeMethod("prepareWindowClose", arguments: nil) { [weak self] _ in
-        self?.window?.performClose(nil)
-      }
+      window?.performClose(nil)
     case "newWindow":
       let configuration = NSWorkspace.OpenConfiguration()
       configuration.createsNewApplicationInstance = true
