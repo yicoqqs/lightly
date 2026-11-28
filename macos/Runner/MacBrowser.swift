@@ -192,9 +192,7 @@ final class MacBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownload
     case "minimize": window?.miniaturize(nil)
     case "maximize": window?.zoom(nil)
     case "dragWindow":
-      if let event = NSApp.currentEvent, event.type == .leftMouseDown {
-        window?.performDrag(with: event)
-      }
+      (window as? MainFlutterWindow)?.beginBrowserWindowDrag()
     case "exit":
       window?.performClose(nil)
     case "newWindow":

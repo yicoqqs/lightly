@@ -8206,7 +8206,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                 Container(
                 height: 42,
                 color: const Color(0xfff2ecfa),
-                padding: const EdgeInsets.fromLTRB(8, 5, 0, 5),
+                // AppKit draws the native window buttons over this row on Mac.
+                padding: Platform.isMacOS
+                    ? const EdgeInsets.fromLTRB(80, 1, 0, 9)
+                    : const EdgeInsets.fromLTRB(8, 5, 0, 5),
                 child: Row(
                   children: [
                     Expanded(

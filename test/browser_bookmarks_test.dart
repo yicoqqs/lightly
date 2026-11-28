@@ -45,12 +45,21 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(
-      find.byTooltip('搜索所有标签页 (Ctrl+Shift+A)'),
-      findsOneWidget,
-    );
+    final tabSearch = find.byTooltip('搜索所有标签页 (Ctrl+Shift+A)');
+    expect(tabSearch, findsOneWidget);
+    if (Platform.isMacOS) {
+      final tab = tester.getRect(find.text('新标签页'));
+      final newTab = tester.getRect(find.byTooltip('新建标签页'));
+      expect(tab.left, greaterThanOrEqualTo(80));
+      expect(tab.right, lessThan(newTab.left));
+      expect(tester.getCenter(tabSearch).dy, closeTo(newTab.center.dy, 1));
+      expect(newTab.center.dy, lessThan(21));
+    }
     for (final label in ['最小化', '最大化', '关闭窗口']) {
-      expect(find.byTooltip(label), Platform.isMacOS ? findsNothing : findsOneWidget);
+      expect(
+        find.byTooltip(label),
+        Platform.isMacOS ? findsNothing : findsOneWidget,
+      );
     }
     expect(find.byIcon(Icons.star_border), findsOneWidget);
     final menu = find.byTooltip('浏览器菜单');
