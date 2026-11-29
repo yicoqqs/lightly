@@ -43,6 +43,7 @@ for specification in "${LIGHTLY_MACOS_FFMPEG:-}:ffmpeg" "${LIGHTLY_MACOS_YTDLP:-
     codesign --force --sign - "$bin/$name"
   fi
 done
+/usr/bin/plutil -replace FLTEnableImpeller -bool false "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 

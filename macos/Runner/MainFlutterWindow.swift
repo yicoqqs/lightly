@@ -57,7 +57,8 @@ class MainFlutterWindow: NSWindow {
   }
 
   private func finishClosingWindow() {
+    // performClose replays the standard close button, which already calls this window's override.
+    close()
     closingWindow = false
-    super.performClose(nil)
   }
 }
