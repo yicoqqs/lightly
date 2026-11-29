@@ -146,6 +146,9 @@ final class MacBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownload
     case "close":
       tab?.web.stopLoading()
       tabs.removeValue(forKey: id)?.web.removeFromSuperview()
+    case "showBookmarksBar", "hideBookmarksBar":
+      // Flutter lays out the bar, then reports the new WebKit bounds via setPageBounds.
+      break
     case "setPageBounds":
       top = (args["top"] as? NSNumber).map { CGFloat(truncating: $0) }
       layout()
