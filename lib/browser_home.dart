@@ -451,6 +451,7 @@ class _BrowserHomeState extends State<BrowserHome> {
   bool _saveBookmark(
     String? url,
     String? title, {
+    String? replacementUrl,
     String? folder,
     String? newFolder,
     String? oldFolder,
@@ -465,7 +466,7 @@ class _BrowserHomeState extends State<BrowserHome> {
     try {
       return _withBookmarkWriteLock(() {
         var bookmarkKey = url;
-        final next = _readBookmarks();
+        var next = _readBookmarks();
         if (bookmarkKey != null &&
             skipExistingInFolder &&
             next.keys.any(
@@ -488,6 +489,7 @@ class _BrowserHomeState extends State<BrowserHome> {
           ).showSnackBar(const SnackBar(content: Text('此书签已删除，请重新收藏')));
           return false;
         }
+        final originalKey = bookmarkKey;
         final sort = sortByName ?? _sortBookmarksByName;
         final folders = {..._bookmarkFolders, if (newFolder != null) newFolder};
         final locations = {..._bookmarkLocations};
@@ -536,6 +538,23 @@ class _BrowserHomeState extends State<BrowserHome> {
             next.remove(bookmarkKey);
             locations.remove(bookmarkKey);
           } else {
+            if (replacementUrl != null &&
+                replacementUrl != _bookmarkUrl(bookmarkKey)) {
+              final oldKey = bookmarkKey;
+              final newKey = _newBookmarkKey(replacementUrl);
+              next = next.map(
+                (key, currentTitle) => MapEntry(
+                  key == oldKey ? newKey : key,
+                  currentTitle,
+                ),
+              );
+              final location = locations.remove(oldKey);
+              if (location != null) locations[newKey] = location;
+              order.updateAll((_, rows) => [
+                for (final row in rows) row == 'url:$oldKey' ? 'url:$newKey' : row,
+              ]);
+              bookmarkKey = newKey;
+            }
             if (!keepCurrentTitle) next[bookmarkKey] = title;
             if (folder != null) {
               locations[bookmarkKey] = folders.contains(folder)
@@ -569,6 +588,23 @@ class _BrowserHomeState extends State<BrowserHome> {
           _bookmarkIcons = icons;
           _sortBookmarksByName = sort;
           _openBookmarksInNewTab = openInNewTab ?? _openBookmarksInNewTab;
+          if (originalKey != bookmarkKey) {
+            final oldRow = (url: originalKey, folder: null);
+            final newRow = (url: bookmarkKey, folder: null);
+            if (_selectedBookmarkRow == oldRow) _selectedBookmarkRow = newRow;
+            if (_selectedBookmarkRows.remove(oldRow)) {
+              _selectedBookmarkRows.add(newRow);
+            }
+            if (_bookmarkToReveal == originalKey) _bookmarkToReveal = bookmarkKey;
+            if (_bookmarkClipboard case final clipboard?) {
+              _bookmarkClipboard = (
+                rows: [
+                  for (final row in clipboard.rows) row == oldRow ? newRow : row,
+                ],
+                cut: clipboard.cut,
+              );
+            }
+          }
           if (oldFolder != null &&
               _inBookmarkFolder(_selectedBookmarkFolder, oldFolder)) {
             _selectedBookmarkFolder = newFolder == null
@@ -802,7 +838,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       if (!_saveBookmark(url, title)) return;
     }
     final originalName = existing ?? title;
+    final originalAddress = _bookmarkUrl(url).trim();
     final originalFolder = _bookmarkLocations[url] ?? _defaultFolder;
+    final addressKey = GlobalKey<FormFieldState<String>>();
     var name = originalName;
     var folder = originalFolder;
     final children = <String, List<String>>{};
@@ -832,9 +870,13 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, refreshTree) {
           void submit() {
+            final addressField = addressKey.currentState;
+            if (addressField == null || !addressField.validate()) return;
+            final address = addressField.value?.trim() ?? '';
             if (_saveBookmark(
               url,
               name.trim().isEmpty ? title : name.trim(),
+              replacementUrl: address == originalAddress ? null : address,
               folder: folder == originalFolder ? null : folder,
               requireExisting: true,
               keepCurrentTitle: name.trim() == originalName.trim(),
@@ -946,7 +988,17 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
           }
 
           return AlertDialog(
-            title: Text(existing == null ? '已添加书签' : '编辑书签'),
+            title: Row(
+              children: [
+                Expanded(child: Text(existing == null ? '已添加书签' : '编辑书签')),
+                IconButton(
+                  tooltip: '关闭书签弹窗',
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.close, size: 20),
+                  onPressed: () => Navigator.pop(dialogContext),
+                ),
+              ],
+            ),
             constraints: const BoxConstraints.tightFor(width: 500),
             scrollable: true,
             content: Column(
@@ -959,6 +1011,25 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                   decoration: const InputDecoration(labelText: '名称'),
                   onFieldSubmitted: (_) => submit(),
                   onChanged: (value) => name = value,
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  key: addressKey,
+                  initialValue: originalAddress,
+                  keyboardType: TextInputType.url,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  decoration: const InputDecoration(labelText: '网址'),
+                  validator: (value) {
+                    final address = value?.trim() ?? '';
+                    if (address == originalAddress ||
+                        (!address.contains(_bookmarkCopySeparator) &&
+                            _pageOrigin(address) != null)) {
+                      return null;
+                    }
+                    return '请输入有效的 HTTP 或 HTTPS 网址';
+                  },
+                  onFieldSubmitted: (_) => submit(),
                 ),
                 const SizedBox(height: 12),
                 InputDecorator(
@@ -8206,7 +8277,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                 Container(
                 height: 42,
                 color: const Color(0xfff2ecfa),
-                padding: const EdgeInsets.fromLTRB(8, 5, 0, 5),
+                // AppKit draws the native window buttons over this row on Mac.
+                padding: Platform.isMacOS
+                    ? const EdgeInsets.fromLTRB(80, 1, 0, 9)
+                    : const EdgeInsets.fromLTRB(8, 5, 0, 5),
                 child: Row(
                   children: [
                     Expanded(
@@ -8354,14 +8428,16 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                         ),
                       ),
                     ),
-                    _captionButton('最小化', Icons.remove, 'minimize', size: 14),
-                    _captionButton(
-                      _maximized ? '还原窗口' : '最大化',
-                      _maximized ? Icons.filter_none : Icons.crop_square,
-                      'maximize',
-                      size: 12,
-                    ),
-                    _captionButton('关闭窗口', Icons.close, 'exit', size: 14),
+                    if (!Platform.isMacOS) ...[
+                      _captionButton('最小化', Icons.remove, 'minimize', size: 14),
+                      _captionButton(
+                        _maximized ? '还原窗口' : '最大化',
+                        _maximized ? Icons.filter_none : Icons.crop_square,
+                        'maximize',
+                        size: 12,
+                      ),
+                      _captionButton('关闭窗口', Icons.close, 'exit', size: 14),
+                    ],
                   ],
                 ),
               ),

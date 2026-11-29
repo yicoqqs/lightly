@@ -10,6 +10,7 @@ const quickTransferTicketLimit = 2500;
 const quickTransferChunk = 128 * 1024;
 const quickTransferEntryLimit = 5000;
 const quickTransferThumbnailRequest = 2;
+const quickTransferSelectionRequest = 3;
 const quickTransferThumbnailLimit = 64 * 1024;
 const _messageLimit = 8 * 1024 * 1024;
 final _sha256 = Sha256().toSync();
@@ -46,6 +47,30 @@ bool isQuickTransferPrivateAddress(InternetAddress address) {
   return bytes[0] == 10 ||
       (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) ||
       (bytes[0] == 192 && bytes[1] == 168);
+}
+
+bool isQuickTransferIpv6Address(InternetAddress address) {
+  if (address.type != InternetAddressType.IPv6 ||
+      address.address.contains('%')) {
+    return false;
+  }
+  final firstByte = address.rawAddress.first;
+  // Global unicast (2000::/3) and unique local (fc00::/7) need no zone ID.
+  return (firstByte & 0xe0) == 0x20 || (firstByte & 0xfe) == 0xfc;
+}
+
+bool isQuickTransferPublicIpv6Address(InternetAddress address) {
+  if (!isQuickTransferIpv6Address(address)) return false;
+  final prefix = ByteData.sublistView(address.rawAddress).getUint32(0);
+  if ((prefix & 0xe0000000) != 0x20000000) return false;
+
+  // Skip the IETF protocol, documentation, and 6to4 blocks. See
+  // https://www.iana.org/assignments/iana-ipv6-special-registry/
+  final ietfSpecial = (prefix & 0xfffffe00) == 0x20010000;
+  final documentation =
+      prefix == 0x20010db8 || (prefix & 0xfffff000) == 0x3fff0000;
+  final sixToFour = (prefix & 0xffff0000) == 0x20020000;
+  return !ietfSpecial && !documentation && !sixToFour;
 }
 
 class QuickTransferLink {
@@ -85,6 +110,7 @@ class QuickTransferOffer {
     this.requiresCode = false,
     this.queue = false,
     this.thumbnails = false,
+    this.selectFiles = false,
     this.deviceType,
   });
 
@@ -97,6 +123,7 @@ class QuickTransferOffer {
   final bool requiresCode;
   final bool queue;
   final bool thumbnails;
+  final bool selectFiles;
   final String? deviceType;
 
   static QuickTransferOffer? parse(Object? json, InternetAddress address) {
@@ -127,6 +154,7 @@ class QuickTransferOffer {
       requiresCode: json['requiresCode'] == true,
       queue: json['queue'] == true,
       thumbnails: json['thumbnails'] == true,
+      selectFiles: json['selectFiles'] == true,
       deviceType:
           deviceType is String &&
               (deviceType == 'desktop' || deviceType == 'mobile')
@@ -153,6 +181,10 @@ class QuickTransferOffer {
     if (key != null && (key is! String || !_idPattern.hasMatch(key))) {
       return null;
     }
+    if (offer.address.type == InternetAddressType.IPv6 &&
+        (key == null || !isQuickTransferIpv6Address(offer.address))) {
+      return null;
+    }
     return (offer: offer, crossSubnetKey: key as String?);
   }
 
@@ -165,6 +197,7 @@ class QuickTransferOffer {
     'requiresCode': requiresCode,
     'queue': queue,
     if (thumbnails) 'thumbnails': true,
+    if (selectFiles) 'selectFiles': true,
     if (deviceType != null) 'deviceType': deviceType!,
     if (ticket) 'host': address.address,
   };
@@ -198,6 +231,40 @@ int? quickTransferTotalBytes(Iterable<QuickTransferEntry> entries) {
     total += size;
   }
   return total;
+}
+
+List<int> quickTransferSelectionWithParents(
+  List<QuickTransferEntry> entries,
+  List<int> selected, {
+  bool windows = false,
+}) {
+  if (selected.isEmpty || selected.length > entries.length) {
+    throw const FormatException('选择的接收文件无效');
+  }
+  String key(Iterable<String> parts) {
+    final path = parts.join('/');
+    return windows ? path.toLowerCase() : path;
+  }
+
+  final byPath = {
+    for (final (index, entry) in entries.indexed) key(entry.path): index,
+  };
+  final included = <int>{};
+  for (final index in selected) {
+    if (index < 0 || index >= entries.length) {
+      throw const FormatException('选择的接收文件无效');
+    }
+    included.add(index);
+    final path = entries[index].path;
+    for (var depth = 1; depth < path.length; depth++) {
+      final parent = byPath[key(path.take(depth))];
+      if (parent == null || !entries[parent].directory) {
+        throw const FormatException('选择的接收文件无效');
+      }
+      included.add(parent);
+    }
+  }
+  return included.toList()..sort();
 }
 
 List<QuickTransferEntry> parseQuickTransferEntries(

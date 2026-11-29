@@ -23,9 +23,19 @@ final _sampleImage = base64Decode(
 );
 
 class _ReviewTransfer extends QuickTransferController {
-  _ReviewTransfer() : super(privateWindow: true);
+  _ReviewTransfer({this.supportsSelection = false})
+    : super(privateWindow: true);
 
   final requests = <String>{};
+  final bool supportsSelection;
+  String? submittedDestination;
+
+  @override
+  bool get canSelectIncoming =>
+      supportsSelection && stage == QuickTransferStage.review;
+
+  @override
+  void submit(String value) => submittedDestination = value;
 
   @override
   Future<Uint8List?> readIncomingThumbnail(QuickTransferEntry entry) async {
@@ -46,6 +56,51 @@ class _TicketTransfer extends QuickTransferController {
 }
 
 void main() {
+  test('partial transfers include parent directories in manifest order', () {
+    final entries = parseQuickTransferEntries([
+      entry(['文档'], folder: true),
+      entry(['文档', '保留.txt']),
+      entry(['文档', '排除.txt']),
+      entry(['文档', '子目录'], folder: true),
+      entry(['文档', '子目录', '也保留.txt']),
+      entry(['其他.txt']),
+    ], windows: true);
+    expect(quickTransferSelectionWithParents(entries, [4, 1]), [0, 1, 3, 4]);
+    expect(
+      () => quickTransferSelectionWithParents(entries, []),
+      throwsFormatException,
+    );
+    expect(
+      () => quickTransferSelectionWithParents(entries, [entries.length]),
+      throwsFormatException,
+    );
+  });
+
+  test(
+    'file selection capability is optional in Android-compatible invites',
+    () {
+      final offer = QuickTransferOffer(
+        address: InternetAddress('192.168.0.1'),
+        id: 'a' * 32,
+        name: 'Android',
+        port: 47655,
+        fingerprint: 'a' * 64,
+        selectFiles: true,
+      );
+      final data = offer.toJson(ticket: true);
+      expect(data['selectFiles'], isTrue);
+      expect(
+        QuickTransferOffer.parseTicket(jsonEncode(data))?.offer.selectFiles,
+        isTrue,
+      );
+      data.remove('selectFiles');
+      expect(
+        QuickTransferOffer.parseTicket(jsonEncode(data))?.offer.selectFiles,
+        isFalse,
+      );
+    },
+  );
+
   test('accepts Android folder manifests and rejects unsafe destinations', () {
     final directory = entry(['照片'], folder: true);
     final photo = entry(['照片', '家里.jpg']);
@@ -168,6 +223,65 @@ void main() {
     expect(QuickTransferOffer.parseTicket('invalid'), isNull);
   });
 
+  test('IPv6 sending uses ordinary public host addresses', () {
+    for (final host in ['2001:200::1', '2408:1234::1', '2a02:1234::1']) {
+      expect(isQuickTransferPublicIpv6Address(InternetAddress(host)), isTrue);
+    }
+    for (final host in [
+      '10.48.8.150',
+      '::1',
+      'fc00::1',
+      'fd12:3456::1',
+      'fe80::1',
+      'ff02::1',
+      '2001:2::1',
+      '2001:1ff::1',
+      '2001:db8::1',
+      '2002:c000:0201::1',
+      '3fff:0fff::1',
+    ]) {
+      expect(isQuickTransferPublicIpv6Address(InternetAddress(host)), isFalse);
+    }
+  });
+
+  test('IPv6 invitations require a key and a usable unscoped address', () {
+    final ticket = {
+      'protocol': QuickTransferOffer.protocol,
+      'id': '0' * 32,
+      'name': 'Mac',
+      'port': 32801,
+      'fingerprint': '1' * 64,
+      'crossSubnetKey': '2' * 32,
+    };
+    for (final host in ['2001:db8::14', 'fd12:3456::1']) {
+      final parsed = QuickTransferOffer.parseTicket(
+        jsonEncode({...ticket, 'host': host}),
+      );
+      expect(parsed?.offer.address, InternetAddress(host));
+      expect(parsed?.crossSubnetKey, '2' * 32);
+      expect(parsed?.offer.requiresCode, isFalse);
+    }
+    for (final host in [
+      '::1',
+      '::',
+      'fe80::1',
+      'fe80::1%en0',
+      'ff02::1',
+      '::ffff:10.1.2.3',
+    ]) {
+      expect(
+        QuickTransferOffer.parseTicket(jsonEncode({...ticket, 'host': host})),
+        isNull,
+      );
+    }
+    expect(
+      QuickTransferOffer.parseTicket(
+        jsonEncode({...ticket, 'host': '2001:db8::14', 'crossSubnetKey': null}),
+      ),
+      isNull,
+    );
+  });
+
   testWidgets('pasting an invitation uses the connection entry point', (
     tester,
   ) async {
@@ -204,6 +318,52 @@ void main() {
     await tester.pump();
     expect(transfer.submittedTicket, 'invitation');
     expect(fileClipboardReads, 0);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('IPv6 appears when an invitation is available and copies it', (
+    tester,
+  ) async {
+    const ipv4 = (ticket: 'ipv4-ticket', pixels: '1', width: 1);
+    const ipv6 = (ticket: 'ipv6-ticket', pixels: '1', width: 1);
+    final transfer = QuickTransferController(privateWindow: true)
+      ..visible = true
+      ..stage = QuickTransferStage.sharing
+      ..ipv4Invitation = ipv4;
+    addTearDown(transfer.dispose);
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final copied = <String>[];
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied.add(call.arguments['text'] as String);
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    Future<void> showInvitation() => tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: NoSplash.splashFactory),
+        home: Scaffold(
+          body: QuickTransferPanel(
+            controller: transfer,
+            readClipboardFiles: () async => [],
+          ),
+        ),
+      ),
+    );
+    await showInvitation();
+    expect(find.text('IPv6'), findsNothing);
+    await tester.tap(find.text('复制连接信息'));
+    await tester.pump();
+    transfer.ipv6Invitation = ipv6;
+    await showInvitation();
+    await tester.tap(find.text('IPv6'));
+    await tester.pump();
+    await tester.tap(find.text('复制连接信息'));
+    await tester.pump();
+    expect(copied, [ipv4.ticket, ipv6.ticket]);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -408,7 +568,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('incoming files switch between previews and a read-only list', (
+  testWidgets('older senders can still receive confirmation for all files', (
     tester,
   ) async {
     final transfer = _ReviewTransfer()
@@ -452,11 +612,76 @@ void main() {
     await tester.pump();
     expect(find.text('目录内.txt'), findsOneWidget);
     expect(find.text('保存位置'), findsOneWidget);
+    expect(find.byType(Checkbox), findsNothing);
+    expect(find.text('此发送端需要整批接收'), findsOneWidget);
     expect(find.text('接收文件'), findsNWidgets(2)); // Header and action.
     await tester.tap(find.byTooltip('切换到缩略图'));
     await tester.pumpAndSettle();
     expect(find.byType(Image), findsOneWidget);
   });
+
+  testWidgets(
+    'incoming files can be selected in either view before accepting',
+    (tester) async {
+      final transfer = _ReviewTransfer(supportsSelection: true)
+        ..visible = true
+        ..stage = QuickTransferStage.review
+        ..incoming = const [
+          QuickTransferEntry(['文档'], true, null),
+          QuickTransferEntry(['文档', '第一.txt'], false, 10),
+          QuickTransferEntry(['文档', '第二.txt'], false, 20),
+          QuickTransferEntry(['其他.txt'], false, 30),
+        ];
+      addTearDown(transfer.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(splashFactory: NoSplash.splashFactory),
+          home: Scaffold(
+            body: SizedBox(
+              width: 375,
+              child: QuickTransferPanel(
+                controller: transfer,
+                readClipboardFiles: () async => [],
+              ),
+            ),
+          ),
+        ),
+      );
+      final accept = find.ancestor(
+        of: find.text('接收文件'),
+        matching: find.byWidgetPredicate((widget) => widget is FilledButton),
+      );
+      expect(tester.widget<FilledButton>(accept).onPressed, isNull);
+      await tester.tap(find.text('全选'));
+      await tester.pump();
+      expect(transfer.incomingSelection, transfer.incoming.toSet());
+      await tester.tap(find.text('取消全选'));
+      await tester.pump();
+      expect(tester.widget<FilledButton>(accept).onPressed, isNull);
+
+      await tester.tap(find.byTooltip('选择 文档'));
+      await tester.pump();
+      expect(transfer.incomingSelection, transfer.incoming.take(3).toSet());
+      await tester.tap(find.byTooltip('切换到列表'));
+      await tester.pump();
+      await tester.tap(find.text('文档'));
+      await tester.pump();
+      await tester.tap(find.byTooltip('选择 文档/第一.txt'));
+      await tester.pump();
+      expect(transfer.incomingSelection, {
+        transfer.incoming[0],
+        transfer.incoming[2],
+      });
+      final folderCheckbox = find.descendant(
+        of: find.byTooltip('选择 文档'),
+        matching: find.byType(Checkbox),
+      );
+      expect(tester.widget<Checkbox>(folderCheckbox).value, isNull);
+      await tester.ensureVisible(accept);
+      await tester.tap(accept);
+      expect(transfer.submittedDestination, transfer.destination);
+    },
+  );
 
   testWidgets('the file and folder buttons use their native pickers', (
     tester,

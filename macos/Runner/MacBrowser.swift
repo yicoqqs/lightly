@@ -9,6 +9,19 @@ func httpURL(_ text: String?) -> URL? {
   return url
 }
 
+extension WKWebView {
+  @MainActor
+  func updateUserAgent(for url: URL) {
+    let host = url.host?.lowercased() ?? ""
+    let isBilibili = host == "bilibili.com" || host.hasSuffix(".bilibili.com") || host == "b23.tv"
+    // Bilibili redirects the default macOS WebKit user agent to its browser-upgrade page.
+    let userAgent: String? = isBilibili
+      ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15"
+      : nil
+    if customUserAgent != userAgent { customUserAgent = userAgent }
+  }
+}
+
 @MainActor
 final class MacBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
   @MainActor
@@ -60,6 +73,12 @@ final class MacBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownload
 
   deinit {
     if let observer = resizeObserver { NotificationCenter.default.removeObserver(observer) }
+  }
+
+  func prepareForWindowClose(_ completion: @escaping () -> Void) {
+    channel.invokeMethod("prepareWindowClose", arguments: nil) { _ in
+      DispatchQueue.main.async { completion() }
+    }
   }
 
   private func store(_ id: Int) -> WKWebsiteDataStore {
@@ -131,6 +150,7 @@ final class MacBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownload
       page.target = url
       page.error = nil
       selected = id
+      page.web.updateUserAgent(for: url)
       page.web.load(URLRequest(url: url))
       layout()
     case "select":
@@ -140,6 +160,9 @@ final class MacBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownload
     case "close":
       tab?.web.stopLoading()
       tabs.removeValue(forKey: id)?.web.removeFromSuperview()
+    case "showBookmarksBar", "hideBookmarksBar":
+      // Flutter lays out the bar, then reports the new WebKit bounds via setPageBounds.
+      break
     case "setPageBounds":
       top = (args["top"] as? NSNumber).map { CGFloat(truncating: $0) }
       layout()
@@ -172,6 +195,7 @@ final class MacBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownload
     case "reload":
       if let tab = tab, tab.error != nil, let target = tab.target {
         tab.error = nil
+        tab.web.updateUserAgent(for: target)
         tab.web.load(URLRequest(url: target))
         layout()
       } else { tab?.web.reload() }
@@ -186,13 +210,9 @@ final class MacBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownload
     case "minimize": window?.miniaturize(nil)
     case "maximize": window?.zoom(nil)
     case "dragWindow":
-      if let event = NSApp.currentEvent, event.type == .leftMouseDown {
-        window?.performDrag(with: event)
-      }
+      (window as? MainFlutterWindow)?.beginBrowserWindowDrag()
     case "exit":
-      channel.invokeMethod("prepareWindowClose", arguments: nil) { [weak self] _ in
-        self?.window?.performClose(nil)
-      }
+      window?.performClose(nil)
     case "newWindow":
       let configuration = NSWorkspace.OpenConfiguration()
       configuration.createsNewApplicationInstance = true
@@ -312,6 +332,7 @@ final class MacBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownload
       guard let url = httpURL(action.request.url?.absoluteString) else {
         decisionHandler(.cancel); return
       }
+      webView.updateUserAgent(for: url)
       if let id = tabID(webView) { tabs[id]?.target = url }
     }
     decisionHandler(.allow)

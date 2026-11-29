@@ -50,6 +50,7 @@ class MacWebSheet: NSObject, WKUIDelegate, WKNavigationDelegate {
   func open(_ url: URL) {
     guard let parent = parent else { finish(nil); return }
     parent.beginSheet(sheet) { [weak self] _ in self?.finish(nil) }
+    web.updateUserAgent(for: url)
     web.load(URLRequest(url: url))
   }
 
@@ -70,13 +71,19 @@ class MacWebSheet: NSObject, WKUIDelegate, WKNavigationDelegate {
 
   func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-    let url = httpURL(action.request.url?.absoluteString)
-    decisionHandler(action.targetFrame?.isMainFrame != true || url.map(allows) == true ? .allow : .cancel)
+    if action.targetFrame?.isMainFrame == true {
+      guard let url = httpURL(action.request.url?.absoluteString), allows(url) else {
+        decisionHandler(.cancel); return
+      }
+      webView.updateUserAgent(for: url)
+    }
+    decisionHandler(.allow)
   }
 
   func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
     if action.targetFrame == nil, let url = httpURL(action.request.url?.absoluteString), allows(url) {
+      webView.updateUserAgent(for: url)
       webView.load(action.request)
     }
     return nil

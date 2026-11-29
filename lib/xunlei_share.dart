@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -25,15 +23,16 @@ Future<void> showXunleiShare(BuildContext context, CloudShare share) async {
     ),
   );
   if (open != true || !context.mounted) return;
-  final channel = Platform.isWindows || Platform.isMacOS
-      ? const MethodChannel('clear_download/explorer')
-      : const MethodChannel('clear_download/android_downloads');
+  const channel = MethodChannel('clear_download/explorer');
   try {
     await channel.invokeMethod<void>('openXunleiShare', {
       'id': share.id,
       'passcode': share.passcode ?? '',
     });
-  } on PlatformException {
+  } catch (error) {
+    if (error is! PlatformException && error is! MissingPluginException) {
+      rethrow;
+    }
     if (!context.mounted) return;
     ScaffoldMessenger.of(
       context,

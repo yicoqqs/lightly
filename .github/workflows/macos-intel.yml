@@ -45,12 +45,14 @@ jobs:
       - name: Test shared Flutter code
         run: flutter test
       - name: Build the Intel disk image
+        id: package
         run: bash scripts/build-macos.sh
       - name: Exercise the bundled HTTP and BT engine
         env:
           CLEAR_DOWNLOAD_HTTP_ENGINE_PATH: ${{ github.workspace }}/build/macos/Build/Products/Release/lightly.app/Contents/MacOS/clear_http_engine
         run: python3 scripts/http_integrity_test.py
       - name: Check that the packaged application starts
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         shell: bash
         run: |
           binary=build/macos/Build/Products/Release/lightly.app/Contents/MacOS/lightly
@@ -63,6 +65,7 @@ jobs:
             exit 1
           fi
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         with:
           name: lightly-macos-x86_64
           path: dist/lightly-macos-x86_64.dmg

@@ -1,19 +1,11 @@
 use serde::{Deserialize, Serialize};
-use std::path::Path;
-#[cfg(target_os = "android")]
-use std::{collections::HashMap, path::PathBuf, sync::{LazyLock, Mutex}};
-#[cfg(not(target_os = "android"))]
 use std::fs;
-#[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use std::io::ErrorKind;
+use std::path::Path;
 
-#[cfg(target_os = "android")]
-static ACCOUNT_LOCK: Mutex<()> = Mutex::new(());
-#[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const ACCOUNT_FILE: &str = "quark-account.dpapi";
-#[cfg(target_os = "android")]
-static ANDROID_ACCOUNTS: LazyLock<Mutex<HashMap<PathBuf, Account>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub struct Account {
@@ -26,7 +18,7 @@ pub fn load(dir: &Path) -> Result<Option<Account>, String> {
     read_account(dir)
 }
 
-#[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn read_account(dir: &Path) -> Result<Option<Account>, String> {
     let bytes = match fs::read(dir.join(ACCOUNT_FILE)) {
         Ok(bytes) => bytes,
@@ -58,21 +50,11 @@ fn read_account(dir: &Path) -> Result<Option<Account>, String> {
         .transpose()
 }
 
-#[cfg(target_os = "android")]
-fn read_account(dir: &Path) -> Result<Option<Account>, String> {
-    Ok(ANDROID_ACCOUNTS
-        .lock()
-        .map_err(|e| e.to_string())?
-        .get(dir)
-        .cloned())
-}
-
 pub fn store(dir: &Path, account: &Account) -> Result<(), String> {
     let _guard = lock_account(dir)?;
     write_account(dir, account)
 }
 
-#[cfg(not(target_os = "android"))]
 fn lock_account(dir: &Path) -> Result<fs::File, String> {
     let lock = || -> std::io::Result<fs::File> {
         fs::create_dir_all(dir)?;
@@ -88,12 +70,7 @@ fn lock_account(dir: &Path) -> Result<fs::File, String> {
     lock().map_err(|_| "无法锁定本机夸克会话".into())
 }
 
-#[cfg(target_os = "android")]
-fn lock_account(_: &Path) -> Result<std::sync::MutexGuard<'static, ()>, String> {
-    ACCOUNT_LOCK.lock().map_err(|e| e.to_string())
-}
-
-#[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn write_account(dir: &Path, account: &Account) -> Result<(), String> {
     let plain = serde_json::to_vec(account).map_err(|_| "无法编码夸克会话")?;
     let encrypted = dpapi(&plain, true)?;
@@ -134,15 +111,6 @@ fn write_account(dir: &Path, account: &Account) -> Result<(), String> {
     write_macos_account(dir, Some(&value))
 }
 
-#[cfg(target_os = "android")]
-fn write_account(dir: &Path, account: &Account) -> Result<(), String> {
-    ANDROID_ACCOUNTS
-        .lock()
-        .map_err(|e| e.to_string())?
-        .insert(dir.to_owned(), account.clone());
-    Ok(())
-}
-
 pub fn refresh(dir: &Path, previous: &str, cookie: &str) -> Result<(), String> {
     if previous == cookie {
         return Ok(());
@@ -162,7 +130,7 @@ pub fn clear(dir: &Path) -> Result<(), String> {
     delete_account(dir)
 }
 
-#[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn delete_account(dir: &Path) -> Result<(), String> {
     for name in [ACCOUNT_FILE, "quark-account.dpapi.tmp"] {
         match fs::remove_file(dir.join(name)) {
@@ -185,15 +153,6 @@ fn delete_account(dir: &Path) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 fn delete_account(dir: &Path) -> Result<(), String> {
     write_macos_account(dir, None)
-}
-
-#[cfg(target_os = "android")]
-fn delete_account(dir: &Path) -> Result<(), String> {
-    ANDROID_ACCOUNTS
-        .lock()
-        .map_err(|e| e.to_string())?
-        .remove(dir);
-    Ok(())
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -324,7 +283,7 @@ fn dpapi(bytes: &[u8], protect: bool) -> Result<Vec<u8>, String> {
     }
 }
 
-#[cfg(not(any(windows, target_os = "android", target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn dpapi(_: &[u8], _: bool) -> Result<Vec<u8>, String> {
     Err("夸克账号凭证存储需要 Windows".into())
 }
