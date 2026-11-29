@@ -115,7 +115,7 @@ class DouyinVideo {
     required bool Function() cancelled,
     void Function()? onReadingWork,
   }) async {
-    if (!Platform.isWindows && !Platform.isAndroid && !Platform.isMacOS) {
+    if (!Platform.isWindows && !Platform.isMacOS) {
       throw const FormatException('当前平台暂未接入抖音解析');
     }
     final work = await link.resolveWork().timeout(const Duration(seconds: 15));
@@ -136,7 +136,7 @@ class DouyinVideo {
   }
 
   static Future<void> cancel(String requestId) async {
-    if (Platform.isWindows || Platform.isAndroid || Platform.isMacOS) {
+    if (Platform.isWindows || Platform.isMacOS) {
       await _channel.invokeMethod<void>('cancel', {'requestId': requestId});
     }
   }

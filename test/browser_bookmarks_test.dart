@@ -10,6 +10,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+Map<String, Object> _navigationArgs(int id, String url, {String? source}) => {
+  'id': id,
+  'url': url,
+  if (Platform.isMacOS) 'private': false,
+  if (source != null) 'source': source,
+};
+
 void main() {
   const channel = MethodChannel('clear_download/browser');
   const url = 'https://example.com/bookmark';
@@ -38,6 +45,22 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    final tabSearch = find.byTooltip('搜索所有标签页 (Ctrl+Shift+A)');
+    expect(tabSearch, findsOneWidget);
+    if (Platform.isMacOS) {
+      final tab = tester.getRect(find.text('新标签页'));
+      final newTab = tester.getRect(find.byTooltip('新建标签页'));
+      expect(tab.left, greaterThanOrEqualTo(80));
+      expect(tab.right, lessThan(newTab.left));
+      expect(tester.getCenter(tabSearch).dy, closeTo(newTab.center.dy, 1));
+      expect(newTab.center.dy, lessThan(21));
+    }
+    for (final label in ['最小化', '最大化', '关闭窗口']) {
+      expect(
+        find.byTooltip(label),
+        Platform.isMacOS ? findsNothing : findsOneWidget,
+      );
+    }
     expect(find.byIcon(Icons.star_border), findsOneWidget);
     final menu = find.byTooltip('浏览器菜单');
     expect(tester.getRect(menu).right, greaterThan(450));
@@ -1368,10 +1391,12 @@ void main() {
       bounds.bottom.round(),
     ]);
 
-    await tester.tap(find.byTooltip('关闭窗口'));
-    await tester.pumpAndSettle();
-    expect(calls.where((call) => call.method == 'exit'), hasLength(1));
-    expect(find.text('浏览历史'), findsNothing);
+    if (!Platform.isMacOS) {
+      await tester.tap(find.byTooltip('关闭窗口'));
+      await tester.pumpAndSettle();
+      expect(calls.where((call) => call.method == 'exit'), hasLength(1));
+      expect(find.text('浏览历史'), findsNothing);
+    }
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -1398,7 +1423,7 @@ void main() {
     await tester.tap(find.text('克隆标签页'));
     await tester.pumpAndSettle();
     expect(tabs, findsNWidgets(2));
-    expect(navigation.last, {'id': 1, 'url': url});
+    expect(navigation.last, _navigationArgs(1, url));
 
     await tester.tap(find.byTooltip('新建标签页'));
     await tester.pumpAndSettle();
@@ -1490,7 +1515,7 @@ void main() {
     await openTabMenu(find.byKey(const ValueKey(1)));
     await tester.tap(find.text('恢复刚关闭的标签页'));
     await tester.pumpAndSettle();
-    expect(navigation.last, {'id': 2, 'url': url});
+    expect(navigation.last, _navigationArgs(2, url));
 
     await tester.tap(
       find.descendant(
@@ -1506,7 +1531,7 @@ void main() {
       (_) {},
     );
     await tester.pumpAndSettle();
-    expect(navigation.last, {'id': 3, 'url': url});
+    expect(navigation.last, _navigationArgs(3, url));
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -1535,7 +1560,7 @@ void main() {
 
     expect(
       calls.where((call) => call.method == 'navigate').single.arguments,
-      {'id': 1, 'url': sourceUrl},
+      _navigationArgs(1, sourceUrl),
     );
     expect(calls.where((call) => call.method == 'close'), isEmpty);
     await tester.pumpWidget(const SizedBox.shrink());
@@ -1557,11 +1582,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         calls.where((call) => call.method == 'navigate').single.arguments,
-        {
-          'id': background ? 2 : 1,
-          'url': target,
-          if (background) 'source': 'link_background',
-        },
+        _navigationArgs(
+          background ? 2 : 1,
+          target,
+          source: background ? 'link_background' : null,
+        ),
       );
       expect(
         calls.where((call) => call.method == 'select'),
@@ -1767,10 +1792,12 @@ void main() {
     await tester.tap(find.widgetWithText(TextButton, '测试目录'));
     await tester.pumpAndSettle();
     expect(find.text('目录书签'), findsOneWidget);
-    await tester.tap(find.byTooltip('关闭窗口'));
-    await tester.pumpAndSettle();
-    expect(find.text('目录书签'), findsNothing);
-    expect(calls.where((call) => call.method == 'exit'), hasLength(1));
+    if (!Platform.isMacOS) {
+      await tester.tap(find.byTooltip('关闭窗口'));
+      await tester.pumpAndSettle();
+      expect(find.text('目录书签'), findsNothing);
+      expect(calls.where((call) => call.method == 'exit'), hasLength(1));
+    }
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -1838,7 +1865,10 @@ void main() {
     final dialog = find.byType(AlertDialog);
     final surface = find.descendant(of: dialog, matching: find.byType(Material));
     expect(tester.getSize(surface.first).width, 500);
-    final name = find.descendant(of: dialog, matching: find.byType(EditableText));
+    final name = find.descendant(
+      of: find.widgetWithText(TextFormField, '名称'),
+      matching: find.byType(EditableText),
+    );
     expect(tester.widget<EditableText>(name).controller.text, longTitle);
     final leaf = find.descendant(of: dialog, matching: find.text('资料'));
     final createFolder = find.descendant(
@@ -1874,6 +1904,69 @@ void main() {
     await tester.pumpAndSettle();
     expect(leaf, findsOneWidget);
     expect(find.byTooltip('折叠「工作」'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Bookmark URL edits keep the folder, order and other bookmarks', (
+    tester,
+  ) async {
+    const replacement = 'https://example.com/other';
+    const folder = '工作';
+    const initial = {
+      'bookmarks': {url: '原书签', replacement: '另一书签'},
+      'folders': [folder],
+      'locations': {url: folder, replacement: folder},
+      'order': {folder: ['url:$url', 'url:$replacement']},
+    };
+    final file = createBookmarksFile();
+    await openBookmarks(
+      tester,
+      initial,
+      toolbar: true,
+      bookmarksFile: file,
+      tabState: {'id': 0, 'url': url, 'title': '当前页面'},
+    );
+    await tester.enterText(find.byType(TextField).first, url);
+    await tester.testTextInput.receiveAction(TextInputAction.go);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+
+    final edit = find.byTooltip('编辑书签 (Ctrl+D)');
+    final field = find.descendant(
+      of: find.widgetWithText(TextFormField, '网址'),
+      matching: find.byType(EditableText),
+    );
+    await tester.tap(edit);
+    await tester.pumpAndSettle();
+    expect(tester.widget<EditableText>(field).controller.text, url);
+    final before = file.readAsStringSync();
+
+    await tester.enterText(field, '无效网址');
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    expect(find.text('请输入有效的 HTTP 或 HTTPS 网址'), findsOneWidget);
+
+    await tester.enterText(field, replacement);
+    await tester.tap(find.byTooltip('关闭书签弹窗'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(file.readAsStringSync(), before);
+
+    await tester.tap(edit);
+    await tester.pumpAndSettle();
+    await tester.enterText(field, ' $replacement ');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+
+    final saved = jsonDecode(file.readAsStringSync()) as Map;
+    final bookmarks = (saved['bookmarks'] as Map).cast<String, String>();
+    final editedKey = bookmarks.keys.singleWhere((key) => key != replacement);
+    expect(editedKey.split('\u0000').first, replacement);
+    expect(bookmarks, {editedKey: '原书签', replacement: '另一书签'});
+    expect(saved['locations'], {editedKey: folder, replacement: folder});
+    expect(saved['order'], {folder: ['url:$editedKey', 'url:$replacement']});
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -2024,9 +2117,7 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       }
       await tester.pumpAndSettle();
-      expect(navigation, [
-        {'id': 0, 'url': url},
-      ]);
+      expect(navigation, [_navigationArgs(0, url)]);
       await tester.pumpWidget(const SizedBox.shrink());
     });
   }

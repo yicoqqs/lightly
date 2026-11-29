@@ -62,6 +62,12 @@ final class MacBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownload
     if let observer = resizeObserver { NotificationCenter.default.removeObserver(observer) }
   }
 
+  func prepareForWindowClose(_ completion: @escaping () -> Void) {
+    channel.invokeMethod("prepareWindowClose", arguments: nil) { _ in
+      DispatchQueue.main.async { completion() }
+    }
+  }
+
   private func store(_ id: Int) -> WKWebsiteDataStore {
     tabs[id]?.web.configuration.websiteDataStore ?? (privateWindow ? privateStore : .default())
   }
@@ -186,13 +192,9 @@ final class MacBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownload
     case "minimize": window?.miniaturize(nil)
     case "maximize": window?.zoom(nil)
     case "dragWindow":
-      if let event = NSApp.currentEvent, event.type == .leftMouseDown {
-        window?.performDrag(with: event)
-      }
+      (window as? MainFlutterWindow)?.beginBrowserWindowDrag()
     case "exit":
-      channel.invokeMethod("prepareWindowClose", arguments: nil) { [weak self] _ in
-        self?.window?.performClose(nil)
-      }
+      window?.performClose(nil)
     case "newWindow":
       let configuration = NSWorkspace.OpenConfiguration()
       configuration.createsNewApplicationInstance = true

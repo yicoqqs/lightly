@@ -30,6 +30,7 @@ typedef QuickTransferSource = ({
   String localPath,
   File? file,
 });
+typedef QuickTransferInvitation = ({String ticket, String pixels, int width});
 typedef QuickTransferReceipt = ({
   String name,
   String folder,
@@ -94,7 +95,7 @@ class QuickTransferController extends ChangeNotifier {
   RawDatagramSocket? _discovery;
   Timer? _expiry;
   Timer? _announcer;
-  ServerSocket? _server;
+  final _servers = <ServerSocket>[];
   QuickTransferThumbnails? _sendingThumbnails;
   QuickTransferIncomingThumbnails? _incomingThumbnails;
   Completer<String?>? _choice;
@@ -106,9 +107,8 @@ class QuickTransferController extends ChangeNotifier {
   bool choosing = false;
   String? error;
   String? senderName;
-  String? qrPixels;
-  String? ticket;
-  int qrWidth = 0;
+  QuickTransferInvitation? ipv4Invitation;
+  QuickTransferInvitation? ipv6Invitation;
   int bytes = 0;
   int completed = 0;
   int speed = 0;
@@ -197,8 +197,24 @@ class QuickTransferController extends ChangeNotifier {
         )
         .where((link) => link.address != link.broadcast)
         .toList();
-    if (links.isEmpty) throw const FormatException('请先连接 Wi-Fi 或网线，再搜索设备');
     return links;
+  }
+
+  Future<List<InternetAddress>> _publicIpv6Addresses(
+    InternetAddress? primary,
+  ) async {
+    try {
+      final interfaces = await NetworkInterface.list();
+      final preferred = interfaces
+          .where((link) => link.addresses.contains(primary))
+          .firstOrNull;
+      return <InternetAddress>{
+        ...?preferred?.addresses,
+        for (final link in interfaces) ...link.addresses,
+      }.where(isQuickTransferPublicIpv6Address).toList();
+    } on SocketException {
+      return [];
+    }
   }
 
   Future<void> search() async {
@@ -211,6 +227,9 @@ class QuickTransferController extends ChangeNotifier {
     try {
       final links = await _links();
       if (version != _discoveryVersion) return;
+      if (links.isEmpty) {
+        throw const FormatException('当前没有可搜索的 IPv4 网段，可粘贴连接信息接收');
+      }
       final socket = await RawDatagramSocket.bind(
         InternetAddress.anyIPv4,
         quickTransferPort,
@@ -426,14 +445,22 @@ class QuickTransferController extends ChangeNotifier {
     final totalBytes = quickTransferTotalBytes(
       items.map((source) => source.entry),
     );
-    qrPixels = null;
+    ipv4Invitation = null;
+    ipv6Invitation = null;
     peers.clear();
     error = null;
     _go(QuickTransferStage.starting);
     try {
       final links = await _links();
       if (!_current(session)) return;
-      final routedAddress = links
+      final ipv6Addresses = await _publicIpv6Addresses(
+        links.firstOrNull?.address,
+      );
+      if (!_current(session)) return;
+      if (links.isEmpty && ipv6Addresses.isEmpty) {
+        throw const FormatException('当前网络没有可用的 IPv4 或公网 IPv6 地址');
+      }
+      final routedIpv4 = links
           .map((link) => link.address)
           .where(isQuickTransferPrivateAddress)
           .firstOrNull;
@@ -444,30 +471,64 @@ class QuickTransferController extends ChangeNotifier {
           utf8.encode(identity['certificate'] as String),
         )
         ..usePrivateKeyBytes(utf8.encode(identity['key'] as String));
-      final server = await ServerSocket.bind(
-        InternetAddress.anyIPv4,
-        0,
-        backlog: 8,
-      );
-      if (!_current(session)) {
-        await server.close();
-        return;
-      }
-      _server = server;
-      final offer = QuickTransferOffer(
-        id: transferHex(List.generate(16, (_) => _random.nextInt(256))),
+      final id = transferHex(List.generate(16, (_) => _random.nextInt(256)));
+      final key = transferHex(List.generate(16, (_) => _random.nextInt(256)));
+      QuickTransferOffer makeOffer(
+        ServerSocket server,
+        InternetAddress address,
+      ) => QuickTransferOffer(
+        id: id,
         name: _device,
-        address: links.first.address,
+        address: address,
         port: server.port,
         fingerprint: identity['fingerprint'] as String,
         requiresCode: code.isNotEmpty,
         thumbnails: true,
         deviceType: 'desktop',
       );
-      final crossSubnetKey = routedAddress != null
-          ? transferHex(List.generate(16, (_) => _random.nextInt(256)))
-          : null;
-      final message = utf8.encode(jsonEncode(offer.toJson()));
+
+      final shares = <(ServerSocket, QuickTransferOffer)>[];
+      QuickTransferOffer? lanOffer;
+      if (links.isNotEmpty) {
+        final server = await ServerSocket.bind(
+          InternetAddress.anyIPv4,
+          0,
+          backlog: 8,
+        );
+        if (!_current(session)) {
+          await server.close();
+          return;
+        }
+        _servers.add(server);
+        lanOffer = makeOffer(server, links.first.address);
+        shares.add((server, lanOffer));
+      }
+      for (final address in ipv6Addresses) {
+        final ServerSocket server;
+        try {
+          server = await ServerSocket.bind(
+            address,
+            0,
+            backlog: 8,
+            v6Only: true,
+          );
+        } on SocketException {
+          continue;
+        }
+        if (!_current(session)) {
+          await server.close();
+          return;
+        }
+        _servers.add(server);
+        shares.add((server, makeOffer(server, address)));
+        break;
+      }
+      if (shares.isEmpty) {
+        throw const FormatException('无法启动 IPv6 文件快传');
+      }
+      final message = lanOffer == null
+          ? null
+          : utf8.encode(jsonEncode(lanOffer.toJson()));
       final broadcasts =
           <({RawDatagramSocket socket, InternetAddress address})>[];
       for (final link in links) {
@@ -484,53 +545,69 @@ class QuickTransferController extends ChangeNotifier {
           // The other interfaces and the QR still work if an adapter disappears.
         }
       }
-      final invite = offer.toJson(ticket: true);
-      final qr = (await _helper('qr', jsonEncode(invite))) as Map;
-      if (!_current(session)) return;
-      qrWidth = qr['width'] as int;
-      qrPixels = qr['pixels'] as String;
-      ticket = jsonEncode({
-        ...invite,
-        if (routedAddress != null) 'host': routedAddress.address,
-        if (crossSubnetKey != null) 'crossSubnetKey': crossSubnetKey,
-      });
       final thumbnails = _sendingThumbnails = QuickTransferThumbnails(
         videoSize: 192,
       );
-      server.listen(
-        (raw) {
-          final sameSubnet = links.any(
-            (link) => link.contains(raw.remoteAddress),
-          );
-          if (!_current(session) ||
-              _sockets.length >= 4 ||
-              (!sameSubnet &&
-                  (crossSubnetKey == null ||
-                      !isQuickTransferPrivateAddress(raw.remoteAddress)))) {
-            raw.destroy();
-            return;
-          }
-          _sockets.add(raw);
-          unawaited(
-            _sendPeer(
-              session,
-              raw,
-              context,
-              offer,
-              code,
-              items,
-              thumbnails,
-              totalBytes: totalBytes,
-              requiredCrossSubnetKey: sameSubnet ? null : crossSubnetKey,
-            ),
-          );
-        },
-        onError: (Object cause) {
-          if (_current(session)) _fail(cause, selectionStage);
-        },
-      );
+      for (final (server, offer) in shares) {
+        final isIpv6 = offer.address.type == InternetAddressType.IPv6;
+        final routedAddress = isIpv6 ? offer.address : routedIpv4;
+        final invite = offer.toJson(ticket: true);
+        final ticket = jsonEncode({
+          ...invite,
+          if (routedAddress != null) 'host': routedAddress.address,
+          if (routedAddress != null) 'crossSubnetKey': key,
+        });
+        final qr =
+            (await _helper('qr', isIpv6 ? ticket : jsonEncode(invite))) as Map;
+        if (!_current(session)) return;
+        final invitation = (
+          ticket: ticket,
+          pixels: qr['pixels'] as String,
+          width: qr['width'] as int,
+        );
+        if (isIpv6) {
+          ipv6Invitation = invitation;
+        } else {
+          ipv4Invitation = invitation;
+        }
+        final crossSubnetKey = routedAddress == null ? null : key;
+        server.listen(
+          (raw) {
+            final sameSubnet =
+                !isIpv6 &&
+                links.any((link) => link.contains(raw.remoteAddress));
+            final routed = isIpv6
+                ? isQuickTransferIpv6Address(raw.remoteAddress)
+                : isQuickTransferPrivateAddress(raw.remoteAddress);
+            if (!_current(session) ||
+                _sockets.length >= 4 ||
+                (!sameSubnet && (crossSubnetKey == null || !routed))) {
+              raw.destroy();
+              return;
+            }
+            _sockets.add(raw);
+            unawaited(
+              _sendPeer(
+                session,
+                raw,
+                context,
+                offer,
+                code,
+                items,
+                thumbnails,
+                totalBytes: totalBytes,
+                requiredCrossSubnetKey: sameSubnet ? null : crossSubnetKey,
+              ),
+            );
+          },
+          onError: (Object cause) {
+            if (_current(session)) _fail(cause, selectionStage);
+          },
+        );
+      }
       final start = DateTime.now();
       void announce() {
+        if (message == null) return;
         for (final target in broadcasts) {
           try {
             target.socket.send(message, target.address, quickTransferPort);
@@ -712,7 +789,8 @@ class QuickTransferController extends ChangeNotifier {
       final (:offer, :crossSubnetKey) = parsed;
       final routed =
           crossSubnetKey != null &&
-          isQuickTransferPrivateAddress(offer.address);
+          (isQuickTransferPrivateAddress(offer.address) ||
+              isQuickTransferIpv6Address(offer.address));
       final sameSubnet = routed
           ? false
           : (await _links()).any((link) => link.contains(offer.address));
@@ -1216,14 +1294,16 @@ class QuickTransferController extends ChangeNotifier {
     _choice = null;
     _announcer?.cancel();
     _announcer = null;
-    _server?.close().ignore();
-    _server = null;
+    for (final server in _servers) {
+      server.close().ignore();
+    }
+    _servers.clear();
     for (final socket in _announcementSockets) {
       socket.close();
     }
     _announcementSockets.clear();
-    ticket = null;
-    qrPixels = null;
+    ipv4Invitation = null;
+    ipv6Invitation = null;
     final connections = _sockets.toList();
     _sockets.clear();
     for (final socket in connections) {

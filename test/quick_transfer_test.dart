@@ -168,6 +168,65 @@ void main() {
     expect(QuickTransferOffer.parseTicket('invalid'), isNull);
   });
 
+  test('IPv6 sending uses ordinary public host addresses', () {
+    for (final host in ['2001:200::1', '2408:1234::1', '2a02:1234::1']) {
+      expect(isQuickTransferPublicIpv6Address(InternetAddress(host)), isTrue);
+    }
+    for (final host in [
+      '10.48.8.150',
+      '::1',
+      'fc00::1',
+      'fd12:3456::1',
+      'fe80::1',
+      'ff02::1',
+      '2001:2::1',
+      '2001:1ff::1',
+      '2001:db8::1',
+      '2002:c000:0201::1',
+      '3fff:0fff::1',
+    ]) {
+      expect(isQuickTransferPublicIpv6Address(InternetAddress(host)), isFalse);
+    }
+  });
+
+  test('IPv6 invitations require a key and a usable unscoped address', () {
+    final ticket = {
+      'protocol': QuickTransferOffer.protocol,
+      'id': '0' * 32,
+      'name': 'Mac',
+      'port': 32801,
+      'fingerprint': '1' * 64,
+      'crossSubnetKey': '2' * 32,
+    };
+    for (final host in ['2001:db8::14', 'fd12:3456::1']) {
+      final parsed = QuickTransferOffer.parseTicket(
+        jsonEncode({...ticket, 'host': host}),
+      );
+      expect(parsed?.offer.address, InternetAddress(host));
+      expect(parsed?.crossSubnetKey, '2' * 32);
+      expect(parsed?.offer.requiresCode, isFalse);
+    }
+    for (final host in [
+      '::1',
+      '::',
+      'fe80::1',
+      'fe80::1%en0',
+      'ff02::1',
+      '::ffff:10.1.2.3',
+    ]) {
+      expect(
+        QuickTransferOffer.parseTicket(jsonEncode({...ticket, 'host': host})),
+        isNull,
+      );
+    }
+    expect(
+      QuickTransferOffer.parseTicket(
+        jsonEncode({...ticket, 'host': '2001:db8::14', 'crossSubnetKey': null}),
+      ),
+      isNull,
+    );
+  });
+
   testWidgets('pasting an invitation uses the connection entry point', (
     tester,
   ) async {
@@ -204,6 +263,52 @@ void main() {
     await tester.pump();
     expect(transfer.submittedTicket, 'invitation');
     expect(fileClipboardReads, 0);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('IPv6 appears when an invitation is available and copies it', (
+    tester,
+  ) async {
+    const ipv4 = (ticket: 'ipv4-ticket', pixels: '1', width: 1);
+    const ipv6 = (ticket: 'ipv6-ticket', pixels: '1', width: 1);
+    final transfer = QuickTransferController(privateWindow: true)
+      ..visible = true
+      ..stage = QuickTransferStage.sharing
+      ..ipv4Invitation = ipv4;
+    addTearDown(transfer.dispose);
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final copied = <String>[];
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied.add(call.arguments['text'] as String);
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    Future<void> showInvitation() => tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: NoSplash.splashFactory),
+        home: Scaffold(
+          body: QuickTransferPanel(
+            controller: transfer,
+            readClipboardFiles: () async => [],
+          ),
+        ),
+      ),
+    );
+    await showInvitation();
+    expect(find.text('IPv6'), findsNothing);
+    await tester.tap(find.text('复制连接信息'));
+    await tester.pump();
+    transfer.ipv6Invitation = ipv6;
+    await showInvitation();
+    await tester.tap(find.text('IPv6'));
+    await tester.pump();
+    await tester.tap(find.text('复制连接信息'));
+    await tester.pump();
+    expect(copied, [ipv4.ticket, ipv6.ticket]);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

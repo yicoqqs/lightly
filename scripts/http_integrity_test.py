@@ -137,8 +137,9 @@ try:
  assert rpc('setQuarkAccount', 'Test Quark', account_cookie) == 'Test Quark'
  assert rpc('getQuarkAccount') == 'Test Quark'
  assert rpc('getQuarkPreviewCookie') == account_cookie
- encrypted = (folder/'state'/'quark-account.dpapi').read_bytes()
- assert account_cookie.encode() not in encrypted
+ if os.name == 'nt':
+  encrypted = (folder/'state'/'quark-account.dpapi').read_bytes()
+  assert account_cookie.encode() not in encrypted
  rpc('setQuarkAccount', 'Updated Quark', 'session=replaced')
  assert rpc('getQuarkPreviewCookie') == 'session=replaced'
  gid=rpc('addUri',[f'http://127.0.0.1:{server.server_port}/ranged.bin'],{'dir':str(folder),'split':'8'})
@@ -271,7 +272,8 @@ try:
  assert rpc('getQuarkAccount') == 'Updated Quark'
  rpc('clearQuarkAccount')
  assert rpc('getQuarkPreviewCookie') is None
- assert not (folder/'state'/'quark-account.dpapi').exists()
+ if os.name == 'nt':
+  assert not (folder/'state'/'quark-account.dpapi').exists()
  restored = [status(task)['status'] for task in (b, rejected, bt, a, c, magnet)]
  assert restored == ['active', 'waiting', 'waiting', 'waiting', 'paused', 'paused'], restored
  queue_gate.set()

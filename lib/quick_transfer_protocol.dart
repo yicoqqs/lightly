@@ -48,6 +48,30 @@ bool isQuickTransferPrivateAddress(InternetAddress address) {
       (bytes[0] == 192 && bytes[1] == 168);
 }
 
+bool isQuickTransferIpv6Address(InternetAddress address) {
+  if (address.type != InternetAddressType.IPv6 ||
+      address.address.contains('%')) {
+    return false;
+  }
+  final firstByte = address.rawAddress.first;
+  // Global unicast (2000::/3) and unique local (fc00::/7) need no zone ID.
+  return (firstByte & 0xe0) == 0x20 || (firstByte & 0xfe) == 0xfc;
+}
+
+bool isQuickTransferPublicIpv6Address(InternetAddress address) {
+  if (!isQuickTransferIpv6Address(address)) return false;
+  final prefix = ByteData.sublistView(address.rawAddress).getUint32(0);
+  if ((prefix & 0xe0000000) != 0x20000000) return false;
+
+  // Skip the IETF protocol, documentation, and 6to4 blocks. See
+  // https://www.iana.org/assignments/iana-ipv6-special-registry/
+  final ietfSpecial = (prefix & 0xfffffe00) == 0x20010000;
+  final documentation =
+      prefix == 0x20010db8 || (prefix & 0xfffff000) == 0x3fff0000;
+  final sixToFour = (prefix & 0xffff0000) == 0x20020000;
+  return !ietfSpecial && !documentation && !sixToFour;
+}
+
 class QuickTransferLink {
   QuickTransferLink(this.address, this.mask, this.broadcast);
 
@@ -151,6 +175,10 @@ class QuickTransferOffer {
     if (offer == null) return null;
     final key = data['crossSubnetKey'];
     if (key != null && (key is! String || !_idPattern.hasMatch(key))) {
+      return null;
+    }
+    if (offer.address.type == InternetAddressType.IPv6 &&
+        (key == null || !isQuickTransferIpv6Address(offer.address))) {
       return null;
     }
     return (offer: offer, crossSubnetKey: key as String?);

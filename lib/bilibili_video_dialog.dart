@@ -45,29 +45,6 @@ class _BilibiliVideoDialogState extends State<BilibiliVideoDialog> {
   }
 
   Future<BilibiliVideo> _restoreAccount() async {
-    if (Platform.isAndroid) {
-      try {
-        final cookie = await const MethodChannel('clear_download/quark_login')
-            .invokeMethod<String>('bilibiliWebSession');
-        if (cookie != null && mounted) {
-          final candidate = BilibiliClient(cookie: cookie);
-          try {
-            final nickname = await candidate.accountName();
-            if (mounted) {
-              _client.close();
-              _client = candidate;
-              _nickname = nickname;
-            } else {
-              candidate.close();
-            }
-          } catch (_) {
-            candidate.close();
-          }
-        }
-      } on PlatformException {
-        // A missing web session does not prevent inspecting public videos.
-      }
-    }
     if (Platform.isWindows || Platform.isMacOS) {
       if (widget.useBrowserSession) {
         BilibiliClient? browserClient;
@@ -172,12 +149,7 @@ class _BilibiliVideoDialogState extends State<BilibiliVideoDialog> {
       _authError = null;
     });
     try {
-      if (Platform.isAndroid) {
-        await const MethodChannel('clear_download/quark_login')
-            .invokeMethod<void>('clearBilibiliWebSession');
-      } else {
-        await widget.engine?.clearBilibiliSession();
-      }
+      await widget.engine?.clearBilibiliSession();
       if (mounted) setState(() => _changeSession(null, BilibiliClient()));
     } catch (_) {
       if (mounted) setState(() => _authError = '无法清除 B 站登录会话');
@@ -194,7 +166,7 @@ class _BilibiliVideoDialogState extends State<BilibiliVideoDialog> {
       video,
       video.parts[index],
       quality: quality,
-      progressiveOnly: widget.forCasting || Platform.isAndroid,
+      progressiveOnly: widget.forCasting,
     );
     _media = request;
     request.then<void>((media) {
@@ -242,7 +214,7 @@ class _BilibiliVideoDialogState extends State<BilibiliVideoDialog> {
                         : video.title,
                   ),
             children: [
-              if (Platform.isWindows || Platform.isAndroid || Platform.isMacOS) ...[
+              if (Platform.isWindows || Platform.isMacOS) ...[
                 Wrap(
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [

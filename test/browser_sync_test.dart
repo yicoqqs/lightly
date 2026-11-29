@@ -1,12 +1,13 @@
+@Timeout(Duration(minutes: 2))
+library;
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:clear_download/android_browser_profile.dart';
 import 'package:clear_download/browser_settings.dart';
 import 'package:clear_download/browser_sync.dart';
 import 'package:clear_download/browser_sync_state.dart';
-import 'package:clear_download/download_settings.dart';
 import 'package:clear_download/quark_session_sync.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -257,14 +258,15 @@ void main() {
   });
 
   test(
-    'Android and desktop profiles exchange bookmarks, settings and logins',
+    'independent Android and desktop profiles exchange bookmarks, settings and logins',
     () async {
       final f = _Fixture();
       final desktop = f.client('desktop');
       final phone = f.client('android');
-      final profile = AndroidBrowserProfile(phone.directory);
       const url = 'https://example.com/desktop';
       const copy = '$url\u0000copy';
+      const mobile = 'https://example.com/mobile';
+      const addedOnMobile = 'https://example.com/new';
       f.write(desktop, 'bookmarks.json', {
         'defaultFolderId': '\u0000',
         'bookmarks': {url: 'Desktop bookmark', copy: 'Copied bookmark'},
@@ -293,36 +295,43 @@ void main() {
       await f.sync(desktop);
       f.passwords.clear();
 
-      f.write(phone, 'settings.json', {
-        'directory': '/storage/emulated/0/app/Download',
+      f.write(phone, 'bookmarks.json', {
+        'defaultFolderId': '\u0000',
+        'folders': ['\u0000'],
+        'bookmarks': {mobile: 'Existing phone bookmark'},
+        'locations': {mobile: '\u0000'},
+        'order': {
+          '': ['url:$mobile'],
+        },
       });
-      DownloadSettingsStore(
-        f.file(phone, 'settings.json'),
-      ).migrateAndroidDirectory();
-      profile.importLegacyBookmarks([
-        (
-          url: 'https://example.com/mobile',
-          title: 'Existing phone bookmark',
-          folder: null,
-        ),
-      ]);
       await f.sync(phone);
-      expect(
-        profile.readBookmarks().map((entry) => (entry.title, entry.folder)),
-        containsAll([
-          ('Desktop bookmark', null),
-          ('Copied bookmark', '工作'),
-          ('Existing phone bookmark', null),
-        ]),
+      final phoneBookmarks = f.read(phone, 'bookmarks.json') as Map<String, dynamic>;
+      final phoneTitles = phoneBookmarks['bookmarks'] as Map<String, dynamic>;
+      final phoneLocations = phoneBookmarks['locations'] as Map<String, dynamic>;
+      final phoneOrder = phoneBookmarks['order'] as Map<String, dynamic>;
+      expect(phoneTitles[url], 'Desktop bookmark');
+      expect(phoneTitles[copy], 'Copied bookmark');
+      expect(phoneTitles[mobile], 'Existing phone bookmark');
+      expect(phoneLocations[copy], '工作');
+      final preferences = BrowserPreferences.load(
+        f.file(phone, 'browser-settings.json'),
       );
-      expect(profile.preferences.openHomeInNewTabs, isTrue);
-      expect(profile.preferences.recordHistory, isFalse);
-      expect(profile.bookmarkBar, isTrue);
+      expect(preferences.openHomeInNewTabs, isTrue);
+      expect(preferences.recordHistory, isFalse);
+      expect(f.read(phone, 'bookmarks-bar.json'), isTrue);
       expect(f.read(phone, 'settings.json'), {'connections': 12});
       expect(f.passwords.values.single['password'], 'fixture-site-password');
       expect(phone.appliedDataRevision, 1);
 
-      profile.toggleBookmark('https://example.com/new', 'Added on Android');
+      f.write(phone, 'bookmarks.json', {
+        ...phoneBookmarks,
+        'bookmarks': {...phoneTitles, addedOnMobile: 'Added on Android'},
+        'locations': {...phoneLocations, addedOnMobile: '\u0000'},
+        'order': {
+          ...phoneOrder,
+          '': [...(phoneOrder[''] as List), 'url:$addedOnMobile'],
+        },
+      });
       final phoneSettings = f.read(phone, 'browser-settings.json') as Map;
       f.write(phone, 'browser-settings.json', {
         ...phoneSettings,
@@ -331,7 +340,7 @@ void main() {
       await f.sync(phone);
       await f.sync(desktop);
       final bookmarks = f.read(desktop, 'bookmarks.json')['bookmarks'] as Map;
-      expect(bookmarks['https://example.com/new'], 'Added on Android');
+      expect(bookmarks[addedOnMobile], 'Added on Android');
       expect(bookmarks[copy], 'Copied bookmark');
       const BrowserPreferences().save(f.file(desktop, 'browser-settings.json'));
       await f.sync(desktop);

@@ -123,6 +123,7 @@ class _QuickTransferPanelState extends State<QuickTransferPanel> {
   final _code = TextEditingController();
   final _destinationPath = TextEditingController();
   final _ticketInput = TextEditingController();
+  bool _useIpv6 = false;
   final _panelFocus = FocusNode();
   final _codeFocus = FocusNode();
   final _ticketFocus = FocusNode();
@@ -276,7 +277,10 @@ class _QuickTransferPanelState extends State<QuickTransferPanel> {
     _transfer.connectTicket(ticket);
   }
 
-  Future<void> _beginSending() => _transfer.beginSending(_code.text);
+  Future<void> _beginSending() {
+    _useIpv6 = false;
+    return _transfer.beginSending(_code.text);
+  }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
@@ -683,12 +687,29 @@ class _QuickTransferPanelState extends State<QuickTransferPanel> {
   );
 
   List<Widget> _share() {
-    final ticket = _transfer.ticket;
+    final ipv4 = _transfer.ipv4Invitation;
+    final ipv6 = _transfer.ipv6Invitation;
+    final useIpv6 = ipv6 != null && (_useIpv6 || ipv4 == null);
+    final invitation = useIpv6 ? ipv6 : ipv4;
     return [
       _heading('邀请接收'),
       const SizedBox(height: 5),
-      _note('接收方可粘贴连接信息，也可在同一网段搜索或用手机扫码。'),
-      if (_transfer.qrPixels case final pixels?)
+      if (ipv4 != null && ipv6 != null)
+        Center(
+          child: SegmentedButton<bool>(
+            segments: const [
+              ButtonSegment(value: false, label: Text('IPv4')),
+              ButtonSegment(value: true, label: Text('IPv6')),
+            ],
+            selected: {useIpv6},
+            onSelectionChanged: (value) =>
+                setState(() => _useIpv6 = value.single),
+          ),
+        ),
+      _note(
+        useIpv6 ? '接收方可粘贴 IPv6 连接信息，手机也可扫码。' : '接收方可粘贴连接信息，也可在同一网段搜索或用手机扫码。',
+      ),
+      if (invitation != null) ...[
         Padding(
           padding: const EdgeInsets.all(12),
           child: Center(
@@ -697,22 +718,22 @@ class _QuickTransferPanelState extends State<QuickTransferPanel> {
               label: '配对二维码',
               child: CustomPaint(
                 size: const Size.square(168),
-                painter: _TransferQr(_transfer.qrWidth, pixels),
+                painter: _TransferQr(invitation.width, invitation.pixels),
               ),
             ),
           ),
         ),
-      if (ticket != null)
         Center(
           child: TextButton.icon(
             onPressed: () async {
-              await Clipboard.setData(ClipboardData(text: ticket));
+              await Clipboard.setData(ClipboardData(text: invitation.ticket));
               if (mounted) _notice('已复制快传连接信息');
             },
             icon: const Icon(Icons.copy_outlined),
             label: const Text('复制连接信息'),
           ),
         ),
+      ],
       if (_transfer.peers.isNotEmpty)
         Row(
           children: [
