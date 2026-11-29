@@ -1,72 +1,58 @@
-name: macOS Intel build
+name: Verify installed Intel macOS DMG
 
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
-  build:
+  verify:
     runs-on: macos-15-intel
-    timeout-minutes: 45
-    env:
-      FLUTTER_VERSION: '3.50.0'
-      FLUTTER_SUPPRESS_ANALYTICS: 'true'
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - name: Set up the Intel Flutter SDK and Rust toolchain
+      - uses: actions/download-artifact@v4
+        with:
+          name: lightly-macos-x86_64
+          run-id: 46229532763
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/original-dmg
+      - name: Verify the disk image and launch the installed app
         shell: bash
         run: |
           set -euo pipefail
-          test "$(uname -m)" = x86_64
-          curl -fsSL --retry 3 'https://storage.googleapis.com/flutter_infra_release/releases/releases_macos.json' -o "$RUNNER_TEMP/flutter-releases.json"
-          python3 - "$RUNNER_TEMP/flutter-releases.json" > "$RUNNER_TEMP/flutter-release.txt" <<'PY'
-          import json, os, sys
-          with open(sys.argv[1], encoding="utf-8") as releases:
-              data = json.load(releases)
-          entry = next(release for release in data["releases"] if
-                       release["version"] == os.environ["FLUTTER_VERSION"] and
-                       release["channel"] == "stable" and
-                       release["dart_sdk_arch"] == "x64")
-          print(data["base_url"] + "/" + entry["archive"])
-          print(entry["sha256"])
-          PY
-          sdk_url=$(sed -n '1p' "$RUNNER_TEMP/flutter-release.txt")
-          sdk_hash=$(sed -n '2p' "$RUNNER_TEMP/flutter-release.txt")
-          curl -fsSL --retry 3 "$sdk_url" -o "$RUNNER_TEMP/flutter.zip"
-          printf '%s  %s\n' "$sdk_hash" "$RUNNER_TEMP/flutter.zip" | shasum -a 256 --check
-          ditto -x -k "$RUNNER_TEMP/flutter.zip" "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
-          rustup update stable --no-self-update
-          rustup default stable
-          rustup target add x86_64-apple-darwin
-          xcodebuild -version
-      - name: Test shared Flutter code
-        run: flutter test
-      - name: Build the Intel disk image
-        id: package
-        run: bash scripts/build-macos.sh
-      - name: Exercise the bundled HTTP and BT engine
-        env:
-          CLEAR_DOWNLOAD_HTTP_ENGINE_PATH: ${{ github.workspace }}/build/macos/Build/Products/Release/lightly.app/Contents/MacOS/clear_http_engine
-        run: python3 scripts/http_integrity_test.py
-      - name: Check that the packaged application starts
-        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
-        shell: bash
-        run: |
-          binary=build/macos/Build/Products/Release/lightly.app/Contents/MacOS/lightly
-          "$binary" --private-window --browser-window > "$RUNNER_TEMP/lightly-macos.log" 2>&1 &
-          app_pid=$!
-          trap 'kill "$app_pid" 2>/dev/null || true' EXIT
-          sleep 8
-          if ! kill -0 "$app_pid" 2>/dev/null; then
-            cat "$RUNNER_TEMP/lightly-macos.log"
-            exit 1
-          fi
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
-        with:
-          name: lightly-macos-x86_64
-          path: dist/lightly-macos-x86_64.dmg
-          if-no-files-found: error
+          image="$RUNNER_TEMP/original-dmg/lightly-macos-x86_64.dmg"
+          printf '%s  %s\n' 753780a9a2c2de3c903abcf8f6bb93965524181e5fe1ade97275773d0ea22c7e "$image" | shasum -a 256 -c
+          hdiutil verify "$image"
+          mount=$(mktemp -d "$RUNNER_TEMP/lightly-mounted.XXXXXX")
+          installed="$RUNNER_TEMP/lightly-installed/Applications"
+          mkdir -p "$installed"
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$image"
+          trap 'hdiutil detach "$mount" >/dev/null 2>&1 || true' EXIT
+          app="$installed/轻.app"
+          ditto "$mount/轻.app" "$app"
+          hdiutil detach "$mount"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dvv "$app"
+          /usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' "$app/Contents/Info.plist"
+          lipo -archs "$app/Contents/MacOS/lightly"
+          ls -l "$app/Contents/MacOS/"
+          spctl --assess --type execute --verbose=4 "$app" || true
+          open -n "$app"
+          for attempt in $(seq 1 15); do
+            pid="$(pgrep -nx lightly || true)"
+            if [[ -n "$pid" ]]; then
+              sleep 5
+              if kill -0 "$pid" 2>/dev/null; then
+                ps -p "$pid" -o command=
+                echo 'Launch Services successfully opened the installed app.'
+                exit 0
+              fi
+            fi
+            sleep 1
+          done
+          echo 'The installed app did not stay running.' >&2
+          log show --last 1m --style compact --predicate 'process == "lightly"' || true
+          exit 1
