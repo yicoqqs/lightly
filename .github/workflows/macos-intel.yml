@@ -1,88 +1,95 @@
-name: macOS Intel build
+name: Verify installed Intel macOS DMG
 
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
-  build:
+  verify:
     runs-on: macos-15-intel
-    timeout-minutes: 45
-    env:
-      FLUTTER_VERSION: '3.50.0'
-      FLUTTER_SUPPRESS_ANALYTICS: 'true'
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Set up the Intel Flutter SDK and Rust toolchain
+      - uses: actions/download-artifact@v4
+        with:
+          name: lightly-macos-x86_64
+          run-id: 46436193067
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/original-dmg
+      - name: Verify the disk image and launch the installed app
         shell: bash
         run: |
           set -euo pipefail
-          test "$(uname -m)" = x86_64
-          curl -fsSL --retry 3 'https://storage.googleapis.com/flutter_infra_release/releases/releases_macos.json' -o "$RUNNER_TEMP/flutter-releases.json"
-          python3 - "$RUNNER_TEMP/flutter-releases.json" > "$RUNNER_TEMP/flutter-release.txt" <<'PY'
-          import json, os, sys
-          with open(sys.argv[1], encoding="utf-8") as releases:
-              data = json.load(releases)
-          entry = next(release for release in data["releases"] if
-                       release["version"] == os.environ["FLUTTER_VERSION"] and
-                       release["channel"] == "stable" and
-                       release["dart_sdk_arch"] == "x64")
-          print(data["base_url"] + "/" + entry["archive"])
-          print(entry["sha256"])
+          image="$RUNNER_TEMP/original-dmg/lightly-macos-x86_64.dmg"
+          shasum -a 256 "$image"
+          hdiutil verify "$image"
+          mount=$(mktemp -d "$RUNNER_TEMP/lightly-mounted.XXXXXX")
+          installed="$RUNNER_TEMP/lightly-installed/Applications"
+          mkdir -p "$installed"
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$image"
+          trap 'hdiutil detach "$mount" >/dev/null 2>&1 || true' EXIT
+          app="$installed/轻.app"
+          ditto "$mount/轻.app" "$app"
+          hdiutil detach "$mount"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dvv "$app"
+          /usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' "$app/Contents/Info.plist"
+          lipo -archs "$app/Contents/MacOS/lightly"
+          ls -l "$app/Contents/MacOS/"
+          spctl --assess --type execute --verbose=4 "$app" || true
+          open -n "$app"
+          for attempt in $(seq 1 15); do
+            pid="$(pgrep -nx lightly || true)"
+            if [[ -n "$pid" ]]; then
+              sleep 5
+              if kill -0 "$pid" 2>/dev/null; then
+                ps -p "$pid" -o command=
+                echo 'Launch Services successfully opened the installed app.'
+                kill "$pid"
+                exit 0
+              fi
+            fi
+            sleep 1
+          done
+          echo 'The installed app did not stay running.' >&2
+          log show --last 1m --style compact --predicate 'process == "lightly"' || true
+          exit 1
+      - name: Exercise the installed WebKit video controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/video-fixture"
+          mkdir -p "$work/home"
+          xcrun clang -fobjc-arc -framework AppKit -framework WebKit -dynamiclib \
+            scripts/verify-macos-web-video.m -o "$work/Probe.dylib"
+          python3 -u - "$work/port" <<'PY' &
+          import http.server, sys
+          class Fixture(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  if self.path != '/fixture':
+                      self.send_error(404)
+                      return
+                  self.send_response(200)
+                  self.send_header('Content-Type', 'text/html; charset=utf-8')
+                  self.end_headers()
+                  self.wfile.write(b'<!doctype html><title>Lightly video fixture</title>'
+                                   b'<video style="display:block;width:640px;height:360px"></video>')
+          with http.server.HTTPServer(('127.0.0.1', 0), Fixture) as server:
+              with open(sys.argv[1], 'w') as output:
+                  print(server.server_port, file=output)
+              server.serve_forever()
           PY
-          sdk_url=$(sed -n '1p' "$RUNNER_TEMP/flutter-release.txt")
-          sdk_hash=$(sed -n '2p' "$RUNNER_TEMP/flutter-release.txt")
-          curl -fsSL --retry 3 "$sdk_url" -o "$RUNNER_TEMP/flutter.zip"
-          printf '%s  %s\n' "$sdk_hash" "$RUNNER_TEMP/flutter.zip" | shasum -a 256 --check
-          ditto -x -k "$RUNNER_TEMP/flutter.zip" "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
-          rustup update stable --no-self-update
-          rustup default stable
-          rustup target add x86_64-apple-darwin
-          xcodebuild -version
-      - name: Test shared Flutter code
-        run: flutter test
-      - name: Prepare Intel video download tools
-        run: bash scripts/build-macos-video-tools.sh "$RUNNER_TEMP/lightly-video-tools"
-      - name: Build the Intel disk image
-        id: package
-        env:
-          LIGHTLY_MACOS_FFMPEG: ${{ runner.temp }}/lightly-video-tools/ffmpeg
-          LIGHTLY_MACOS_FFPROBE: ${{ runner.temp }}/lightly-video-tools/ffprobe
-          LIGHTLY_MACOS_YTDLP: ${{ runner.temp }}/lightly-video-tools/yt-dlp
-          LIGHTLY_MACOS_NODE: ${{ runner.temp }}/lightly-video-tools/node
-          LIGHTLY_MACOS_VIDEO_LICENSES: ${{ runner.temp }}/lightly-video-tools/licenses
-        run: bash scripts/build-macos.sh
-      - name: Check the bundled video download tools
-        shell: bash
-        run: |
-          bin=build/macos/Build/Products/Release/lightly.app/Contents/MacOS
-          "$bin/ffmpeg" -version
-          "$bin/ffprobe" -version
-          "$bin/yt-dlp" --version
-          "$bin/node" --version
-      - name: Exercise the bundled HTTP and BT engine
-        env:
-          CLEAR_DOWNLOAD_HTTP_ENGINE_PATH: ${{ github.workspace }}/build/macos/Build/Products/Release/lightly.app/Contents/MacOS/clear_http_engine
-        run: python3 scripts/http_integrity_test.py
-      - name: Check that the packaged application starts
-        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
-        shell: bash
-        run: |
-          binary=build/macos/Build/Products/Release/lightly.app/Contents/MacOS/lightly
-          "$binary" --private-window --browser-window > "$RUNNER_TEMP/lightly-macos.log" 2>&1 &
-          app_pid=$!
-          trap 'kill "$app_pid" 2>/dev/null || true' EXIT
-          sleep 8
-          if ! kill -0 "$app_pid" 2>/dev/null; then
-            cat "$RUNNER_TEMP/lightly-macos.log"
-            exit 1
-          fi
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
-        with:
-          name: lightly-macos-x86_64
-          path: dist/lightly-macos-x86_64.dmg
-          if-no-files-found: error
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..20}; do
+            test -s "$work/port" && break
+            sleep 0.25
+          done
+          port=$(cat "$work/port")
+          app="$RUNNER_TEMP/lightly-installed/Applications/轻.app"
+          HOME="$work/home" DYLD_INSERT_LIBRARIES="$work/Probe.dylib" \
+            "$app/Contents/MacOS/lightly" --private-window --open-url "http://127.0.0.1:$port/fixture"
