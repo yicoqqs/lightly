@@ -18,7 +18,6 @@ use tiny_http::{Header, Request, Response, Server};
 
 mod bt;
 mod preview;
-#[cfg(not(target_os = "android"))]
 mod quick_transfer;
 mod cloud_share;
 mod quark;
@@ -1845,7 +1844,6 @@ fn respond_json(request: Request, answer: Value) {
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<String> = std::env::args().collect();
-    #[cfg(not(target_os = "android"))]
     if quick_transfer::dispatch(&args)? {
         return Ok(());
     }

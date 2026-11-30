@@ -43,6 +43,16 @@ target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app)
 target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib" "shell32.lib" "comctl32.lib" "propsys.lib" "advapi32.lib" "ole32.lib")
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 
+# Embed the same script that the macOS runner ships as a bundle resource.
+set(web_video_script "${CMAKE_CURRENT_SOURCE_DIR}/../../native/web_video_controls.js")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${web_video_script}")
+file(READ "${web_video_script}" web_video_hex HEX)
+string(REGEX REPLACE "(..)" "0x\\1,\n" web_video_bytes "${web_video_hex}")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/web_video_controls.h"
+  CONTENT "inline constexpr unsigned char kWebVideoControls[] = {\n@web_video_bytes@};\n"
+  @ONLY)
+target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+
 include(cef.cmake)
 
 add_library(clear_video_player SHARED video_player.cpp)

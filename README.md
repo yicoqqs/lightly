@@ -1,19 +1,19 @@
 # 轻（lightly）
 
-支持 Windows、Ubuntu、Intel macOS 和 Android 的浏览器与下载器。Flutter 负责界面，Rust 引擎负责 HTTP/HTTPS 直链、磁力链接和 `.torrent` 文件下载。夸克、UC 网盘和蓝奏云的分享支持预览、勾选文件和免转存下载。UC 分享需要登录时，可在「网盘登录会话」连接账号。
+支持 Windows、Ubuntu 和 Intel macOS 的桌面浏览器与下载器。Flutter 负责界面，Rust 引擎负责 HTTP/HTTPS 直链、磁力链接和 `.torrent` 文件下载。夸克、UC 网盘和蓝奏云的分享支持预览、勾选文件和免转存下载。UC 分享需要登录时，可在「网盘登录会话」连接账号。
 
 在「新建下载」粘贴夸克分享链接并点击「预览分享」，可以进入子目录并勾选文件。任务轮到下载时才获取直链，文件保存到所选下载目录。
 
 在「新建下载」粘贴迅雷网盘链接或包含提取码的分享文字，点击「预览迅雷分享」，即可进入迅雷官方分享页勾选文件。下载由迅雷客户端处理，保存位置以迅雷客户端设置为准。
 
-Windows x64 版随应用分发启用了 H.264 和 AAC 的 GodwinMix CEF 154（8037 分支）。版本与 SHA-256 校验值在 `windows/runner/cef.cmake`，更新内核后重新构建 Windows 版即可。抖音登录与解析共用 `%LOCALAPPDATA%/ClearDownload/CefBrowser` 下的持久化配置。Android ARM64 版复用 Rust 下载引擎，默认保存到应用专用的下载目录，可从「已完成」打开下载文件。
+Windows x64 版随应用分发启用了 H.264 和 AAC 的 GodwinMix CEF 154（8037 分支）。版本与 SHA-256 校验值在 `windows/runner/cef.cmake`，更新内核后重新构建 Windows 版即可。抖音登录与解析共用 `%LOCALAPPDATA%/ClearDownload/CefBrowser` 下的持久化配置。
 
 ## 源码结构
 
 - `lib/` 和 `test/` 保存 Flutter 共享代码及测试。`rust-http-engine/` 保存下载引擎。
-- `windows/`、`linux/`、`macos/` 和 `android/` 保存各平台的原生代码。`native/` 保存 Windows 与 Ubuntu 共用的 CEF 代码。
+- `windows/`、`linux/` 和 `macos/` 保存各桌面平台的原生代码。`native/` 保存 Windows 与 Ubuntu 共用的 CEF 代码。
 - `scripts/` 保存构建、打包和验证脚本。`.tools/`、`build/` 和 `dist/` 存放本地工具、中间产物和可分发安装包。
-- 根仓库的 `android/` 对应 Android 兼容版。独立 Android 应用 `io.lightlyapp.browser` 位于单独的 `lightly-android` 仓库，按照该仓库的 README 构建和提交。
+- Android 应用 `io.lightlyapp.browser` 在 [独立 Android 仓库](https://github.com/yicoqqs/lightly_android) 维护和发布。桌面版可与独立 Android 版使用文件快传和浏览器同步。
 
 ## 运行
 
@@ -57,13 +57,11 @@ CEF_ROOT=/path/to/cef-sdk bash scripts/build-ubuntu.sh
 
 脚本会构建桌面应用和 Rust 引擎，并输出 `dist/lightly-ubuntu-amd64.deb`。
 
-### Android 兼容版构建
-
-Android 调试构建使用 Android SDK 36、NDK 28.2 和 CMake 3.22.1。将项目映射到纯英文路径后，先执行 `scripts/build-android-engine.ps1 -AndroidSdk <SDK目录>`，再执行 `flutter build apk --debug --target-platform android-arm64`。如运行了 `flutter clean`，打包前需重新生成 Rust 引擎。
-
 ### Intel macOS 构建
 
 在已安装 Xcode、Flutter 和 Rust 的 Intel macOS 环境中执行 `bash scripts/build-macos.sh`。GitHub Actions 的 `macOS Intel build` 可在 `macos-15-intel` 上手动运行，完成后下载 `lightly-macos-x86_64` 产物。脚本输出 `dist/lightly-macos-x86_64.dmg`，其中包含应用和 Rust 下载引擎。输出为临时签名测试包，面向用户分发前需用 Developer ID 签名并通过 Apple 公证。
+
+在已开启「远程登录」的测试 Mac 上升级时，用 SCP 或 SFTP 传输 `.dmg`，在 Mac 上挂载后把「轻」拖入「应用程序」。Windows App 的文件重定向可能给安装副本附加隔离标记，macOS 会拒绝启动该副本。重新构建的测试包通过同一方式复制时也可能遇到这个问题。
 
 macOS 版复用 Flutter 桌面界面和下载任务，浏览器使用 WebKit，视频播放使用 AVKit。默认下载目录为 `~/Downloads/ClearDownload`，应用数据位于 `~/Library/Application Support/ClearDownload`，保存的浏览器密码和网盘会话使用 macOS 钥匙串。ED2K 需要可用的 Intel `amuled` 和 `amulecmd`，程序在 `/usr/local/bin` 查找，也支持 `CLEAR_DOWNLOAD_AMULE_BIN` 指定所在目录。部分视频下载及合并需要 FFmpeg、yt-dlp 或 Node.js。可将独立的 Intel Mach-O 可执行文件路径传给 `LIGHTLY_MACOS_FFMPEG` 和 `LIGHTLY_MACOS_YTDLP` 打包随附。
 
@@ -71,10 +69,6 @@ macOS 版复用 Flutter 桌面界面和下载任务，浏览器使用 WebKit，�
 
 - macOS 使用 WebKit 的网页和开发者工具能力。Windows CEF 内嵌开发者工具、手机模拟、原生跨窗口拖动和 Windows 无线投屏入口尚未移植。AVKit 支持的视频格式和播放控制与 Windows 的 mpv 播放器有所不同。
 
-- Android 启动后显示浏览器的新标签页。「下载」从浏览器工具栏打开，切回网页时保留标签和下载任务。网页下载和系统分享的下载链接会进入同一下载入口。可从浏览器菜单打开本地 PDF 和视频，也可从已完成列表另存文件。已下载的视频可搜索同一局域网内的 DLNA 电视。系统前台服务会在有下载时运行，强行停止应用会终止下载。
-- Windows 和 Android 共用浏览器地址栏、菜单操作和下载标签切换规则。Windows 将标签平铺在顶部，Android 从底部工具栏打开标签列表。关闭下载标签会回到之前浏览的网页，下载任务可继续运行。
-- Android 浏览器从「设置 → 同步」使用与 Windows 同一套 GitHub Gist 或 Gitee 代码片段同步，同步书签、设置和网站密码。手机的下载目录由设备决定，访问 Key 和同步密码通过 Android Keystore 保护。
-- Android 播放器使用系统解码器，支持的容器和编解码器取决于设备。B 站下载支持站点返回的单文件直链。ED2K、YouTube 和 HLS/DASH 视频下载仍需适配。
 - 夸克分享的自动转存回退尚未接入。
 - 磁力任务若无法发现持有元数据的节点，将保持在查找状态；此时可以导入相应 `.torrent` 文件。BT 下载没有迅雷的私有节点网络或云加速。
 

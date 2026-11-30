@@ -641,6 +641,10 @@ Future<Process> _startStreamProcess(Uri source, List<String> arguments) async {
       ? homebrew
       : name;
   final path = Platform.environment['PATH'] ?? '/usr/bin:/bin:/usr/sbin:/sbin';
+  final bundledNode = File('${executable.parent.path}/node');
+  final nodeRuntime = Platform.isMacOS && bundledNode.existsSync()
+      ? 'node:${bundledNode.path}'
+      : 'node';
   return Process.start(program, [
     '--ignore-config',
     '--no-plugin-dirs',
@@ -650,7 +654,7 @@ Future<Process> _startStreamProcess(Uri source, List<String> arguments) async {
     '--encoding',
     'utf-8',
     '--js-runtimes',
-    'node',
+    nodeRuntime,
     '--socket-timeout',
     '20',
     '--retries',

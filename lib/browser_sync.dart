@@ -613,7 +613,6 @@ class BrowserSync extends ChangeNotifier {
       await _clearLocalPasswords();
       await _quarkSessions?.clear();
       final downloadDefaults = DownloadSettings.defaults().toJson();
-      if (Platform.isAndroid) downloadDefaults.remove('directory');
       final revision = await compute(_resetBrowserFiles, (directory.path, downloadDefaults));
       browserProfileResets.value = (
         directory: directory.path,

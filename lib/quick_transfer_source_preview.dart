@@ -16,6 +16,8 @@ class QuickTransferFilePreview extends StatefulWidget {
     this.fileFor,
     this.readThumbnail,
     this.onRemove,
+    this.selected = const {},
+    this.onSelectionChanged,
     this.maxHeight,
   });
 
@@ -24,6 +26,8 @@ class QuickTransferFilePreview extends StatefulWidget {
   final File? Function(QuickTransferEntry)? fileFor;
   final Future<Uint8List?> Function(QuickTransferEntry)? readThumbnail;
   final ValueChanged<QuickTransferEntry>? onRemove;
+  final Set<QuickTransferEntry> selected;
+  final ValueChanged<Set<QuickTransferEntry>>? onSelectionChanged;
   final double? maxHeight;
 
   @override
@@ -44,11 +48,16 @@ class _QuickTransferFilePreviewState extends State<QuickTransferFilePreview> {
 
   @override
   Widget build(BuildContext context) {
+    String folderKey(Iterable<String> parts) {
+      final path = parts.join('/');
+      return Platform.isWindows ? path.toLowerCase() : path;
+    }
+
     final children = <String, List<QuickTransferEntry>>{};
     var folders = 0;
     int? bytes = 0;
     for (final entry in widget.entries) {
-      final parent = entry.path.take(entry.path.length - 1).join('/');
+      final parent = folderKey(entry.path.take(entry.path.length - 1));
       (children[parent] ??= []).add(entry);
       if (entry.directory) {
         folders++;
@@ -63,7 +72,7 @@ class _QuickTransferFilePreviewState extends State<QuickTransferFilePreview> {
     void append(String parent) {
       for (final entry in children[parent] ?? const <QuickTransferEntry>[]) {
         visible.add(entry);
-        final path = entry.path.join('/');
+        final path = folderKey(entry.path);
         if (_expandedFolders.contains(path)) append(path);
       }
     }
@@ -74,26 +83,65 @@ class _QuickTransferFilePreviewState extends State<QuickTransferFilePreview> {
       if (folders > 0) '$folders 个文件夹',
       if (bytes != null) formatTransferBytes(bytes),
     ].join(' · ');
+    final onSelectionChanged = widget.onSelectionChanged;
+    final selected = widget.selected;
+    final allSelected = selected.length == widget.entries.length;
+
+    Iterable<QuickTransferEntry> branch(QuickTransferEntry entry) sync* {
+      yield entry;
+      for (final child in children[folderKey(entry.path)] ?? const []) {
+        yield* branch(child);
+      }
+    }
+
     Widget tile(BuildContext context, int index) {
       final entry = visible[index];
       final path = entry.path.join('/');
-      final expanded = _expandedFolders.contains(path);
+      final folder = folderKey(entry.path);
+      final expanded = _expandedFolders.contains(folder);
       final file = widget.fileFor?.call(entry);
       final readThumbnail = widget.readThumbnail;
+      VoidCallback? select;
+      Widget? selectionControl;
+      if (onSelectionChanged != null) {
+        final group = branch(entry).toList();
+        final checked = group.every(selected.contains);
+        final partial = !checked && group.any(selected.contains);
+        void toggleSelection() => onSelectionChanged(
+          checked
+              ? selected.difference(group.toSet())
+              : {...selected, ...group},
+        );
+
+        select = toggleSelection;
+        selectionControl = Tooltip(
+          message: '选择 $path',
+          child: Checkbox(
+            value: partial ? null : checked,
+            tristate: true,
+            visualDensity: VisualDensity.compact,
+            onChanged: (_) => toggleSelection(),
+          ),
+        );
+      }
       return _FileTile(
         key: ValueKey(path),
         entry: entry,
         file: file,
         grid: _grid,
         expanded: expanded,
-        toggleFolder: children.containsKey(path)
+        toggleFolder: children.containsKey(folder)
             ? () => setState(() {
-                if (!_expandedFolders.remove(path)) _expandedFolders.add(path);
+                if (!_expandedFolders.remove(folder)) {
+                  _expandedFolders.add(folder);
+                }
               })
             : null,
         onRemove: widget.onRemove == null
             ? null
             : () => widget.onRemove!(entry),
+        select: select,
+        selectionControl: selectionControl,
         thumbnail: supportsQuickTransferThumbnail(entry)
             ? file != null && fileIconForName(entry.path.last) == 'file-video'
                   ? _thumbnails.forFile(file, entry)
@@ -134,9 +182,21 @@ class _QuickTransferFilePreviewState extends State<QuickTransferFilePreview> {
                         summary,
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
+                      if (onSelectionChanged != null)
+                        Text(
+                          '已选择 ${selected.length} / ${widget.entries.length} 项',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
                     ],
                   ),
                 ),
+                if (onSelectionChanged != null)
+                  TextButton(
+                    onPressed: () => onSelectionChanged(
+                      allSelected ? {} : widget.entries.toSet(),
+                    ),
+                    child: Text(allSelected ? '取消全选' : '全选'),
+                  ),
                 IconButton(
                   tooltip: _grid ? '切换到列表' : '切换到缩略图',
                   onPressed: () => setState(() => _grid = !_grid),
@@ -176,6 +236,8 @@ class _FileTile extends StatelessWidget {
     required this.expanded,
     required this.toggleFolder,
     required this.onRemove,
+    required this.select,
+    required this.selectionControl,
   });
 
   final QuickTransferEntry entry;
@@ -185,6 +247,8 @@ class _FileTile extends StatelessWidget {
   final bool expanded;
   final VoidCallback? toggleFolder;
   final VoidCallback? onRemove;
+  final VoidCallback? select;
+  final Widget? selectionControl;
 
   @override
   Widget build(BuildContext context) {
@@ -257,6 +321,7 @@ class _FileTile extends StatelessWidget {
             onPressed: onRemove,
             icon: const Icon(Icons.close_rounded, size: 17),
           );
+    final action = selectionControl ?? remove;
     final path = entry.path.join('/');
     if (!grid) {
       return ListTile(
@@ -264,7 +329,7 @@ class _FileTile extends StatelessWidget {
         contentPadding: EdgeInsetsDirectional.only(
           start: (entry.path.length - 1).clamp(0, 4) * 12.0,
         ),
-        onTap: toggleFolder,
+        onTap: toggleFolder ?? select,
         leading: ClipRRect(
           borderRadius: BorderRadius.circular(7),
           child: ColoredBox(
@@ -279,7 +344,7 @@ class _FileTile extends StatelessWidget {
         subtitle: Text(
           entry.directory ? '文件夹' : formatTransferBytes(entry.bytes ?? 0),
         ),
-        trailing: remove,
+        trailing: action,
       );
     }
     return Material(
@@ -291,16 +356,16 @@ class _FileTile extends StatelessWidget {
         children: [
           Tooltip(
             message: path,
-            child: InkWell(onTap: toggleFolder, child: preview),
+            child: InkWell(onTap: toggleFolder ?? select, child: preview),
           ),
-          if (remove != null)
+          if (action != null)
             PositionedDirectional(
               end: 2,
               top: 2,
               child: Material(
                 shape: const CircleBorder(),
                 color: colors.surface,
-                child: remove,
+                child: action,
               ),
             ),
         ],

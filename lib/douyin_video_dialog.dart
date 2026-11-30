@@ -33,7 +33,7 @@ class _DouyinVideoDialogState extends State<DouyinVideoDialog> {
   @override
   void initState() {
     super.initState();
-    if (Platform.isWindows || Platform.isAndroid || Platform.isMacOS) _readSession();
+    if (Platform.isWindows || Platform.isMacOS) _readSession();
     _resolve();
   }
 
@@ -126,7 +126,7 @@ class _DouyinVideoDialogState extends State<DouyinVideoDialog> {
                 title: video.title,
               ),
         children: [
-          if (Platform.isWindows || Platform.isAndroid || Platform.isMacOS)
+          if (Platform.isWindows || Platform.isMacOS)
             Wrap(
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [

@@ -169,11 +169,7 @@ void main() {
     final messenger = TestDefaultBinaryMessengerBinding
         .instance
         .defaultBinaryMessenger;
-    final channel = MethodChannel(
-      Platform.isWindows
-          ? 'clear_download/explorer'
-          : 'clear_download/android_downloads',
-    );
+    const channel = MethodChannel('clear_download/explorer');
     messenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call);
       return null;

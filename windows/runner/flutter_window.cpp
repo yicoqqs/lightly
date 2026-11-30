@@ -2311,6 +2311,10 @@ void FlutterWindow::ConfigureBrowserTabs() {
     if (method == "select") {
       ClearTabPreviewRegion();
       if (id != active_browser_tab_) CloseDockedDevTools();
+      const auto source_entry = args->find(EncodableValue("source"));
+      const auto* source = source_entry == args->end() ? nullptr :
+          std::get_if<std::string>(&source_entry->second);
+      const bool showing_tab_dialog = id == -2 && source && *source == "tab_dialog";
       const auto previous = browser_tabs_.find(active_browser_tab_);
       if (previous != browser_tabs_.end() && active_browser_tab_ != id) {
         if (browser_fullscreen_) {
@@ -2318,10 +2322,28 @@ void FlutterWindow::ConfigureBrowserTabs() {
           SetBrowserFullscreen(false);
         }
         CaptureTabPreview(active_browser_tab_);
-        ParkBrowserPane(previous->second.browser->GetHost()->GetWindowHandle());
+        const HWND pane = previous->second.browser->GetHost()->GetWindowHandle();
+        if (showing_tab_dialog) {
+          const HWND capture = GetCapture();
+          if (capture && (capture == pane || IsChild(pane, capture))) {
+            ReleaseCapture();
+          }
+        }
+        ParkBrowserPane(pane);
       }
       active_browser_tab_ = id;
       LayoutBrowserTab();
+      if (showing_tab_dialog && flutter_controller_) {
+        POINT point{};
+        if (GetCursorPos(&point)) {
+          const HWND view = flutter_controller_->view()->GetNativeWindow();
+          const HWND hovered = WindowFromPoint(point);
+          if (view && (hovered == view || IsChild(view, hovered))) {
+            // The hidden Chromium pane may have left a null cursor behind.
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+          }
+        }
+      }
     } else if (method == "close") {
       dropped_pdf_paths_.erase(id);
       pending_browser_tabs_.erase(id);
