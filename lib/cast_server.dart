@@ -410,7 +410,9 @@ class CastServer {
       final value = response.headers.value(name);
       if (value != null) out.headers.set(name, value);
     }
-    if (out.headers.value(HttpHeaders.contentTypeHeader) == null) {
+    final upstreamType = out.headers.contentType?.mimeType;
+    if (upstreamType == null ||
+        (contentType != null && upstreamType == 'application/octet-stream')) {
       out.headers.set(
         HttpHeaders.contentTypeHeader,
         contentType ?? 'application/octet-stream',

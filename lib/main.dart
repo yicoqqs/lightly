@@ -518,14 +518,18 @@ class _DownloadHomeState extends State<DownloadHome> {
     ).showSnackBar(SnackBar(content: Text(message)));
   }
 
-  Future<void> _castTaskVideo(DownloadTask task) async {
-    final file = task.outputPath == null ? null : _completedVideoFile(task);
-    if (file == null || !file.existsSync()) {
+  Future<void> _castTaskVideo(
+    DownloadTask task,
+    String media, {
+    required bool completed,
+  }) async {
+    if (completed && !File(media).existsSync()) {
       _showTaskMessage('找不到下载的视频');
       return;
     }
-    final path = file.absolute.path;
-    final historyForFile = _isDesktop ? _historyForCompletedVideo : null;
+    if (!mounted || !tasks.contains(task)) return;
+    final history = _videoHistory(task);
+    final historyForFile = completed ? _historyForCompletedVideo : null;
     final manager = CastManager.instance;
     var connecting = false;
     final session = await showDialog<CastSession>(
@@ -547,13 +551,17 @@ class _DownloadHomeState extends State<DownloadHome> {
                 onDevice: (device) async {
                   update(() => connecting = true);
                   try {
-                    final playlist = _isDesktop
-                        ? await VideoPlaylist.load(path)
+                    final playlist = completed
+                        ? await VideoPlaylist.load(media)
                         : null;
                     if (!dialogContext.mounted) return null;
+                    if (!mounted || !tasks.contains(task)) {
+                      Navigator.pop(dialogContext);
+                      return null;
+                    }
                     final session = await manager.start(
                       device: device,
-                      media: path,
+                      media: media,
                       page: '',
                       title: task.displayName,
                       position: Duration(milliseconds: task.playbackPositionMs),
@@ -561,10 +569,12 @@ class _DownloadHomeState extends State<DownloadHome> {
                       resumePosition: historyForFile == null
                           ? null
                           : (path) => historyForFile(path)?.resumePosition() ?? 0,
-                      savePosition: historyForFile == null
-                          ? null
-                          : (path, position) =>
-                                historyForFile(path)?.onProgress(position),
+                      savePosition: (path, position) {
+                        final entry = path == media
+                            ? history
+                            : historyForFile?.call(path);
+                        entry?.onProgress(position);
+                      },
                     );
                     if (dialogContext.mounted) {
                       Navigator.pop(dialogContext, session);
@@ -1499,6 +1509,7 @@ class _DownloadHomeState extends State<DownloadHome> {
     DownloadTask task, {
     bool Function()? stillRequested,
     bool startOver = false,
+    bool castDirectly = false,
   }) async {
     bool canContinue() =>
         mounted && tasks.contains(task) && (stillRequested?.call() ?? true);
@@ -1530,12 +1541,20 @@ class _DownloadHomeState extends State<DownloadHome> {
       }
       if (!canContinue()) return;
       final completed = task.state == 'complete';
+      if (completed && task.outputPath == null) {
+        _showTaskMessage('找不到下载的视频');
+        return;
+      }
       final media = completed
           ? (_isDesktop
                 ? _completedVideoFile(task).absolute.path
                 : task.outputPath!)
           : (await engine.previewUri(task.gid!)).toString();
       if (!mounted || !canContinue()) return;
+      if (castDirectly) {
+        await _castTaskVideo(task, media, completed: completed);
+        return;
+      }
       final title = task.filename ?? '视频播放';
       if (Platform.isMacOS) {
         final position = await _linuxFiles.invokeMethod<int>('playMedia', {
@@ -1583,20 +1602,12 @@ class _DownloadHomeState extends State<DownloadHome> {
         '--',
         media,
       ], mode: ProcessStartMode.detached);
-    } on ProcessException {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('找不到 mpv，请安装后重试'),
-          ),
-        );
-      }
+    } on ProcessException catch (error) {
+      _showTaskMessage(
+        castDirectly ? '无法开始投屏：$error' : '找不到 mpv，请安装后重试',
+      );
     } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('无法开始播放：$error')));
-      }
+      _showTaskMessage('无法开始${castDirectly ? '投屏' : '播放'}：$error');
     } finally {
       _startingPlayback.remove(task);
       if (mounted) setState(() {});
@@ -3102,6 +3113,7 @@ class _DownloadHomeState extends State<DownloadHome> {
     final available = task.pendingAction == null;
     final http = task.gid?.startsWith('http-') == true;
     final playable = showsTaskPlayback(task);
+    final canStartPlayback = available && !_startingPlayback.contains(task);
     final item = _taskMenuItem;
     final action = await showMenu<String>(
       context: context,
@@ -3115,10 +3127,11 @@ class _DownloadHomeState extends State<DownloadHome> {
             'play',
             task.state == 'complete' ? '播放视频' : '边下边看',
             Icons.play_circle_outline,
-            enabled: available && !_startingPlayback.contains(task),
+            enabled: canStartPlayback,
           ),
-        if (playable && task.state == 'complete')
-          item('cast', '投屏到电视', Icons.cast, enabled: available),
+        if (playable &&
+            (task.state == 'complete' || Platform.isWindows || Platform.isMacOS))
+          item('cast', '投屏到电视', Icons.cast, enabled: canStartPlayback),
         if (canToggleTask(task))
           item(
             'toggle',
@@ -3149,7 +3162,7 @@ class _DownloadHomeState extends State<DownloadHome> {
       case 'play':
         await playTask(task);
       case 'cast':
-        await _castTaskVideo(task);
+        await playTask(task, castDirectly: true);
       case 'toggle':
         await toggleTask(task);
       case 'folder':

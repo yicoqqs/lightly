@@ -884,11 +884,18 @@ void main() {
     expect(copied, url);
   });
 
-  testWidgets('puts TV casting directly below play for completed videos', (
+  testWidgets('puts TV casting below playback in video task menus', (
     tester,
   ) async {
+    final engine = FakeDownloadEngine()..currentStatus = 'active';
     final history = TaskHistoryStore.memory()
       ..save([
+        {
+          'source': 'https://example.com/sample.mp4',
+          'kind': 'HTTP 文件',
+          'gid': 'http-video-test',
+          'state': 'active',
+        },
         {
           'filename': '找不到的视频.mp4',
           'outputPath': '找不到的视频.mp4',
@@ -906,37 +913,47 @@ void main() {
       MaterialApp(
         theme: ThemeData(splashFactory: InkRipple.splashFactory),
         home: DownloadHome(
-          downloadEngine: FakeDownloadEngine(),
+          downloadEngine: engine,
           historyStore: history,
           settingsStore: testSettings(),
         ),
       ),
     );
+    await tester.pumpAndSettle();
+
+    Future<void> openTaskMenu(String name) async {
+      await tester.tap(
+        find.text(name),
+        kind: PointerDeviceKind.mouse,
+        buttons: kSecondaryMouseButton,
+      );
+      await tester.pumpAndSettle();
+    }
+
+    Iterable<String?> menuActions() => tester
+        .widgetList<PopupMenuItem<String>>(find.byType(PopupMenuItem<String>))
+        .map((item) => item.value);
+
+    await openTaskMenu('sample.mp4');
+    expect(menuActions().take(2), ['play', 'cast']);
+    await tester.tap(find.text('投屏到电视'));
+    await tester.pumpAndSettle();
+    expect(engine.previewRequests, ['http-video-test']);
+    expect(find.widgetWithText(AlertDialog, '投屏到电视'), findsOneWidget);
+    await tester.tap(find.widgetWithText(TextButton, '关闭'));
+    await tester.pumpAndSettle();
+
     await tester.tap(find.text('已完成').first);
     await tester.pumpAndSettle();
-    await tester.tapAt(
-      tester.getCenter(find.text('找不到的视频.mp4')),
-      kind: PointerDeviceKind.mouse,
-      buttons: kSecondaryMouseButton,
-    );
-    await tester.pumpAndSettle();
-    final actions = tester
-        .widgetList<PopupMenuItem<String>>(find.byType(PopupMenuItem<String>))
-        .map((item) => item.value)
-        .toList();
-    expect(actions.take(3), ['play', 'cast', 'folder']);
+    await openTaskMenu('找不到的视频.mp4');
+    expect(menuActions().take(3), ['play', 'cast', 'folder']);
     await tester.tap(find.text('投屏到电视'));
     await tester.pumpAndSettle();
     expect(find.text('找不到下载的视频'), findsOneWidget);
 
-    await tester.tapAt(
-      tester.getCenter(find.text('report.zip')),
-      kind: PointerDeviceKind.mouse,
-      buttons: kSecondaryMouseButton,
-    );
-    await tester.pumpAndSettle();
+    await openTaskMenu('report.zip');
     expect(find.text('投屏到电视'), findsNothing);
-  }, skip: !Platform.isWindows);
+  }, skip: !(Platform.isWindows || Platform.isMacOS));
 
   testWidgets('completed task remains in history after reopening', (
     tester,
@@ -1520,6 +1537,7 @@ class FakeDownloadEngine extends DownloadEngine {
   }
 
   bool readyCalled = false;
+  final previewRequests = <String>[];
   String? submittedUrl;
   String? submittedDouyinTitle;
   String? submittedAmule;
@@ -1621,6 +1639,12 @@ class FakeDownloadEngine extends DownloadEngine {
         {'path': outputPath},
       ],
   };
+
+  @override
+  Future<Uri> previewUri(String gid) async {
+    previewRequests.add(gid);
+    return Uri.http('127.0.0.1:8181', '/preview/$gid');
+  }
 
   @override
   Future<void> pause(String gid) async {

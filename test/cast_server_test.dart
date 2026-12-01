@@ -72,4 +72,46 @@ void main() {
     expect(lines[3], contains('/cast/'));
     expect(lines[3], contains('/proxy?u='));
   });
+
+  test('forwards TV range requests to the download preview', () async {
+    final preview = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => preview.close(force: true));
+    const previewPath = '/preview/http-test/test-token';
+    final forwarded = <(String, String?)>[];
+    preview.listen((request) async {
+      forwarded.add((
+        request.uri.path,
+        request.headers.value(HttpHeaders.rangeHeader),
+      ));
+      final response = request.response;
+      response.statusCode = HttpStatus.partialContent;
+      response.headers.contentType = ContentType.binary;
+      response.headers.set(HttpHeaders.contentRangeHeader, 'bytes 7-9/20');
+      response.contentLength = 3;
+      response.add([7, 8, 9]);
+      await response.close();
+    });
+
+    final server = await CastServer.start(
+      media: Uri.http('127.0.0.1:${preview.port}', previewPath).toString(),
+      page: '',
+      title: 'video.mkv',
+      host: '127.0.0.1',
+    );
+    addTearDown(server.close);
+    final client = HttpClient();
+    addTearDown(() => client.close(force: true));
+    final request = await client.getUrl(Uri.parse(server.playUrl));
+    request.headers.set(HttpHeaders.rangeHeader, 'bytes=7-9');
+    final response = await request.close();
+    final data = await response.expand((chunk) => chunk).toList();
+    expect(forwarded, [(previewPath, 'bytes=7-9')]);
+    expect(response.statusCode, HttpStatus.partialContent);
+    expect(
+      response.headers.value(HttpHeaders.contentRangeHeader),
+      'bytes 7-9/20',
+    );
+    expect(response.headers.contentType?.mimeType, 'video/x-matroska');
+    expect(data, [7, 8, 9]);
+  });
 }
