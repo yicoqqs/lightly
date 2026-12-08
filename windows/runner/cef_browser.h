@@ -5,6 +5,7 @@
 #include "include/cef_browser.h"
 #include "include/cef_request_context.h"
 
+#include <cstdint>
 #include <functional>
 #include <string>
 
@@ -30,11 +31,15 @@ void PrepareBrowserProfile();
 void ShutdownCef();
 CefRefPtr<CefRequestContext> BrowserContext(bool persistent);
 CefRefPtr<CefFrame> GetLiveBrowserMainFrame(const CefRefPtr<CefBrowser>& browser);
+int64_t PendingCefCertificateRequest(const CefRefPtr<CefBrowser>& browser);
+bool ContinueCefCertificateRequest(const CefRefPtr<CefBrowser>& browser, int64_t request);
 
 using NavigationFilter = std::function<bool(const CefString&)>;
 using BrowserMessage = std::function<void(std::string)>;
 using BrowserDownload = std::function<void(std::string, std::string)>;
 using BrowserOpenLink = std::function<void(const CefString&, cef_window_open_disposition_t)>;
+using BrowserTranslationComparison =
+    std::function<bool(CefRefPtr<CefBrowser>, bool execute)>;
 using BrowserCastCommand = std::function<void(
     std::string frame_id, std::string page_url, std::string command)>;
 using DevToolsPopup = std::function<void(CefWindowInfo&, CefRefPtr<CefClient>&,
@@ -64,9 +69,13 @@ bool OpenCefTabAsync(
     std::function<void(const CefString&)> on_view_source,
     std::function<void(CefRefPtr<CefBrowser>, bool)> on_fullscreen,
     BrowserOpenLink on_open_link,
-    std::function<void(int)> on_closed);
+    std::function<void(int)> on_closed,
+    std::function<void(CefRefPtr<CefBrowser>)> on_document_changed,
+    BrowserTranslationComparison on_translation_comparison);
 void ClearCefSiteStorage(HWND parent, CefRefPtr<CefRequestContext> context,
                          std::string origin, std::function<void(bool)> done);
+void OpenBergamotBrowser(const std::wstring& model_path,
+                         std::function<void(CefRefPtr<CefBrowser>)> ready);
 void ResizeCefBrowser(HWND parent, CefRefPtr<CefBrowser> browser);
 void DownloadSiteIcon(CefRefPtr<CefBrowser> browser, const CefString& url,
                       std::function<void(CefString)> done);

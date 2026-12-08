@@ -9,6 +9,7 @@ $buildRoot = Join-Path $projectRoot 'build/windows'
 $localRun = Join-Path $buildRoot 'local-run'
 $app = Join-Path $localRun 'lightly.exe'
 $legacyAppFiles = 'clear_download.exe', 'clear_download.dll', 'clear_download_cleanup.exe'
+$videoToolFiles = 'yt-dlp.exe', 'node.exe', 'ffmpeg.exe', 'ffprobe.exe'
 
 function Assert-LocalBuild([string]$directory, [switch]$AllowLegacyName) {
     $appFiles = if ($AllowLegacyName -and
@@ -64,6 +65,11 @@ function Stop-LocalBuildProcesses([string[]]$directories) {
             break
         }
     }
+}
+
+function Add-LocalVideoTools([string]$directory) {
+    & (Join-Path $PSScriptRoot 'prepare-youtube.ps1') -Destination $directory
+    & (Join-Path $PSScriptRoot 'prepare-ffmpeg.ps1') -Destination $directory
 }
 
 if (!$SkipBuild) {
@@ -176,6 +182,7 @@ if (!$SkipBuild) {
         }
         Copy-Item -LiteralPath 'rust-http-engine/target/release/clear_http_engine.exe' -Destination $staging -Force
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'engine-watchdog.ps1'), (Join-Path $PSScriptRoot 'start-engine-watchdog.ps1') -Destination $staging -Force
+        Add-LocalVideoTools $staging
 
         Assert-LocalBuild $staging
         Stop-LocalBuildProcesses @($localRun, (Join-Path $asciiRoot 'build/windows/local-run'))
@@ -211,6 +218,14 @@ if (!$SkipBuild) {
 }
 
 Assert-LocalBuild $localRun
+if ($SkipBuild -and ($videoToolFiles | Where-Object {
+    !(Test-Path -LiteralPath (Join-Path $localRun $_) -PathType Leaf)
+})) {
+    if ((Get-Item -LiteralPath $localRun -Force).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+        throw "Unexpected local build directory link: $localRun."
+    }
+    Add-LocalVideoTools $localRun
+}
 if ($BuildOnly) {
     Write-Host $app
 } else {

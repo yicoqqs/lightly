@@ -44,13 +44,31 @@ jobs:
           xcodebuild -version
       - name: Test shared Flutter code
         run: flutter test
+      - name: Prepare Intel video download tools
+        run: bash scripts/build-macos-video-tools.sh "$RUNNER_TEMP/lightly-video-tools"
       - name: Build the Intel disk image
+        id: package
+        env:
+          LIGHTLY_MACOS_FFMPEG: ${{ runner.temp }}/lightly-video-tools/ffmpeg
+          LIGHTLY_MACOS_FFPROBE: ${{ runner.temp }}/lightly-video-tools/ffprobe
+          LIGHTLY_MACOS_YTDLP: ${{ runner.temp }}/lightly-video-tools/yt-dlp
+          LIGHTLY_MACOS_NODE: ${{ runner.temp }}/lightly-video-tools/node
+          LIGHTLY_MACOS_VIDEO_LICENSES: ${{ runner.temp }}/lightly-video-tools/licenses
         run: bash scripts/build-macos.sh
+      - name: Check the bundled video download tools
+        shell: bash
+        run: |
+          bin=build/macos/Build/Products/Release/lightly.app/Contents/MacOS
+          "$bin/ffmpeg" -version
+          "$bin/ffprobe" -version
+          "$bin/yt-dlp" --version
+          "$bin/node" --version
       - name: Exercise the bundled HTTP and BT engine
         env:
           CLEAR_DOWNLOAD_HTTP_ENGINE_PATH: ${{ github.workspace }}/build/macos/Build/Products/Release/lightly.app/Contents/MacOS/clear_http_engine
         run: python3 scripts/http_integrity_test.py
       - name: Check that the packaged application starts
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         shell: bash
         run: |
           binary=build/macos/Build/Products/Release/lightly.app/Contents/MacOS/lightly
@@ -63,6 +81,7 @@ jobs:
             exit 1
           fi
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         with:
           name: lightly-macos-x86_64
           path: dist/lightly-macos-x86_64.dmg

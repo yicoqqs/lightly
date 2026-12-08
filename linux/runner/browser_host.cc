@@ -3,8 +3,12 @@
 #include "../../native/cef_favicon_download.h"
 #include "../../native/cef_tab_media.h"
 #include "../../native/cef_tab_screenshot.h"
+#include "../../native/cef_web_popup.h"
+#include "../../native/cef_page_translation.h"
+#include "../../native/cef_extension_urls.h"
 #include "browser_device_preview.h"
 #include "cef_devtools_client.h"
+#include "web_video_controls.h"
 #include "include/cef_client.h"
 #include "include/cef_command_ids.h"
 #include "include/cef_navigation_entry.h"
@@ -214,6 +218,7 @@ class Client final : public CefClient,
   void OnLoadingStateChange(CefRefPtr<CefBrowser>, bool loading, bool, bool) override;
   void OnLoadingProgressChange(CefRefPtr<CefBrowser>, double progress) override;
   void OnLoadStart(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, TransitionType) override;
+  void OnLoadEnd(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, int status) override;
   void OnFrameDetached(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame) override;
   void OnGotFocus(CefRefPtr<CefBrowser>) override;
   void OnFaviconURLChange(CefRefPtr<CefBrowser> browser,
@@ -239,10 +244,7 @@ class Client final : public CefClient,
                         const CefString& url, cef_window_open_disposition_t disposition,
                         bool user_gesture) override;
   bool OnBeforeBrowse(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,
-                      CefRefPtr<CefRequest> request, bool, bool) override {
-    const auto url = request->GetURL().ToString();
-    return frame->IsMain() && url != "about:blank" && !PageUrl(url);
-  }
+                      CefRefPtr<CefRequest> request, bool, bool) override;
   bool OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int,
                      const CefString& url, const CefString&,
                      cef_window_open_disposition_t disposition, bool user_gesture,
@@ -257,6 +259,7 @@ class Client final : public CefClient,
   void UpdateMedia(CefRefPtr<CefFrame> frame, bool playing);
 
   std::shared_ptr<TabRoute> route_;
+  CefRefPtr<lightly::WebPopupClient> web_popups_;
   std::set<std::string> playing_frames_;
   unsigned favicon_request_ = 0;
   IMPLEMENT_REFCOUNTING(Client);
@@ -388,9 +391,14 @@ class Surface {
     if (state) Send("state", state);
   }
 
+  bool AllowsPageUrl(const std::string& url) const {
+    return PageUrl(url) ||
+           (!private_window_ && lightly::IsExtensionManagementUrl(url));
+  }
+
   void Address(int id, std::string url) {
     auto it = tabs_.find(id);
-    if (it == tabs_.end() || !PageUrl(url)) return;
+    if (it == tabs_.end() || !AllowsPageUrl(url)) return;
     auto& tab = it->second;
     if (tab.url != url) ResetTabImages(tab);
     tab.url = std::move(url);
@@ -599,6 +607,7 @@ class Surface {
     std::shared_ptr<TabRoute> route;
     CefRefPtr<CefRegistration> bookmark_background_registration;
     CefRefPtr<CefRegistration> preview_registration;
+    CefRefPtr<CefRegistration> translation_registration;
     CefWindowHandle embedded_parent = kNullWindowHandle;
     BrowserDevicePreview device;
     std::string url;
@@ -1335,7 +1344,7 @@ class Surface {
   }
 
   bool Navigate(int id, const std::string& url) {
-    if (!window_ || closing_ || id < 0 || !PageUrl(url)) return false;
+    if (!window_ || closing_ || id < 0 || !AllowsPageUrl(url)) return false;
     auto [it, created] = tabs_.try_emplace(id);
     auto& tab = it->second;
     if (tab.url != url) ResetTabImages(tab);
@@ -1418,6 +1427,20 @@ class Surface {
         fl_method_call_respond_error(call, "invalid_address", nullptr, nullptr, nullptr);
         return;
       }
+    } else if (method == "evaluatePageTranslation") {
+      const auto script = String(args, "script");
+      if (!browser || !browser->IsValid() || it->second.closing || script.empty() ||
+          script.size() > lightly::PageTranslationObserver::kMaxScriptBytes) {
+        return Respond(call);
+      }
+      auto reply = std::shared_ptr<FlMethodCall>(
+          FL_METHOD_CALL(g_object_ref(call)), g_object_unref);
+      it->second.translation_registration = lightly::PageTranslationObserver::Evaluate(
+          browser->GetHost(), script, [reply](std::string value) {
+            Respond(reply.get(), value.empty() ? nullptr : fl_value_new_string(value.c_str()));
+          });
+      if (!it->second.translation_registration) Respond(call);
+      return;
     } else if (method == "tabStripBounds" || method == "tabDragUpdate" ||
                method == "tabDragDrop" || method == "tabDragCancel") {
       return CallTabDrag(method, call, args, id);
@@ -1748,7 +1771,10 @@ std::pair<Surface*, double> Surface::TabDropTarget(double x, double y) const {
 void Client::OnAfterCreated(CefRefPtr<CefBrowser> browser) {
   route_->surface->Ready(route_->id, browser);
 }
-void Client::OnBeforeClose(CefRefPtr<CefBrowser>) { route_->surface->Closed(route_->id); }
+void Client::OnBeforeClose(CefRefPtr<CefBrowser>) {
+  if (web_popups_) web_popups_->Close();
+  route_->surface->Closed(route_->id);
+}
 void Client::OnAddressChange(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                              const CefString& url) {
   if (!frame->IsMain()) return;
@@ -1771,6 +1797,15 @@ void Client::OnLoadingProgressChange(CefRefPtr<CefBrowser>, double progress) {
 }
 void Client::OnLoadStart(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, TransitionType) {
   UpdateMedia(frame, false);
+}
+void Client::OnLoadEnd(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, int status) {
+  const auto url = frame->GetURL();
+  if (status >= 200 && status < 400 && WebUrl(url.ToString())) {
+    static const auto script = std::string("{const videoInfoOnly = true;\n")
+        .append(reinterpret_cast<const char*>(kWebVideoControls), sizeof(kWebVideoControls))
+        .append("\n}");
+    frame->ExecuteJavaScript(script, url, 1);
+  }
 }
 void Client::OnFrameDetached(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame) {
   UpdateMedia(frame, false);
@@ -1888,6 +1923,13 @@ bool Client::OnContextMenuCommand(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
   route_->surface->OpenDevTools(route_->id, CefPoint(params->GetXCoord(), params->GetYCoord()));
   return true;
 }
+bool Client::OnBeforeBrowse(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,
+                            CefRefPtr<CefRequest> request, bool, bool) {
+  const auto url = request->GetURL().ToString();
+  return frame->IsMain() && url != "about:blank" &&
+         !route_->surface->AllowsPageUrl(url);
+}
+
 bool Client::OnOpenURLFromTab(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
                              const CefString& url, cef_window_open_disposition_t disposition,
                              bool user_gesture) {
@@ -1904,11 +1946,19 @@ bool Client::OnOpenURLFromTab(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
   }
 }
 bool Client::OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int,
-                           const CefString& url, const CefString&,
+                           const CefString& url, const CefString& frame_name,
                            cef_window_open_disposition_t disposition, bool user_gesture,
-                           const CefPopupFeatures&, CefWindowInfo&, CefRefPtr<CefClient>&,
+                           const CefPopupFeatures& features, CefWindowInfo&, CefRefPtr<CefClient>& client,
                            CefBrowserSettings&, CefRefPtr<CefDictionaryValue>&, bool*) {
-  if (user_gesture) route_->surface->OpenLink(url.ToString(), disposition);
+  if (!user_gesture) return true;
+  if (lightly::NeedsWebPopupWindow(url, frame_name, disposition, features) &&
+      disposition != CEF_WOD_NEW_PICTURE_IN_PICTURE) {
+    if (!lightly::CanNavigateWebPopup(url)) return true;
+    if (!web_popups_) web_popups_ = new lightly::WebPopupClient;
+    client = web_popups_;
+    return false;
+  }
+  route_->surface->OpenLink(url.ToString(), disposition);
   return true;
 }
 bool Client::OnBeforeDownload(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem> item,
@@ -1958,8 +2008,9 @@ void BrowserHost::Shutdown() {
   // starts tearing down Chromium's profiles and browser information.
   for (auto& surface : surfaces) surface->BeginShutdown();
   const auto deadline = g_get_monotonic_time() + 2 * G_TIME_SPAN_SECOND;
-  while (std::any_of(surfaces.begin(), surfaces.end(),
-                     [](const auto& surface) { return surface->HasOpenSurface(); }) &&
+  while ((lightly::WebPopupClient::HasOpenWindows() ||
+          std::any_of(surfaces.begin(), surfaces.end(),
+                      [](const auto& surface) { return surface->HasOpenSurface(); })) &&
          g_get_monotonic_time() < deadline) {
     CefDoMessageLoopWork();
     if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(1000);

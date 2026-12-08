@@ -40,8 +40,14 @@ target_compile_definitions(${BINARY_NAME} PRIVATE "NOMINMAX")
 # Add dependency libraries and include directories. Add any application-specific
 # dependencies here.
 target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app)
-target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib" "shell32.lib" "comctl32.lib" "propsys.lib" "advapi32.lib" "ole32.lib")
+target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib" "gdiplus.lib" "shell32.lib" "comctl32.lib" "propsys.lib" "advapi32.lib" "ole32.lib")
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
+
+target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+include(../../native/web_video_controls.cmake)
+include(../../native/web_playback_preferences.cmake)
+set_property(SOURCE cef_browser.cpp APPEND PROPERTY OBJECT_DEPENDS "${web_video_controls_header}")
+set_property(SOURCE cef_browser.cpp APPEND PROPERTY OBJECT_DEPENDS "${web_playback_preferences_header}")
 
 include(cef.cmake)
 
@@ -50,7 +56,7 @@ target_compile_features(clear_video_player PRIVATE cxx_std_17)
 target_compile_options(clear_video_player PRIVATE /W4 /WX /wd4191 /utf-8 /EHsc)
 set_property(TARGET clear_video_player PROPERTY
   MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-target_link_libraries(clear_video_player PRIVATE user32 gdi32 comctl32 dwmapi)
+target_link_libraries(clear_video_player PRIVATE user32 gdi32 comctl32 dwmapi advapi32)
 add_dependencies(${BINARY_NAME}_runtime clear_video_player)
 install(TARGETS clear_video_player RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
   COMPONENT Runtime)

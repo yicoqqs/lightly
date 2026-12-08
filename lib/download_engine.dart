@@ -4,9 +4,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:cryptography/cryptography.dart';
-import 'package:flutter/services.dart';
 
-import 'android_storage.dart';
 import 'amule_engine.dart';
 import 'desktop_paths.dart';
 import 'ed2k_engine.dart';
@@ -88,27 +86,20 @@ class DownloadEngine {
       await _callAt(_port, 'setDownloadTaskLimit', [_taskLimit]);
       return;
     }
-    final android = Platform.isAndroid;
-    if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS && !android) {
+    if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS) {
       throw StateError('当前平台尚未接入下载引擎');
     }
-    final appDir = android
-        ? Directory(AndroidStorage.nativeLibraries)
-        : File(Platform.resolvedExecutable).parent;
+    final appDir = File(Platform.resolvedExecutable).parent;
     final override =
         Platform.environment['CLEAR_DOWNLOAD_ENGINE_PATH'] ??
         Platform.environment['CLEAR_DOWNLOAD_HTTP_ENGINE_PATH'];
     final binary = File(
       override ??
-          (android
-              ? '${appDir.path}/libclear_http_engine.so'
-              : '${appDir.path}${Platform.pathSeparator}'
-                    'clear_http_engine${Platform.isWindows ? '.exe' : ''}'),
+          '${appDir.path}${Platform.pathSeparator}'
+              'clear_http_engine${Platform.isWindows ? '.exe' : ''}',
     );
     if (!await binary.exists()) throw StateError('程序目录缺少 Rust 下载引擎');
-    final local = android
-        ? AndroidStorage.files
-        : desktopDataPath;
+    final local = desktopDataPath;
     if (local == null) throw StateError('无法确定用户数据目录');
     final stateDir = Directory(
       Platform.environment['CLEAR_DOWNLOAD_ENGINE_STATE_DIR'] ??
@@ -141,27 +132,6 @@ class DownloadEngine {
         if (_httpLimitBytes > 0) {
           await _callAt(_port, 'setHttpDownloadLimit', [_httpLimitBytes]);
         }
-        if (android) {
-          try {
-            await _syncAndroidQuarkSession();
-          } on PlatformException {
-            // An unavailable Keystore session must not block unrelated downloads.
-          } on StateError {
-            // Reconnecting the account can repair an invalid stored session.
-          }
-            try {
-              final uc = await androidQuarkLogin.invokeMapMethod<String, String>(
-                'readUcAccount',
-              );
-              if (uc != null) {
-                await _callAt(_port, 'setUcAccount', [uc['nickname'], uc['cookie']]);
-              }
-            } on PlatformException {
-              // UC can still preview and download as a guest.
-            } on StateError {
-              // An expired or invalid session can be reconnected from settings.
-            }
-        }
         if (Platform.isWindows && override == null) {
           await _launchWatchdog(appDir, _ownedPid!, _port);
         }
@@ -174,33 +144,6 @@ class DownloadEngine {
     if (_ownedPid case final pid?) Process.killPid(pid);
     _ownedPid = null;
     throw StateError('Rust 下载引擎未响应：$lastError');
-  }
-
-  Future<void> _androidQuarkUpdate = Future.value();
-
-  Future<void> _syncAndroidQuarkSession() {
-    final update = _androidQuarkUpdate.then((_) async {
-      final account = await androidQuarkLogin.invokeMapMethod<String, String>(
-        'readSyncAccount',
-      );
-      if (account == null) {
-        await _callAt(_port, 'clearQuarkAccount');
-      } else {
-        await _callAt(_port, 'setQuarkAccount', [
-          account['nickname'],
-          account['cookie'],
-        ]);
-      }
-    });
-    _androidQuarkUpdate = update.then<void>((_) {}, onError: (Object _) {});
-    return update;
-  }
-
-  Future<void> updateAndroidQuarkSession() async {
-    if (Platform.isAndroid && _ready != null) {
-      await ensureReady();
-      await _syncAndroidQuarkSession();
-    }
   }
 
   Future<void> _launchWatchdog(
@@ -343,6 +286,7 @@ class DownloadEngine {
     required int connections,
     required String title,
     String? audio,
+    List<String> audioBackups = const [],
   }) async =>
       await call('addUri', [
             [source],
@@ -351,6 +295,7 @@ class DownloadEngine {
               'split': '${connections.clamp(1, 32)}',
               'bilibiliTitle': title,
               if (audio != null) 'bilibiliAudio': audio,
+              if (audioBackups.isNotEmpty) 'bilibiliAudioBackups': audioBackups,
             },
           ])
           as String;

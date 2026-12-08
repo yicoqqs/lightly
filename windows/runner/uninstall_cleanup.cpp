@@ -19,7 +19,7 @@ bool OwnedFile(std::wstring name) {
   });
   constexpr const wchar_t* names[] = {
       L"bookmarks.json", L"bookmarks-bar.json", L"browser-settings.json",
-      L"browser-history.json", L"settings.json", L"tasks.json",
+      L"browser-history.json", L"video-playback-records.json", L"settings.json", L"tasks.json",
       L"sync-config.json", L"sync-device.json", L"sync-baseline.json",
       L"sync-state-v2.json", L"sync-outbox-v2.json", L"sync-pending.json",
       L"sync-run", L"passwords-changed", L"browser-data-reset"};

@@ -2,6 +2,7 @@
 
 #include "include/cef_frame.h"
 #include "include/cef_v8.h"
+#include "web_playback_preferences.h"
 
 namespace lightly {
 
@@ -62,6 +63,7 @@ inline void InstallTabMedia(CefRefPtr<CefFrame> frame,
   CefRefPtr<CefV8Value> value;
   CefRefPtr<CefV8Exception> exception;
   context->Eval(kTabMediaScript, frame->GetURL(), 1, value, exception);
+  context->Eval(kWebPlaybackPreferences, frame->GetURL(), 1, value, exception);
 }
 
 }  // namespace lightly

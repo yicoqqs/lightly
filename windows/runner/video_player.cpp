@@ -14,9 +14,12 @@
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <string>
 #include <thread>
+
+#include "window_cursor.h"
 
 namespace {
 struct MpvNode;
@@ -114,6 +117,25 @@ constexpr SpeedOption kSpeeds[] = {
     {L"1.5×", "1.5", 1.5},
     {L"2×", "2", 2.0},
 };
+constexpr wchar_t kPlaybackSettings[] = L"Software\\ClearDownload\\VideoPlayer";
+constexpr wchar_t kSavedVolume[] = L"Volume";
+constexpr wchar_t kSavedSpeed[] = L"SpeedIndex";
+
+int PlaybackPreference(const wchar_t* name, int fallback, int maximum) {
+  DWORD stored = 0;
+  DWORD size = sizeof(stored);
+  if (RegGetValueW(HKEY_CURRENT_USER, kPlaybackSettings, name, RRF_RT_REG_DWORD,
+                   nullptr, &stored, &size) != ERROR_SUCCESS ||
+      stored > static_cast<DWORD>(maximum)) return fallback;
+  return static_cast<int>(stored);
+}
+
+void SavePlaybackPreference(const wchar_t* name, int value) {
+  const auto stored = static_cast<DWORD>(value);
+  RegSetKeyValueW(HKEY_CURRENT_USER, kPlaybackSettings, name, REG_DWORD,
+                 &stored, sizeof(stored));
+}
+
 constexpr UINT_PTR kRefresh = 1;
 constexpr UINT_PTR kFullscreenHintTimer = 2;
 constexpr UINT_PTR kFullscreenDockTimer = 3;
@@ -137,9 +159,27 @@ struct SavedTracks {
   std::string external_subtitle;
 };
 
+using VideoTabMoveReply = void (*)(int);
+
+struct VideoPlaybackInfo {
+  int64_t width = 0;
+  int64_t height = 0;
+  double bitrate = 0;
+  double fps = 0;
+};
+
+struct VideoPlaybackDetails {
+  VideoPlaybackInfo source;
+  int64_t output_width = 0;
+  int64_t output_height = 0;
+  double output_fps = -1;
+};
+
 struct VideoTab {
   std::mutex mutex;
   HWND window = nullptr;
+  HWND requested_parent = nullptr;
+  VideoTabMoveReply move_reply = nullptr;
   RECT bounds{};
   int clip_bottom = 0;
   RECT popup_clip{};
@@ -149,7 +189,31 @@ struct VideoTab {
   std::string tracks_json = "null";
   std::string subtitle_path;
   std::string timeline_json = "null";
+  VideoPlaybackDetails video_info;
   bool closing = false;
+
+  void FinishMove(HWND parent, bool moved) {
+    VideoTabMoveReply reply = nullptr;
+    {
+      std::lock_guard guard(mutex);
+      if (parent != requested_parent) return;
+      requested_parent = nullptr;
+      reply = std::exchange(move_reply, nullptr);
+    }
+    if (reply) reply(moved ? 1 : 0);
+  }
+
+  void WindowClosed() {
+    VideoTabMoveReply reply = nullptr;
+    {
+      std::lock_guard guard(mutex);
+      closing = true;
+      window = nullptr;
+      requested_parent = nullptr;
+      reply = std::exchange(move_reply, nullptr);
+    }
+    if (reply) reply(0);
+  }
 };
 
 std::mutex tabs_mutex;
@@ -262,6 +326,7 @@ struct Player {
   bool position_ready = false;
   bool subtitle_failed = false;
   ULONGLONG next_track_refresh = 0;
+  ULONGLONG next_video_info_refresh = 0;
   bool ended = false;
   bool playback_paused = false;
   bool display_required = false;
@@ -284,6 +349,8 @@ struct Player {
   ULONGLONG opening_started = 0;
   bool dragging = false;
   bool adjusting_volume = false;
+  int initial_volume = 100;
+  int initial_speed = 1;
   int shown_volume = -1;
   bool shown_mute = false;
   bool closing = false;
@@ -358,11 +425,22 @@ struct Player {
     RECT bounds{};
     int clip_bottom = 0;
     RECT popup{};
+    HWND parent = nullptr;
     {
       std::lock_guard guard(tab->mutex);
       bounds = tab->bounds;
       clip_bottom = tab->clip_bottom;
       popup = tab->popup_clip;
+      parent = tab->requested_parent;
+    }
+    if (parent) {
+      if (parent != tab_parent && IsWindow(parent)) {
+        if (fullscreen_host) LeaveFullscreen(window);
+        ShowWindow(window, SW_HIDE);
+        SetParent(window, parent);
+        if (GetParent(window) == parent) tab_parent = parent;
+      }
+      tab->FinishMove(parent, tab_parent == parent);
     }
     const int width = bounds.right - bounds.left;
     const int height = bounds.bottom - bounds.top;
@@ -475,6 +553,7 @@ struct Player {
     if (!fullscreen_host || !handle) return;
     KeepDisplayOn(position_ready && !playback_paused && !failed);
     const auto now = GetTickCount64();
+    const bool active = GetForegroundWindow() == fullscreen_host;
     POINT cursor{};
     bool show_dock = false;
     if (GetCursorPos(&cursor)) {
@@ -482,7 +561,7 @@ struct Player {
         fullscreen_pointer = cursor;
         fullscreen_activity = now;
       }
-      if (GetForegroundWindow() == fullscreen_host) {
+      if (active) {
         RECT client{};
         if (GetClientRect(fullscreen_host, &client) &&
             ScreenToClient(fullscreen_host, &cursor)) {
@@ -499,7 +578,7 @@ struct Player {
     }
     fullscreen_dock_visible = show_dock;
     if (show_dock || playback_paused || failed) fullscreen_activity = now;
-    const bool hide = position_ready && !playback_paused && !failed &&
+    const bool hide = active && position_ready && !playback_paused && !failed &&
                       now - fullscreen_activity >= 5000;
     if (cursor_hidden != hide) {
       cursor_hidden = hide;
@@ -511,7 +590,7 @@ struct Player {
   }
 
   void SyncFlutterContent(HWND host) {
-    const HWND content = FindWindowExW(host, nullptr, L"FLUTTERVIEW", nullptr);
+    const HWND content = lightly::FlutterContentWindow(host);
     RECT client{};
     if (!content || !GetClientRect(host, &client)) return;
     SetWindowPos(content, nullptr, 0, 0, client.right, client.bottom,
@@ -521,6 +600,8 @@ struct Player {
   void LeaveFullscreen(HWND window) {
     if (!fullscreen_host) return;
     const HWND host = fullscreen_host;
+    const bool had_cursor = lightly::CursorOverWindow(window);
+    lightly::ReleaseWindowCapture(window);
     HideFullscreenHint(window);
     KillTimer(window, kFullscreenDockTimer);
     ShowWindow(window, SW_HIDE);
@@ -536,6 +617,7 @@ struct Player {
                  windowed_bounds.bottom - windowed_bounds.top,
                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     SyncFlutterContent(host);
+    if (had_cursor) lightly::RestoreFlutterCursor(host);
     if ((applied_clip_bottom > 0 || !IsRectEmpty(&applied_popup_clip)) &&
         SetWindowRgn(window, nullptr, TRUE)) {
       applied_clip_bottom = 0;
@@ -648,7 +730,10 @@ struct Player {
       case VK_UP:
       case VK_DOWN:
         if (loaded && !failed) {
-          Send("add", "volume", key == VK_UP ? "5" : "-5");
+          const int current = shown_volume < 0 ? initial_volume : shown_volume;
+          const int level = std::clamp(current + (key == VK_UP ? 5 : -5), 0, 100);
+          SavePlaybackPreference(kSavedVolume, level);
+          ApplyVolume(level);
         }
         return true;
       case 'M':
@@ -686,6 +771,8 @@ struct Player {
     }
     api->option(handle, "osc", "no");
     api->option(handle, "volume-max", "100");
+    api->option(handle, "volume", std::to_string(initial_volume).c_str());
+    api->option(handle, "speed", kSpeeds[initial_speed].value);
     api->option(handle, "input-default-bindings", "no");
     api->option(handle, "keep-open", "yes");
     if (resume_ms > 0) {
@@ -786,6 +873,11 @@ struct Player {
     if (!loaded || failed) return;
     adjusting_volume = action == TB_THUMBTRACK;
     const int level = static_cast<int>(SendMessageW(volume, TBM_GETPOS, 0, 0));
+    SavePlaybackPreference(kSavedVolume, level);
+    ApplyVolume(level);
+  }
+
+  void ApplyVolume(int level) {
     const auto encoded = std::to_string(level);
     ShowVolume(level);
     Send("set", "volume", encoded.c_str());
@@ -816,6 +908,7 @@ struct Player {
       std::lock_guard guard(tab->mutex);
       tab->speed_index = index;
     }
+    SavePlaybackPreference(kSavedSpeed, index);
     ApplySpeed(index);
   }
 
@@ -1037,6 +1130,58 @@ struct Player {
     fast_chroma = use_fast_chroma;
   }
 
+  void RefreshVideoInfo(ULONGLONG now, bool buffering) {
+    if (!tab || now < next_video_info_refresh) return;
+    next_video_info_refresh = now + 750;
+    VideoPlaybackDetails details;
+    auto& info = details.source;
+    api->property(handle, "video-params/w", kInt64, &info.width);
+    api->property(handle, "video-params/h", kInt64, &info.height);
+    const auto read_rate = [&](const char* property) {
+      double value = 0;
+      return api->property(handle, property, kDouble, &value) >= 0 &&
+          std::isfinite(value) && value > 0 ? value : 0.0;
+    };
+    info.bitrate = read_rate("video-bitrate");
+    if (info.bitrate == 0) {
+      int64_t declared = 0;
+      if (api->property(handle, "current-tracks/video/demux-bitrate", kInt64, &declared) >= 0 &&
+          declared > 0) info.bitrate = static_cast<double>(declared);
+    }
+    const double filtered_fps = read_rate("estimated-vf-fps");
+    info.fps = read_rate("container-fps");
+    if (info.fps == 0) info.fps = filtered_fps;
+    if (info.width > 0 && info.height > 0) {
+      MpvNode viewport{};
+      if (api->property(handle, "osd-dimensions", kNode, &viewport) >= 0) {
+        const auto visible_extent = [&](const char* size, const char* start, const char* end) {
+          const auto* extent = TrackField(viewport, size, kInt64);
+          const auto* before = TrackField(viewport, start, kInt64);
+          const auto* after = TrackField(viewport, end, kInt64);
+          return extent && before && after ? std::max<int64_t>(0, extent->value.integer -
+              std::max<int64_t>(0, before->value.integer) -
+              std::max<int64_t>(0, after->value.integer)) : int64_t{0};
+        };
+        details.output_width = visible_extent("w", "ml", "mr");
+        details.output_height = visible_extent("h", "mt", "mb");
+        api->free_node(&viewport);
+      }
+      if (position_ready && !pending_seek) {
+        if (playback_paused || buffering) {
+          details.output_fps = 0;
+        } else if (const double playback_speed = read_rate("speed");
+                   filtered_fps > 0 && playback_speed > 0) {
+          details.output_fps = filtered_fps * playback_speed;
+          if (const double display_fps = read_rate("display-fps"); display_fps > 0) {
+            details.output_fps = std::min(details.output_fps, display_fps);
+          }
+        }
+      }
+    }
+    std::lock_guard guard(tab->mutex);
+    tab->video_info = details;
+  }
+
   void Tick(HWND window) {
     if (!handle) return;
     const auto now = GetTickCount64();
@@ -1113,6 +1258,7 @@ struct Player {
     SetAudioAndSpeedEnabled(true);
     UpdateAudioAndSpeed();
     RefreshTracks(now);
+    RefreshVideoInfo(now, buffering != 0);
     RefreshCache(now);
     if (position_ready) PublishTimeline(position, buffering != 0);
     SetWindowTextW(play, ended ? L"重播" : paused ? L"播放" : L"暂停");
@@ -1254,8 +1400,7 @@ LRESULT CALLBACK PlayerProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         if (wparam == 0) {
           player->Send("cycle", "mute");
         } else {
-          const auto volume_level = std::to_string(std::clamp<LPARAM>(lparam, 0, 100));
-          player->Send("set", "volume", volume_level.c_str());
+          player->ApplyVolume(static_cast<int>(lparam));
         }
       }
       return 0;
@@ -1334,10 +1479,7 @@ LRESULT CALLBACK PlayerProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       DestroyWindow(window);
       return 0;
     case WM_DESTROY:
-      if (player->tab) {
-        std::lock_guard guard(player->tab->mutex);
-        player->tab->window = nullptr;
-      }
+      if (player->tab) player->tab->WindowClosed();
       PostQuitMessage(0);
       return 0;
   }
@@ -1364,7 +1506,10 @@ void ShowPlayer(std::unique_ptr<Player> player, HWND owner) {
   type.lpszClassName = kClass;
   type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
   type.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
-  if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
+  if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+    if (player->tab) player->tab->WindowClosed();
+    return;
+  }
   const bool embedded = player->tab != nullptr;
   const DWORD style = embedded ? WS_CHILD | WS_CLIPSIBLINGS : WS_OVERLAPPEDWINDOW;
   const HWND window = CreateWindowExW(
@@ -1372,7 +1517,10 @@ void ShowPlayer(std::unique_ptr<Player> player, HWND owner) {
       embedded ? 0 : CW_USEDEFAULT, embedded ? 0 : CW_USEDEFAULT,
       embedded ? 1 : 900, embedded ? 1 : 580, owner, nullptr, instance,
       player.get());
-  if (!window) return;
+  if (!window) {
+    if (player->tab) player->tab->WindowClosed();
+    return;
+  }
   if (embedded) player->tab_parent = owner;
   // mpv disables its rendering child when embedded via wid. This host receives mouse input.
   player->video = CreateWindowExW(0, kVideoClass, nullptr, WS_CHILD | WS_VISIBLE |
@@ -1415,8 +1563,10 @@ void ShowPlayer(std::unique_ptr<Player> player, HWND owner) {
   for (const auto& option : kSpeeds) {
     SendMessageW(player->speed, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(option.label));
   }
-  SendMessageW(player->speed, CB_SETCURSEL, 1, 0);
+  SendMessageW(player->speed, CB_SETCURSEL, player->initial_speed, 0);
   SendMessageW(player->volume, TBM_SETRANGE, TRUE, MAKELONG(0, 100));
+  SendMessageW(player->volume, TBM_SETPOS, TRUE, player->initial_volume);
+  player->ShowVolume(player->initial_volume);
   for (HWND control : {player->play, player->seek, player->status, player->fullscreen_button,
                        player->mute_button, player->volume, player->volume_label,
                        player->speed_label, player->speed}) {
@@ -1518,11 +1668,15 @@ int OpenPlayer(const char* media, const char* title, bool embedded,
     player->title = Wide(title);
     player->resume_ms = std::max<int64_t>(0, resume_ms);
     player->saved_tracks = std::move(saved_tracks);
+    player->initial_volume = PlaybackPreference(kSavedVolume, 100, 100);
+    player->initial_speed = PlaybackPreference(
+        kSavedSpeed, 1, static_cast<int>(ARRAYSIZE(kSpeeds)) - 1);
     if (!embedded) {
       std::thread(ShowPlayer, std::move(player), owner).detach();
       return 0;
     }
     auto tab = std::make_shared<VideoTab>();
+    tab->speed_index = player->initial_speed;
     player->tab = tab;
     std::lock_guard guard(tabs_mutex);
     const int id = next_tab++;
@@ -1547,6 +1701,25 @@ extern "C" __declspec(dllexport) int clear_video_open(const char* media, const c
 
 extern "C" __declspec(dllexport) int clear_video_open_tab(const char* media, const char* title) {
   return OpenPlayer(media, title, true);
+}
+
+extern "C" __declspec(dllexport) int clear_video_move_tab_with_reply(
+    int id, intptr_t window, VideoTabMoveReply reply) {
+  const auto tab = FindTab(id);
+  const auto parent = reinterpret_cast<HWND>(window);
+  DWORD pid = 0;
+  GetWindowThreadProcessId(parent, &pid);
+  if (!tab || pid != GetCurrentProcessId()) return 0;
+  std::lock_guard guard(tab->mutex);
+  if (tab->closing || tab->requested_parent) return 0;
+  if (tab->window && !PostMessageW(tab->window, kPlaceTab, 0, 0)) return 0;
+  tab->requested_parent = parent;
+  tab->move_reply = reply;
+  return 1;
+}
+
+extern "C" __declspec(dllexport) void clear_video_move_tab(int id, intptr_t window) {
+  clear_video_move_tab_with_reply(id, window, nullptr);
 }
 
 extern "C" __declspec(dllexport) void clear_video_tab_geometry_with_popup(
@@ -1626,6 +1799,7 @@ extern "C" __declspec(dllexport) void clear_video_set_tab_speed(int id, int inde
   std::lock_guard guard(tab->mutex);
   if (tab->closing) return;
   tab->speed_index = index;
+  SavePlaybackPreference(kSavedSpeed, index);
   if (tab->window) PostMessageW(tab->window, kApplyTabSpeed, 0, 0);
 }
 
@@ -1639,6 +1813,22 @@ extern "C" __declspec(dllexport) int64_t clear_video_tab_position(int id) {
   if (!tab) return -1;
   std::lock_guard guard(tab->mutex);
   return tab->position_ms;
+}
+
+extern "C" __declspec(dllexport) void clear_video_tab_info(
+    int id, VideoPlaybackInfo* result) {
+  const auto tab = FindTab(id);
+  if (!tab || !result) return;
+  std::lock_guard guard(tab->mutex);
+  *result = tab->video_info.source;
+}
+
+extern "C" __declspec(dllexport) void clear_video_tab_details(
+    int id, VideoPlaybackDetails* result) {
+  const auto tab = FindTab(id);
+  if (!tab || !result) return;
+  std::lock_guard guard(tab->mutex);
+  *result = tab->video_info;
 }
 
 extern "C" __declspec(dllexport) int clear_video_tab_tracks(
@@ -1711,9 +1901,12 @@ extern "C" __declspec(dllexport) void clear_video_tab_volume(
   const auto tab = FindTab(id);
   if (!tab) return;
   std::lock_guard guard(tab->mutex);
-  if (tab->window && !tab->closing) {
-    PostMessageW(tab->window, kVolumeTab, level >= 0, level);
+  if (tab->closing || !tab->window) return;
+  if (level >= 0) {
+    level = std::min(level, 100);
+    SavePlaybackPreference(kSavedVolume, level);
   }
+  PostMessageW(tab->window, kVolumeTab, level >= 0, level);
 }
 
 extern "C" __declspec(dllexport) int clear_video_tab_fullscreen(int id) {

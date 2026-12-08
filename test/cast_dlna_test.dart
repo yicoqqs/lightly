@@ -36,6 +36,77 @@ void main() {
   </device>
 </root>''';
 
+  test('web cast switches the TV address and restores a rejected route', () async {
+    final tv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => tv.close(force: true));
+    const source = 'https://video.example.test/movie.mp4';
+    final addresses = <String>[];
+    final actions = <String>[];
+    var state = 'STOPPED';
+    var rejectDirect = false;
+    var activeAddress = '';
+    tv.listen((request) async {
+      final action = request.headers.value('SOAPACTION')!.split('#').last
+          .replaceAll('"', '');
+      final body = await utf8.decoder.bind(request).join();
+      actions.add(action);
+      if (action == 'SetAVTransportURI') {
+        activeAddress = RegExp(r'<CurrentURI>([^<]+)').firstMatch(body)![1]!;
+        addresses.add(activeAddress);
+        state = 'STOPPED';
+      }
+      if (rejectDirect && activeAddress == source && action == 'Play') {
+        request.response.statusCode = HttpStatus.internalServerError;
+      } else {
+        if (action == 'Play') state = 'PLAYING';
+        if (action == 'Pause') state = 'PAUSED_PLAYBACK';
+        request.response.write(
+          '<response><CurrentTransportState>$state</CurrentTransportState>'
+          '<TrackDuration>00:02:00</TrackDuration>'
+          '<RelTime>00:00:23</RelTime></response>',
+        );
+      }
+      await request.response.close();
+    });
+    final device = parseDeviceDescription(
+      description,
+      'http://127.0.0.1:${tv.port}/description.xml',
+    )!;
+    final manager = CastManager.instance;
+    addTearDown(manager.stop);
+    final session = await manager.start(
+      device: device,
+      media: source,
+      page: '',
+      title: 'Web video',
+      webVideo: true,
+    );
+    final relay = session.mediaUrl;
+    expect(Uri.parse(relay).host, '127.0.0.1');
+    expect(session.webMode, WebCastMode.original);
+    expect(session.canDirectCast, isTrue);
+    await session.pause();
+
+    rejectDirect = true;
+    await expectLater(session.setWebMode(WebCastMode.direct), throwsStateError);
+    expect(addresses, [relay, source, relay]);
+    expect(session.webMode, WebCastMode.original);
+    expect(await session.transportState(), 'PAUSED_PLAYBACK');
+
+    rejectDirect = false;
+    actions.clear();
+    await session.setWebMode(WebCastMode.direct);
+    expect(addresses.last, source);
+    expect(session.mediaUrl, source);
+    expect(session.webMode, WebCastMode.direct);
+    expect(actions, containsAllInOrder(['SetAVTransportURI', 'Play', 'Seek', 'Pause']));
+
+    await session.setWebMode(WebCastMode.original);
+    expect(addresses.last, relay);
+    expect(session.webMode, WebCastMode.original);
+    expect(await session.transportState(), 'PAUSED_PLAYBACK');
+  });
+
   test('parses a MediaRenderer description', () {
     final device = parseDeviceDescription(
       description,
@@ -304,11 +375,15 @@ void main() {
     addTearDown(manager.stop);
     final source = deviceFor(original);
     final target = deviceFor(replacement);
+    var disposedMedia = 0;
     final session = await manager.start(
       device: source,
       media: video.path,
       title: 'Episode',
       page: '',
+      disposeMedia: () async {
+        disposedMedia++;
+      },
       playlist: (await VideoPlaylist.load(video.path))!,
     );
     final playlist = session.playlist!;
@@ -332,6 +407,7 @@ void main() {
     await manager.switchDevice(expected: session, device: target);
     expect(manager.session, same(session));
     expect(session.device, target);
+    expect(disposedMedia, 0);
     expect(session.media, video.path);
     expect(session.playlist, same(playlist));
     expect(playlist.mode, VideoPlaylistMode.repeat);
@@ -355,6 +431,7 @@ void main() {
     ]);
     await manager.stop(expected: session);
     expect(manager.session, isNull);
+    expect(disposedMedia, 1);
     expect(actions.last, 'replacement:Stop');
   });
 }

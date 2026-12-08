@@ -16,7 +16,17 @@ class CastServer {
     this._page,
     this._name,
     this._localAddress,
-  );
+    this._mime,
+    this._upstreamHeaders,
+    this._upstreamProxy,
+  ) {
+    if (_upstreamProxy case final proxy?) {
+      final origin = Uri.parse(_media).origin;
+      _client.findProxy = (url) => url.origin == origin
+          ? proxy
+          : HttpClient.findProxyFromEnvironment(url);
+    }
+  }
 
   final HttpServer _server;
   final String _token;
@@ -24,6 +34,9 @@ class CastServer {
   final String _page;
   final String _name;
   final String _localAddress;
+  final String? _mime;
+  final Map<String, String> _upstreamHeaders;
+  final String? _upstreamProxy;
   final HttpClient _client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 8)
     ..autoUncompress = false;
@@ -33,14 +46,28 @@ class CastServer {
     required String page,
     required String title,
     required String host,
+    String? mime,
+    Map<String, String> upstreamHeaders = const {},
+    String? upstreamProxy,
   }) =>
-      _start(media: media, page: page, name: _mediaName(title, media), host: host);
+      _start(
+        media: media,
+        page: page,
+        name: _mediaName(title, media),
+        host: host,
+        mime: mime,
+        upstreamHeaders: Map.unmodifiable(upstreamHeaders),
+        upstreamProxy: upstreamProxy,
+      );
 
   static Future<CastServer> _start({
     required String media,
     required String page,
     required String name,
     required String host,
+    required String? mime,
+    required Map<String, String> upstreamHeaders,
+    required String? upstreamProxy,
   }) async {
     final localAddress = await _resolveLocalAddress(host);
     final server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
@@ -51,15 +78,22 @@ class CastServer {
       page,
       name,
       localAddress,
+      mime,
+      upstreamHeaders,
+      upstreamProxy,
     );
     server.listen(instance._handle, onError: (Object _) {});
     return instance;
   }
 
   /// The URL that should be handed to the TV.
-  String get playUrl => Uri(
+  String get playUrl => _mediaUrl(_localAddress);
+
+  String get inspectionUrl => _mediaUrl('127.0.0.1');
+
+  String _mediaUrl(String address) => Uri(
     scheme: 'http',
-    host: _localAddress,
+    host: address,
     port: _server.port,
     pathSegments: ['cast', _token, _name],
   ).toString();
@@ -71,6 +105,9 @@ class CastServer {
     page: _page,
     name: _name,
     host: host,
+    mime: _mime,
+    upstreamHeaders: _upstreamHeaders,
+    upstreamProxy: _upstreamProxy,
   );
 
   Future<void> close() async {
@@ -278,6 +315,7 @@ class CastServer {
     if (_page.isNotEmpty) {
       request.headers.set(HttpHeaders.refererHeader, _page);
     }
+    _upstreamHeaders.forEach(request.headers.set);
   }
 
   static const _userAgent =
@@ -300,7 +338,7 @@ class CastServer {
         ? HttpStatus.partialContent
         : HttpStatus.ok;
     response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
-    response.headers.set(HttpHeaders.contentTypeHeader, contentTypeFor(_name));
+    response.headers.set(HttpHeaders.contentTypeHeader, _mime ?? contentTypeFor(_name));
     response.headers.set(HttpHeaders.contentLengthHeader, '${end - start}');
     if (partial) {
       response.headers.set(
@@ -336,7 +374,7 @@ class CastServer {
       await _servePlaylist(request, target);
       return;
     }
-    await _proxy(request, target, contentType: contentTypeFor(_name));
+    await _proxy(request, target, contentType: _mime ?? contentTypeFor(_name));
   }
 
   Future<void> _servePlaylist(HttpRequest request, Uri target) async {
@@ -410,7 +448,9 @@ class CastServer {
       final value = response.headers.value(name);
       if (value != null) out.headers.set(name, value);
     }
-    if (out.headers.value(HttpHeaders.contentTypeHeader) == null) {
+    final upstreamType = out.headers.contentType?.mimeType;
+    if (upstreamType == null ||
+        (contentType != null && upstreamType == 'application/octet-stream')) {
       out.headers.set(
         HttpHeaders.contentTypeHeader,
         contentType ?? 'application/octet-stream',

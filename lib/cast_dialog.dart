@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'cast_video_format.dart';
 import 'dlna_cast.dart';
 import 'video_playlist.dart';
 
@@ -152,6 +153,7 @@ Future<void> _showCastDevicePicker(
   var connecting = false;
   await showDialog<void>(
     context: context,
+    useRootNavigator: false,
     barrierDismissible: false,
     builder: (context) => StatefulBuilder(
       builder: (context, update) => PopScope(
@@ -219,6 +221,7 @@ class _CastRemotePageState extends State<CastRemotePage> {
   bool _busy = false;
   String? _error;
   late String _mediaUrl;
+  late String _media;
 
   bool get _hasVolume => widget.session.device.renderingControlUrl != null;
   bool get _controlsBusy =>
@@ -229,6 +232,7 @@ class _CastRemotePageState extends State<CastRemotePage> {
     super.initState();
     _device = widget.session.device;
     _mediaUrl = widget.session.mediaUrl;
+    _media = widget.session.media;
     widget.session.addListener(_sessionChanged);
     unawaited(_refresh());
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -254,7 +258,8 @@ class _CastRemotePageState extends State<CastRemotePage> {
       }
       if (current == _mediaUrl) return;
       _mediaUrl = current;
-      if (!deviceChanged) {
+      if (_media != widget.session.media) {
+        _media = widget.session.media;
         _position = Duration.zero;
         _duration = null;
         _playing = true;
@@ -352,6 +357,45 @@ class _CastRemotePageState extends State<CastRemotePage> {
     return '$minutes:$seconds';
   }
 
+  String _metric(double value) =>
+      value.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
+
+  Widget _videoFormat(CastSession session, TextStyle? style) =>
+      FutureBuilder<CastVideoFormat?>(
+        future: session.videoFormat,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState != ConnectionState.done) {
+            return Text('正在读取投屏信息…', textAlign: TextAlign.center, style: style);
+          }
+          final format = snapshot.data;
+          const unknown = '暂不可用';
+          final width = format?.width;
+          final height = format?.height;
+          final fps = format?.fps;
+          final bitrate = format?.bitrate;
+          final resolution = width != null && height != null
+              ? '$width × $height'
+              : unknown;
+          final frameRate = fps == null ? unknown : '${_metric(fps)} fps';
+          final rate = switch (bitrate) {
+            null => unknown,
+            >= 1000000 => '${_metric(bitrate / 1000000)} Mbps',
+            _ => '${_metric(bitrate / 1000)} kbps',
+          };
+          final bitrateLabel = format?.totalBitrate == true ? '总码率' : '码率';
+          return Wrap(
+            alignment: WrapAlignment.center,
+            spacing: 12,
+            runSpacing: 4,
+            children: [
+              Text('分辨率 $resolution', style: style),
+              Text('帧率 $frameRate', style: style),
+              Text('$bitrateLabel $rate', style: style),
+            ],
+          );
+        },
+      );
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -416,6 +460,44 @@ class _CastRemotePageState extends State<CastRemotePage> {
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                   ),
+                  const SizedBox(height: 8),
+                  _videoFormat(session, theme.textTheme.bodySmall),
+                  if (session.webMode case final mode?) ...[
+                    const SizedBox(height: 16),
+                    Center(
+                      child: SegmentedButton<WebCastMode>(
+                        segments: [
+                          const ButtonSegment(
+                            value: WebCastMode.original,
+                            label: Text('原画'),
+                          ),
+                          ButtonSegment(
+                            value: WebCastMode.direct,
+                            enabled: session.canDirectCast,
+                            label: const Text('直连'),
+                          ),
+                        ],
+                        selected: {mode},
+                        onSelectionChanged: busy
+                            ? null
+                            : (selected) => _run(
+                                () => session.setWebMode(selected.single),
+                                error: '电视未能切换投屏模式，请重试',
+                              ),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      switch (mode) {
+                        WebCastMode.direct => '电视直接读取视频源',
+                        WebCastMode.original => session.canDirectCast
+                            ? 'Windows 转发原始视频'
+                            : '当前视频需由 Windows 提供播放地址',
+                      },
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  ],
                   Slider(
                     max: max > 0 ? max : 1,
                     value: position,

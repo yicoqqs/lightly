@@ -72,4 +72,96 @@ void main() {
     expect(lines[3], contains('/cast/'));
     expect(lines[3], contains('/proxy?u='));
   });
+
+  test('forwards TV range requests to the download preview', () async {
+    final preview = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => preview.close(force: true));
+    const previewPath = '/preview/http-test/test-token';
+    final forwarded = <(String, String?)>[];
+    preview.listen((request) async {
+      forwarded.add((
+        request.uri.path,
+        request.headers.value(HttpHeaders.rangeHeader),
+      ));
+      final response = request.response;
+      response.statusCode = HttpStatus.partialContent;
+      response.headers.contentType = ContentType.binary;
+      response.headers.set(HttpHeaders.contentRangeHeader, 'bytes 7-9/20');
+      response.contentLength = 3;
+      response.add([7, 8, 9]);
+      await response.close();
+    });
+
+    final server = await CastServer.start(
+      media: Uri.http('127.0.0.1:${preview.port}', previewPath).toString(),
+      page: '',
+      title: 'video.mkv',
+      host: '127.0.0.1',
+    );
+    addTearDown(server.close);
+    final client = HttpClient();
+    addTearDown(() => client.close(force: true));
+    final request = await client.getUrl(Uri.parse(server.playUrl));
+    request.headers.set(HttpHeaders.rangeHeader, 'bytes=7-9');
+    final response = await request.close();
+    final data = await response.expand((chunk) => chunk).toList();
+    expect(forwarded, [(previewPath, 'bytes=7-9')]);
+    expect(response.statusCode, HttpStatus.partialContent);
+    expect(
+      response.headers.value(HttpHeaders.contentRangeHeader),
+      'bytes 7-9/20',
+    );
+    expect(response.headers.contentType?.mimeType, 'video/x-matroska');
+    expect(data, [7, 8, 9]);
+  });
+
+  test('keeps the upstream MP4 proxy and headers when changing devices', () async {
+    final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => upstream.close(force: true));
+    final requests = <(String, String?, String?, String?)>[];
+    upstream.listen((request) async {
+      requests.add((
+        request.uri.path,
+        request.headers.value(HttpHeaders.userAgentHeader),
+        request.headers.value(HttpHeaders.refererHeader),
+        request.headers.value(HttpHeaders.rangeHeader),
+      ));
+      request.response
+        ..statusCode = HttpStatus.partialContent
+        ..headers.contentType = ContentType.binary
+        ..headers.set(HttpHeaders.contentRangeHeader, 'bytes 0-1/10')
+        ..contentLength = 2
+        ..add([4, 8]);
+      await request.response.close();
+    });
+
+    const referer = 'https://www.youtube.com/';
+    final original = await CastServer.start(
+      media: 'http://video.example.test/videoplayback',
+      page: 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
+      title: 'Video',
+      host: '127.0.0.1',
+      mime: 'video/mp4',
+      upstreamHeaders: const {'User-Agent': 'Media parser', 'Referer': referer},
+      upstreamProxy: 'PROXY 127.0.0.1:${upstream.port}',
+    );
+    addTearDown(original.close);
+    final replacement = await original.forDevice('localhost');
+    addTearDown(replacement.close);
+    final client = HttpClient();
+    addTearDown(() => client.close(force: true));
+
+    for (final server in [original, replacement]) {
+      final request = await client.getUrl(Uri.parse(server.playUrl));
+      request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-1');
+      final response = await request.close();
+      expect(response.statusCode, HttpStatus.partialContent);
+      expect(response.headers.contentType?.mimeType, 'video/mp4');
+      expect(await response.expand((chunk) => chunk).toList(), [4, 8]);
+    }
+    expect(
+      requests,
+      List.filled(2, ('/videoplayback', 'Media parser', referer, 'bytes=0-1')),
+    );
+  });
 }

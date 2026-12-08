@@ -1,7 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'android_storage.dart';
 import 'bookmark_store.dart';
 import 'desktop_paths.dart';
 import 'download_name_sort.dart';
@@ -31,6 +30,8 @@ enum CompletedSort {
 typedef CompletedView = ({CompletedSort sort, bool byFolder});
 
 class DownloadSettings {
+  static const maxTaskLimit = 50;
+
   const DownloadSettings({
     required this.directory,
     required this.connections,
@@ -44,12 +45,6 @@ class DownloadSettings {
   final int taskLimit;
 
   factory DownloadSettings.defaults() {
-    if (Platform.isAndroid) {
-      return DownloadSettings(
-        directory: AndroidStorage.downloads,
-        connections: 8,
-      );
-    }
     final linuxDirectory = Platform.isLinux
         ? Platform.environment['CLEAR_DOWNLOAD_DEFAULT_DIR']
         : null;
@@ -71,15 +66,14 @@ class DownloadSettings {
     final limit = data['httpLimitKiB'];
     final taskLimit = data['taskLimit'] ?? data['httpTaskLimit'];
     return DownloadSettings(
-      directory:
-          !Platform.isAndroid && directory is String && directory.isNotEmpty
+      directory: directory is String && directory.isNotEmpty
           ? directory
           : defaults.directory,
       connections: connections is int && connections >= 1 && connections <= 32
           ? connections
           : defaults.connections,
       httpLimitKiB: limit is int && limit >= 0 && limit <= 1048576 ? limit : 0,
-      taskLimit: taskLimit is int && taskLimit >= 1 && taskLimit <= 16
+      taskLimit: taskLimit is int && taskLimit >= 1 && taskLimit <= maxTaskLimit
           ? taskLimit
           : defaults.taskLimit,
     );
@@ -109,11 +103,6 @@ class DownloadSettingsStore {
       file == null ? null : File('${file!.parent.path}/completed-view.json');
 
   factory DownloadSettingsStore.forCurrentUser() {
-    if (Platform.isAndroid) {
-      return DownloadSettingsStore(
-        File('${AndroidStorage.files}/settings.json'),
-      );
-    }
     final local = desktopDataPath;
     if (local == null) return DownloadSettingsStore.memory();
     return DownloadSettingsStore(
@@ -179,30 +168,7 @@ class DownloadSettingsStore {
       return;
     }
     withProfileFileWriteLock(target, () {
-      final data = settings.toJson();
-      if (!Platform.isAndroid) {
-        _write(target, data);
-        return;
-      }
-      // Preserve the other platform's path and any settings this version does
-      // not edit. Android always saves downloads in its own application folder.
-      final saved = _readDocument(target);
-      data.remove('directory');
-      _removeAndroidPath(saved);
-      _write(target, {...saved, ...data});
-    });
-  }
-
-  /// Older Android builds stored their app-specific path in settings.json.
-  void migrateAndroidDirectory() {
-    final target = file;
-    if (target == null || !target.existsSync()) return;
-    withProfileFileWriteLock(target, () {
-      if (!target.existsSync()) return;
-      final data = _readDocument(target);
-      if (_removeAndroidPath(data)) {
-        _write(target, data);
-      }
+      _write(target, settings.toJson());
     });
   }
 
@@ -214,13 +180,6 @@ class DownloadSettingsStore {
     } on FormatException {
       return {};
     }
-  }
-
-  bool _removeAndroidPath(Map<String, dynamic> data) {
-    final directory = data['directory'];
-    if (directory is! String || _windowsDirectory(directory)) return false;
-    data.remove('directory');
-    return true;
   }
 
   void _write(File target, Map<String, dynamic> data) {

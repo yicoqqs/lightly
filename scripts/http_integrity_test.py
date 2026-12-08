@@ -6,6 +6,7 @@ DATA=bytes(range(251))*(16*1024*1024//251)
 SLOW_DATA=DATA*4
 queue_gate = threading.Event()
 queue_gate.set()
+task_limit_gate = threading.Event()
 restart_gate = threading.Event()
 bt_tail_gate = threading.Event()
 bt_requests = []
@@ -68,7 +69,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
   if self.path == '/queue-rejected.bin' and not self.server.retry_allowed:
    self.send_error(503)
    return
-  data=SLOW_DATA if self.path=='/tail.bin' else DATA
+  data = SLOW_DATA if self.path == '/tail.bin' else DATA
+  if self.path.startswith('/task-limit-'):
+   task_limit_gate.wait(timeout=30)
+   data = b'x'
   ranged=self.path!='/single.bin' and self.headers.get('Range') is not None
   start,end=0,len(data)-1
   if ranged:
@@ -137,8 +141,9 @@ try:
  assert rpc('setQuarkAccount', 'Test Quark', account_cookie) == 'Test Quark'
  assert rpc('getQuarkAccount') == 'Test Quark'
  assert rpc('getQuarkPreviewCookie') == account_cookie
- encrypted = (folder/'state'/'quark-account.dpapi').read_bytes()
- assert account_cookie.encode() not in encrypted
+ if os.name == 'nt':
+  encrypted = (folder/'state'/'quark-account.dpapi').read_bytes()
+  assert account_cookie.encode() not in encrypted
  rpc('setQuarkAccount', 'Updated Quark', 'session=replaced')
  assert rpc('getQuarkPreviewCookie') == 'session=replaced'
  gid=rpc('addUri',[f'http://127.0.0.1:{server.server_port}/ranged.bin'],{'dir':str(folder),'split':'8'})
@@ -271,7 +276,8 @@ try:
  assert rpc('getQuarkAccount') == 'Updated Quark'
  rpc('clearQuarkAccount')
  assert rpc('getQuarkPreviewCookie') is None
- assert not (folder/'state'/'quark-account.dpapi').exists()
+ if os.name == 'nt':
+  assert not (folder/'state'/'quark-account.dpapi').exists()
  restored = [status(task)['status'] for task in (b, rejected, bt, a, c, magnet)]
  assert restored == ['active', 'waiting', 'waiting', 'waiting', 'paused', 'paused'], restored
  queue_gate.set()
@@ -352,7 +358,7 @@ try:
  p.kill()
  p.wait(timeout=5)
  previous_requests = len(server.restart_offsets)
- p = start_engine(1)
+ p = start_engine(50)
  wait_ready(p)
  restart_gate.set()
  deadline = time.monotonic() + 15
@@ -372,8 +378,30 @@ try:
   time.sleep(.05)
  assert '连接夸克账号' in status(own_file)['errorMessage']
  print('PASS: personal Quark files enter the queue and require a connected account at dispatch', flush=True)
+ assert rpc('setDownloadTaskLimit', 1) == 1
+ assert rpc('setDownloadTaskLimit', 50) == 50
+ try:
+  rpc('setDownloadTaskLimit', 51)
+ except RuntimeError as error:
+  assert '1 到 50' in str(error)
+ else:
+  raise AssertionError('Download task limit accepted 51')
+ tasks = [
+  rpc('addUri', [f'http://127.0.0.1:{server.server_port}/task-limit-{i}.bin'],
+      {'dir': str(folder), 'split': '1'})
+  for i in range(51)
+ ]
+ assert [status(task)['status'] for task in tasks] == ['active'] * 50 + ['waiting']
+ task_limit_gate.set()
+ deadline = time.monotonic() + 15
+ while any(status(task)['status'] != 'complete' for task in tasks):
+  if time.monotonic() > deadline:
+   raise RuntimeError('The 51 queued downloads did not finish after opening the gate')
+  time.sleep(.05)
+ print('PASS: 50 downloads are active and the 51st stays queued', flush=True)
 finally:
  queue_gate.set()
+ task_limit_gate.set()
  restart_gate.set()
  bt_tail_gate.set()
  try:rpc('shutdown')

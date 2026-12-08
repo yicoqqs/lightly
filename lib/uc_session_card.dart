@@ -1,10 +1,8 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 
-import 'android_storage.dart';
 import 'cloud_session_row.dart';
 import 'download_engine.dart';
+import 'quark_login_platform.dart';
 
 class UcSessionCard extends StatefulWidget {
   const UcSessionCard({super.key, required this.engine});
@@ -28,15 +26,7 @@ class _UcSessionCardState extends State<UcSessionCard> {
 
   Future<void> _read() async {
     try {
-      final String? account;
-      if (Platform.isAndroid) {
-        final local = await androidQuarkLogin.invokeMapMethod<String, String>(
-          'readUcAccount',
-        );
-        account = local?['nickname'];
-      } else {
-        account = await widget.engine.call('getUcAccount') as String?;
-      }
+      final account = await widget.engine.call('getUcAccount') as String?;
       if (mounted) setState(() => _account = account);
     } catch (_) {
       if (mounted) setState(() => _error = '无法读取本机 UC 网盘会话');
@@ -54,23 +44,14 @@ class _UcSessionCardState extends State<UcSessionCard> {
     try {
       final engine = widget.engine;
       if (clear) {
-        if (Platform.isAndroid) {
-          await androidQuarkLogin.invokeMethod<void>('clearUcAccount');
-        }
         await engine.call('clearUcAccount');
         if (mounted) setState(() => _account = null);
         return;
       }
-      final cookie = await androidQuarkLogin.invokeMethod<String>('openUc');
+      final cookie = await quarkLoginChannel.invokeMethod<String>('openUc');
       if (cookie == null || !mounted) return;
       final nickname =
           await engine.call('validateUcAccount', [cookie]) as String;
-      if (Platform.isAndroid) {
-        await androidQuarkLogin.invokeMethod<void>('saveUcAccount', {
-          'name': nickname,
-          'cookie': cookie,
-        });
-      }
       await engine.call('setUcAccount', [nickname, cookie]);
       if (mounted) setState(() => _account = nickname);
     } catch (_) {

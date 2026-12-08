@@ -108,7 +108,12 @@ void main() {
           'audio': [
             {
               'base_url': 'https://test.bilivideo.com:8082/audio.m4s',
-              'backup_url': ['https://test.bilivideo.com/audio.m4s'],
+              'backup_url': [
+                'https://test.bilivideo.com/audio.m4s',
+                'https://external.example/audio.m4s',
+                'https://test.bilivideo.com/audio.m4s',
+                'https://backup.bilivideo.cn/audio.m4s',
+              ],
               'bandwidth': 100,
             },
           ],
@@ -119,6 +124,7 @@ void main() {
       expect(hd.qualities, {80: '1080P', 64: '720P'});
       expect(hd.url.path, '/1080-avc.m4s');
       expect(hd.audioUrl?.path, '/audio.m4s');
+      expect(hd.audioBackups.map((url) => url.host), ['backup.bilivideo.cn']);
       expect(BilibiliClient.parseDash(data, requested: 64)?.qualityCode, 64);
       expect(
         () => BilibiliClient.parseDash({...data, 'is_preview': true}),

@@ -32,7 +32,9 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; Flags: unchecked
 #ifndef StageName
   #define StageName "lightly-0.4.3-cef-windows"
 #endif
-Source: "..\dist\{#StageName}\*"; DestDir: "{app}"; Excludes: "observe-thunder-connections.ps1,gopeed.exe,Gopeed-SOURCE.txt,Gopeed-LICENSE.txt"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\{#StageName}\yt-dlp.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\{#StageName}\node.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\{#StageName}\*"; DestDir: "{app}"; Excludes: "observe-thunder-connections.ps1,gopeed.exe,Gopeed-SOURCE.txt,Gopeed-LICENSE.txt,yt-dlp.exe,node.exe"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{userprograms}\轻"; Filename: "{app}\lightly.exe"; WorkingDir: "{app}"; IconFilename: "{app}\lightly.dll"

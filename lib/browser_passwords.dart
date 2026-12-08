@@ -339,7 +339,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                         icon: const Icon(Icons.add, size: 18),
                         label: const Text('添加密码'),
                       ),
-                      if (!Platform.isAndroid) OutlinedButton.icon(
+                      OutlinedButton.icon(
                         onPressed: _loading || _loadFailed || _importing
                             ? null
                             : _showImportOptions,

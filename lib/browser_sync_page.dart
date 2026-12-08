@@ -345,7 +345,7 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
                           const Padding(
                             padding: EdgeInsets.symmetric(vertical: 12),
                             child: Text(
-                              '同步文件加密后上传。Key 和同步密码仅保存在此设备。请将使用同一同步配置的客户端都升级到支持夸克会话同步的版本。',
+                              '所有设备共用一个加密同步文件。Key 和同步密码仅保存在此设备。请将使用同一同步配置的设备都升级到单文件同步版。',
                             ),
                           ),
                           Wrap(

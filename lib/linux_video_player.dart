@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 
+import 'video_playback_preferences.dart';
 import 'windows_video_player.dart';
 
 const linuxMpvPlaybackOptions = <String>[
@@ -25,6 +27,8 @@ class LinuxVideoTab implements DesktopVideoTab {
     this.media,
     this.title,
     this._history,
+    this._volumeLevel,
+    this._speedIndex,
   ) {
     _events = utf8.decoder
         .bind(_socket)
@@ -45,7 +49,6 @@ class LinuxVideoTab implements DesktopVideoTab {
   }
 
   static const _channel = MethodChannel('clear_download/browser');
-  static const _speeds = [0.75, 1.0, 1.25, 1.5, 2.0];
 
   static Future<LinuxVideoTab?> open(
     String media,
@@ -63,6 +66,7 @@ class LinuxVideoTab implements DesktopVideoTab {
       // Unix domain socket paths have a fixed byte limit on Linux.
       work = await Directory('/tmp').createTemp('lightly-video-');
       final socketPath = '${work.path}/mpv.sock';
+      final playback = VideoPlaybackPreferences.local.load();
       player = await Process.start('mpv', [
         '--no-config',
         '--no-terminal',
@@ -73,6 +77,8 @@ class LinuxVideoTab implements DesktopVideoTab {
         '--keep-open=yes',
         '--idle=yes',
         '--volume-max=100',
+        '--volume=${playback.volume}',
+        '--speed=${videoPlaybackRates[playback.speedIndex]}',
         ...linuxMpvPlaybackOptions,
         '--network-timeout=60',
         '--wid=$surface',
@@ -90,6 +96,8 @@ class LinuxVideoTab implements DesktopVideoTab {
         media,
         title,
         history,
+        playback.volume,
+        playback.speedIndex,
       );
       tab._restoreTracks = savedTracks;
       for (final (id, property) in _observed.indexed) {
@@ -149,6 +157,16 @@ class LinuxVideoTab implements DesktopVideoTab {
     'volume',
     'track-list',
     'demuxer-cache-state',
+    'video-params/w',
+    'video-params/h',
+    'video-bitrate',
+    'current-tracks/video/demux-bitrate',
+    'container-fps',
+    'estimated-vf-fps',
+    'osd-dimensions',
+    'display-fps',
+    'speed',
+    'seeking',
   ];
 
   final int _surface;
@@ -176,7 +194,8 @@ class LinuxVideoTab implements DesktopVideoTab {
   var _disposed = false;
   var _fullscreen = false;
   var _showDock = false;
-  var _speedIndex = 1;
+  int _volumeLevel;
+  int _speedIndex;
   var _seekRevision = 0;
   var _seekTarget = 0.0;
   var _subtitleError = false;
@@ -222,6 +241,52 @@ class LinuxVideoTab implements DesktopVideoTab {
   }
 
   bool get _ended => _properties['eof-reached'] == true;
+
+  @override
+  VideoPlaybackInfo get videoInfo {
+    double rate(String property) {
+      final value = _properties[property];
+      return value is num && value.isFinite && value > 0 ? value.toDouble() : 0;
+    }
+
+    final bitrate = rate('video-bitrate');
+    final fps = rate('container-fps');
+    final filteredFps = rate('estimated-vf-fps');
+    final width = rate('video-params/w').toInt();
+    final height = rate('video-params/h').toInt();
+    final viewport = _properties['osd-dimensions'] as Map?;
+    int visibleExtent(String size, String start, String end) {
+      final extent = viewport?[size];
+      final before = viewport?[start];
+      final after = viewport?[end];
+      if (extent is! int || before is! int || after is! int) return 0;
+      final visible = extent - math.max(0, before) - math.max(0, after);
+      return math.max(0, visible).toInt();
+    }
+
+    final outputWidth = width > 0 ? visibleExtent('w', 'ml', 'mr') : 0;
+    final outputHeight = height > 0 ? visibleExtent('h', 'mt', 'mb') : 0;
+    double? outputFps;
+    if (outputWidth > 0 && outputHeight > 0 && !_opening && !_failed &&
+        _properties['seeking'] != true) {
+      if (!isPlaying || _properties['paused-for-cache'] == true) {
+        outputFps = 0;
+      } else {
+        final fpsAtSpeed = filteredFps * rate('speed');
+        final displayFps = rate('display-fps');
+        if (fpsAtSpeed > 0) {
+          outputFps = displayFps > 0 ? math.min(fpsAtSpeed, displayFps) : fpsAtSpeed;
+        }
+      }
+    }
+    return (
+      width: width,
+      height: height,
+      bitrate: bitrate > 0 ? bitrate : rate('current-tracks/video/demux-bitrate'),
+      fps: fps > 0 ? fps : filteredFps,
+      output: (width: outputWidth, height: outputHeight, fps: outputFps),
+    );
+  }
 
   @override
   Map<String, dynamic> get timelineData {
@@ -397,9 +462,12 @@ class LinuxVideoTab implements DesktopVideoTab {
   int get speedIndex => _speedIndex;
   @override
   void selectSpeed(int index) {
-    if (index < 0 || index >= _speeds.length) return;
+    if (_disposed || _failed || index < 0 || index >= videoPlaybackRates.length) {
+      return;
+    }
     _speedIndex = index;
-    _set('speed', _speeds[index]);
+    VideoPlaybackPreferences.local.save(speedIndex: index);
+    _set('speed', videoPlaybackRates[index]);
   }
 
   @override
@@ -427,12 +495,18 @@ class LinuxVideoTab implements DesktopVideoTab {
   }
 
   @override
-  void setVolume(int level) => _set('volume', level.clamp(0, 100));
+  void setVolume(int level) {
+    if (_disposed || _failed) return;
+    _volumeLevel = level.clamp(0, 100);
+    VideoPlaybackPreferences.local.save(volume: _volumeLevel);
+    _set('volume', _volumeLevel);
+  }
+
   @override
   void toggleMute() => _command(['cycle', 'mute']);
   @override
   void adjustVolume({required bool louder}) =>
-      _command(['add', 'volume', louder ? 5 : -5]);
+      setVolume(_volumeLevel + (louder ? 5 : -5));
 
   @override
   void selectTrack({required bool subtitle, required int id}) =>

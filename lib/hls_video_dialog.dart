@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 
 import 'desktop_paths.dart';
 import 'video_download_dialog.dart';
+import 'windows_media_proxy.dart';
 
 const hlsDownloadPrefix = 'clear-hls:';
 const dashDownloadPrefix = 'clear-dash:';
@@ -16,6 +17,35 @@ const youtubeDownloadAction = 'clear-youtube';
 const hlsMaxConnections = 6;
 
 typedef YoutubeSelection = ({Uri url, String filename, int height});
+typedef YoutubeCastQualities = ({
+  String title,
+  Map<int, YoutubeCastSelection> byHeight,
+});
+typedef YoutubeCastMedia = ({
+  String media,
+  String? title,
+  Map<String, String> headers,
+  String? proxy,
+  Future<void> Function()? dispose,
+});
+
+class YoutubeCastSelection {
+  const YoutubeCastSelection._(
+    this.height,
+    this.title,
+    this._formats,
+    this._headers,
+    this._duration,
+  );
+
+  final int height;
+  final String title;
+  final List<Map> _formats;
+  final Map<String, String> _headers;
+  final Object? _duration;
+
+  bool get hasCombined => _formats.any(_isCombinedYoutubeCastFormat);
+}
 
 Uri? youtubeVideoUrl(String value) {
   final uri = Uri.tryParse(value);
@@ -620,7 +650,11 @@ Future<File> _saveMp4(File output, Directory directory, String filename) async {
   }
 }
 
-Future<Process> _startStreamProcess(Uri source, List<String> arguments) async {
+Future<Process> _startStreamProcess(
+  Uri source,
+  List<String> arguments, {
+  File? resolvedInfo,
+}) async {
   if (!['http', 'https'].contains(source.scheme) ||
       source.userInfo.isNotEmpty) {
     throw const FormatException('视频源地址无效');
@@ -641,6 +675,15 @@ Future<Process> _startStreamProcess(Uri source, List<String> arguments) async {
       ? homebrew
       : name;
   final path = Platform.environment['PATH'] ?? '/usr/bin:/bin:/usr/sbin:/sbin';
+  final bundledNode = File(
+    '${executable.parent.path}${Platform.pathSeparator}'
+    '${Platform.isWindows ? 'node.exe' : 'node'}',
+  );
+  final hasBundledNode =
+      (Platform.isMacOS || Platform.isWindows) && await bundledNode.exists();
+  final nodeRuntime = hasBundledNode
+      ? 'node:${bundledNode.path}'
+      : 'node';
   return Process.start(program, [
     '--ignore-config',
     '--no-plugin-dirs',
@@ -649,15 +692,21 @@ Future<Process> _startStreamProcess(Uri source, List<String> arguments) async {
     '--no-color',
     '--encoding',
     'utf-8',
+    if (Platform.isWindows && hasBundledNode) '--no-js-runtimes',
     '--js-runtimes',
-    'node',
+    nodeRuntime,
     '--socket-timeout',
     '20',
     '--retries',
     '2',
     ...arguments,
-    '--',
-    source.toString(),
+    if (resolvedInfo != null) ...[
+      '--load-info-json',
+      resolvedInfo.path,
+    ] else ...[
+      '--',
+      source.toString(),
+    ],
   ], environment: Platform.isMacOS ? {'PATH': '/usr/local/bin:$path'} : null);
 }
 
@@ -689,26 +738,55 @@ Future<int> _streamProcessExit(Process process, Duration timeout) =>
       },
     );
 
-Future<({String title, List<int> heights})> _inspectYoutube(Uri url) async {
+Future<Map<String, dynamic>> _readYoutubeInfo(
+  Uri url, {
+  required FormatException unavailable,
+  HlsDownloadControl? control,
+}) async {
   final source = youtubeVideoUrl(url.toString());
   if (source == null) throw const FormatException('无效的 YouTube 视频链接');
+  control?._checkPaused();
   final process = await _startStreamProcess(source, [
     '--dump-single-json',
     '--skip-download',
   ]);
+  if (control != null) control._process = process;
   final stdout = process.stdout.transform(utf8.decoder).join();
   unawaited(process.stderr.drain<void>());
-  final status = await _streamProcessExit(process, const Duration(seconds: 80));
-  final response = await stdout;
-  if (status != 0) {
-    throw const FormatException('此 YouTube 视频当前未解析到可下载格式');
+  final int status;
+  final String response;
+  try {
+    if (control?.paused == true) await _stopStreamProcess(process);
+    status = await _streamProcessExit(process, const Duration(seconds: 80));
+    response = await stdout;
+  } finally {
+    if (control != null) control._process = null;
   }
-  final data = jsonDecode(response) as Map;
+  control?._checkPaused();
+  if (status != 0 || response.isEmpty) throw unavailable;
+  final Object? data;
+  try {
+    data = jsonDecode(response);
+  } on FormatException {
+    throw unavailable;
+  }
+  if (data is! Map<String, dynamic>) throw unavailable;
+  return data;
+}
+
+Iterable<Map> _youtubeFormats(Map info) {
+  final formats = info['formats'];
+  if (formats is! List) return const [];
+  return formats.whereType<Map>().where(
+    (format) => format['has_drm'] != true && format['url'] is String,
+  );
+}
+
+Future<({String title, List<int> heights})> _inspectYoutube(Uri url) async {
+  const unavailable = FormatException('此 YouTube 视频当前未解析到可下载格式');
+  final data = await _readYoutubeInfo(url, unavailable: unavailable);
   if (data['is_live'] == true) throw const FormatException('暂不支持 YouTube 直播下载');
-  final formats = (data['formats'] as List? ?? [])
-      .whereType<Map>()
-      .where((format) => format['has_drm'] != true && format['url'] is String)
-      .toList();
+  final formats = _youtubeFormats(data);
   final hasAudio = formats.any(
     (format) =>
         format['ext'] == 'm4a' &&
@@ -726,9 +804,7 @@ Future<({String title, List<int> heights})> _inspectYoutube(Uri url) async {
           format['height'] is int)
         format['height'] as int,
   }.toList()..sort((a, b) => b.compareTo(a));
-  if (heights.isEmpty) {
-    throw const FormatException('此 YouTube 视频当前未解析到可下载格式');
-  }
+  if (heights.isEmpty) throw unavailable;
   return (title: data['title'] as String? ?? '', heights: heights);
 }
 
@@ -756,6 +832,208 @@ Future<File> downloadYoutubeVideo(
   );
 }
 
+const _youtubeCastUnavailable = FormatException('未能解析可投屏的 YouTube 视频源，请稍后重试');
+
+void _checkYoutubeCastInfo(Map info) {
+  if (info['has_drm'] == true) throw _youtubeCastUnavailable;
+  if (info['is_live'] == true || info['is_upcoming'] == true) {
+    throw const FormatException('此投屏方式适用于 YouTube 点播视频');
+  }
+}
+
+Future<YoutubeCastQualities> loadYoutubeCastQualities(
+  Uri video,
+  HlsDownloadControl control,
+) async => youtubeCastQualitiesFromInfo(
+  await _readYoutubeInfo(video, unavailable: _youtubeCastUnavailable, control: control),
+);
+
+YoutubeCastQualities youtubeCastQualitiesFromInfo(Map info) {
+  _checkYoutubeCastInfo(info);
+  final formats = _youtubeFormats(info).where(
+    (format) => _youtubeCastAddress(format['url']) != null,
+  );
+  final audio = formats.where(
+    (format) => format['ext'] == 'm4a' &&
+        format['vcodec'] == 'none' &&
+        _isYoutubeAac(format['acodec']),
+  ).toList();
+  final options = <int, List<Map>>{};
+  for (final format in formats) {
+    final height = format['height'];
+    final codec = format['vcodec'];
+    if (height is! int || height <= 0 || format['ext'] != 'mp4' ||
+        codec is! String || !codec.startsWith('avc1')) {
+      continue;
+    }
+    if (_isCombinedYoutubeCastFormat(format) ||
+        (audio.isNotEmpty && format['acodec'] == 'none')) {
+      (options[height] ??= []).add(format);
+    }
+  }
+  if (options.isEmpty) throw _youtubeCastUnavailable;
+  final heights = options.keys.toList()..sort((a, b) => b.compareTo(a));
+  final title = info['title'] is String ? info['title'] as String : '';
+  final headers = _youtubeCastHeaders(info['http_headers']);
+  return (
+    title: title,
+    byHeight: {
+      for (final height in heights)
+        height: YoutubeCastSelection._(
+          height, title, [...options[height]!, ...audio], headers, info['duration'],
+        ),
+    },
+  );
+}
+
+bool _isYoutubeAac(Object? value) => value is String && value.startsWith('mp4a');
+
+bool _isCombinedYoutubeCastFormat(Map format) =>
+    _isYoutubeAac(format['acodec']) &&
+    format['vcodec'] != 'none' &&
+    format['protocol'] == 'https';
+
+Uri? _youtubeCastAddress(Object? address) {
+  final url = address is String ? Uri.tryParse(address) : null;
+  return url != null &&
+          url.scheme == 'https' &&
+          url.userInfo.isEmpty &&
+          url.port == 443 &&
+          url.host.endsWith('.googlevideo.com')
+      ? url
+      : null;
+}
+
+Map<String, String> _youtubeCastHeaders(Object? reported) {
+  const forwarded = {'user-agent', 'referer', 'origin', 'accept-language'};
+  return {
+    if (reported is Map)
+      for (final entry in reported.entries)
+        if (entry.key is String &&
+            entry.value is String &&
+            forwarded.contains((entry.key as String).toLowerCase()))
+          (entry.key as String).toLowerCase(): entry.value as String,
+  };
+}
+
+Future<YoutubeCastMedia> prepareYoutubeCast(
+  Uri source,
+  YoutubeCastSelection selection,
+  HlsDownloadControl control,
+  void Function() onPrepareMp4,
+) async {
+  final video = youtubeVideoUrl(source.toString());
+  if (video == null) throw const FormatException('无效的 YouTube 视频链接');
+  final height = selection.height;
+  final format = 'b[height=$height][ext=mp4][vcodec^=avc1][acodec^=mp4a][protocol=https]/'
+      'bv[height=$height][ext=mp4][vcodec^=avc1]+ba[ext=m4a][acodec^=mp4a]';
+  for (final candidate in selection._formats.reversed.where(_isCombinedYoutubeCastFormat)) {
+    control._checkPaused();
+    final url = _youtubeCastAddress(candidate['url'])!;
+    final headers = {
+      ...selection._headers,
+      ..._youtubeCastHeaders(candidate['http_headers']),
+    };
+    final proxy = windowsMediaProxy(url);
+    if (await _canRelayYoutube(url, video, headers, proxy, control)) {
+      return (
+        media: url.toString(),
+        title: selection.title,
+        headers: headers,
+        proxy: proxy,
+        dispose: null,
+      );
+    }
+  }
+
+  // TVs generally need one seekable file when the source has separate tracks.
+  control._checkPaused();
+  onPrepareMp4();
+  final directory = await Directory.systemTemp.createTemp('lightly-youtube-cast-');
+  Future<void> cleanup() async {
+    try {
+      await directory.delete(recursive: true);
+    } on FileSystemException {
+      // Temporary storage is best-effort after the media server has closed.
+    }
+  }
+
+  try {
+    final info = File.fromUri(directory.uri.resolve('cast.info.json'));
+    // Keep the resolved tracks. Supplying a webpage URL makes yt-dlp re-extract on failure.
+    await info.writeAsString(jsonEncode({
+      'id': video.queryParameters['v'],
+      'title': selection.title,
+      'duration': selection._duration,
+      'http_headers': selection._headers,
+      'formats': selection._formats,
+    }));
+    final File file;
+    try {
+      file = await _downloadResumableVideo(
+        source: video,
+        resolvedInfo: info,
+        filename: 'YouTube.mp4',
+        directory: directory,
+        taskId: '000000000000000000000000',
+        control: control,
+        extractorArguments: const ['--check-formats'],
+        format: format,
+        failure: '${height}p 播放地址暂不可用，请重新选择清晰度',
+        onProgress: (_, _, _) {},
+      );
+    } finally {
+      try {
+        await info.delete();
+      } on FileSystemException {
+        // Session cleanup also removes the temporary metadata file.
+      }
+    }
+    return (
+      media: file.path,
+      title: selection.title,
+      headers: const <String, String>{},
+      proxy: null,
+      dispose: cleanup,
+    );
+  } catch (_) {
+    await cleanup();
+    rethrow;
+  }
+}
+
+Future<bool> _canRelayYoutube(
+  Uri url,
+  Uri page,
+  Map<String, String> headers,
+  String? proxy,
+  HlsDownloadControl control,
+) async {
+  final client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 6)
+    ..autoUncompress = false;
+  if (proxy != null) client.findProxy = (_) => proxy;
+  control._client = client;
+  try {
+    if (control.paused) return false;
+    final request = await client.getUrl(url);
+    request.followRedirects = false;
+    request.headers.set(HttpHeaders.refererHeader, page.toString());
+    headers.forEach(request.headers.set);
+    request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
+    final response = await request.close().timeout(const Duration(seconds: 6));
+    return response.statusCode == HttpStatus.partialContent &&
+        response.headers.value(HttpHeaders.contentRangeHeader) != null;
+  } on IOException {
+    return false;
+  } on TimeoutException {
+    return false;
+  } finally {
+    client.close(force: true);
+    control._client = null;
+  }
+}
+
 Future<File> _downloadResumableVideo({
   required Uri source,
   required String filename,
@@ -767,6 +1045,7 @@ Future<File> _downloadResumableVideo({
   required String failure,
   required void Function(double? progress, int speed, bool merging) onProgress,
   String? cacheKey,
+  File? resolvedInfo,
 }) async {
   final taskDirectory = hlsTaskDirectory(directory, taskId);
   final separator = Platform.pathSeparator;
@@ -816,7 +1095,7 @@ Future<File> _downloadResumableVideo({
     workspace.path,
     '-o',
     'video.%(format_id)s.%(ext)s',
-  ]);
+  ], resolvedInfo: resolvedInfo);
   control._process = process;
   if (control.paused) await _stopStreamProcess(process);
   String? completedFormat;
@@ -866,6 +1145,68 @@ Future<File> _downloadResumableVideo({
   }
   control._checkPaused();
   return _saveMp4(output, directory, _mp4Name(filename));
+}
+
+class YoutubeCastDialog extends StatefulWidget {
+  const YoutubeCastDialog({super.key, required this.loadQualities});
+
+  final Future<YoutubeCastQualities> Function(HlsDownloadControl) loadQualities;
+
+  @override
+  State<YoutubeCastDialog> createState() => _YoutubeCastDialogState();
+}
+
+class _YoutubeCastDialogState extends State<YoutubeCastDialog> {
+  final _control = HlsDownloadControl();
+  late final _qualities = widget.loadQualities(_control);
+  int? _selected;
+
+  @override
+  void dispose() {
+    _control.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder(
+    future: _qualities,
+    builder: (context, snapshot) {
+      final video = snapshot.data;
+      final options = video?.byHeight;
+      final selected = _selected ??
+          options?.values.where((item) => item.hasCombined).firstOrNull?.height ??
+          options?.keys.first;
+      return VideoDownloadDialog<YoutubeCastSelection>(
+        site: 'YouTube ',
+        forCasting: true,
+        selection: options?[selected],
+        children: [
+          if (snapshot.hasError)
+            Text(switch (snapshot.error) {
+              FormatException(:final message) => message,
+              _ => '无法读取 YouTube 清晰度，请稍后重试',
+            })
+          else if (video == null || options == null)
+            const LinearProgressIndicator()
+          else ...[
+            if (video.title.isNotEmpty) ...[
+              VideoWorkInfo(title: video.title, author: ''),
+              const SizedBox(height: 12),
+            ],
+            VideoQualityField(
+              value: selected,
+              options: {for (final height in options.keys) height: '${height}p'},
+              onChanged: (height) => setState(() => _selected = height),
+            ),
+            if (options[selected]?.hasCombined == false) ...[
+              const SizedBox(height: 12),
+              const Text('该清晰度需要先合并音视频，准备完成后开始投屏。'),
+            ],
+          ],
+        ],
+      );
+    },
+  );
 }
 
 class YoutubeVideoDialog extends StatefulWidget {

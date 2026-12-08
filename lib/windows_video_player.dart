@@ -34,6 +34,14 @@ typedef VideoPlaybackHistory = ({
   ValueChanged<int> onProgress,
   ValueChanged<VideoTrackPreference> onTracks,
 });
+typedef VideoPlaybackInfo = ({
+  int width,
+  int height,
+  double bitrate,
+  double fps,
+  VideoPlaybackOutput output,
+});
+typedef VideoPlaybackOutput = ({int width, int height, double? fps});
 
 abstract interface class DesktopVideoTab {
   String get media;
@@ -42,6 +50,7 @@ abstract interface class DesktopVideoTab {
   int get speedIndex;
   Duration? get currentPosition;
   Map<String, dynamic>? get timelineData;
+  VideoPlaybackInfo get videoInfo;
   bool get isPlaying;
   set reportPlaybackProgress(bool enabled);
 
@@ -76,6 +85,11 @@ typedef _KeyNative = Void Function(Int32, Int32);
 typedef _KeyDart = void Function(int, int);
 typedef _ReadSpeedNative = Int32 Function(Int32);
 typedef _ReadSpeedDart = int Function(int);
+typedef _MoveTabReply = Void Function(Int32);
+typedef _MoveTabNative =
+    Int32 Function(Int32, IntPtr, Pointer<NativeFunction<_MoveTabReply>>);
+typedef _MoveTabDart =
+    int Function(int, int, Pointer<NativeFunction<_MoveTabReply>>);
 
 typedef _TracksNative = Int32 Function(Int32, Pointer<Uint8>, Int32);
 typedef _TracksDart = int Function(int, Pointer<Uint8>, int);
@@ -85,6 +99,28 @@ typedef _AddSubtitleNative = Void Function(Int32, Pointer<Utf8>);
 typedef _AddSubtitleDart = void Function(int, Pointer<Utf8>);
 typedef _SeekNative = Void Function(Int32, Int64);
 typedef _SeekDart = void Function(int, int);
+
+final class _NativeVideoPlaybackInfo extends Struct {
+  @Int64()
+  external int width;
+  @Int64()
+  external int height;
+  @Double()
+  external double bitrate;
+  @Double()
+  external double fps;
+  @Int64()
+  external int outputWidth;
+  @Int64()
+  external int outputHeight;
+  @Double()
+  external double outputFps;
+}
+
+typedef _ReadVideoInfoNative =
+    Void Function(Int32, Pointer<_NativeVideoPlaybackInfo>);
+typedef _ReadVideoInfoDart =
+    void Function(int, Pointer<_NativeVideoPlaybackInfo>);
 
 class WindowsVideoPlayer {
   static DynamicLibrary? _library;
@@ -141,6 +177,9 @@ class WindowsVideoPlayer {
     final setSpeed = library.lookupFunction<_KeyNative, _KeyDart>(
       'clear_video_set_tab_speed',
     );
+    final readVideoInfo = library.lookupFunction<_ReadVideoInfoNative, _ReadVideoInfoDart>(
+      'clear_video_tab_details',
+    );
     final id = using(
       (arena) => open(
         media.toNativeUtf8(allocator: arena),
@@ -183,6 +222,7 @@ class WindowsVideoPlayer {
       library.lookupFunction<_ReadSpeedNative, _ReadSpeedDart>(
         'clear_video_tab_fullscreen',
       ),
+      readVideoInfo,
     );
   }
 
@@ -231,6 +271,7 @@ class WindowsVideoTab implements DesktopVideoTab {
     this._setVolume,
     this._setPaused,
     this._fullscreenFlags,
+    this._readVideoInfo,
   ) {
     _progressTimer = Timer.periodic(
       const Duration(seconds: 5),
@@ -261,6 +302,7 @@ class WindowsVideoTab implements DesktopVideoTab {
   final _KeyDart _setVolume;
   final _KeyDart _setPaused;
   final _ReadSpeedDart _fullscreenFlags;
+  final _ReadVideoInfoDart _readVideoInfo;
   late final Timer _progressTimer;
   @override
   bool reportPlaybackProgress = true;
@@ -271,6 +313,7 @@ class WindowsVideoTab implements DesktopVideoTab {
   Rect _lastPopup = Rect.zero;
   bool? _lastFullscreenMode;
   bool _disposed = false;
+  Future<bool> _windowMove = Future.value(true);
 
   @override
   void place(
@@ -308,6 +351,29 @@ class WindowsVideoTab implements DesktopVideoTab {
   @override
   void hide() => place(Rect.zero);
 
+  Future<bool> moveToWindow(int window) =>
+      _windowMove = _windowMove.then((_) => _moveToWindow(window));
+
+  Future<bool> _moveToWindow(int window) async {
+    if (_disposed) return false;
+    final request = WindowsVideoPlayer._load()
+        ?.lookupFunction<_MoveTabNative, _MoveTabDart>(
+          'clear_video_move_tab_with_reply',
+        );
+    if (request == null) return false;
+    hide();
+    final result = Completer<bool>();
+    final reply = NativeCallable<_MoveTabReply>.listener(
+      (int moved) => result.complete(moved != 0),
+    );
+    try {
+      if (request(_id, window, reply.nativeFunction) == 0) return false;
+      return await result.future;
+    } finally {
+      reply.close();
+    }
+  }
+
   @override
   int get fullscreenFlags => _disposed ? 0 : _fullscreenFlags(_id);
 
@@ -334,6 +400,26 @@ class WindowsVideoTab implements DesktopVideoTab {
 
   @override
   String? timelineSnapshot() => _readSnapshot(_readTimeline);
+
+  @override
+  VideoPlaybackInfo get videoInfo => using((arena) {
+    final result = arena<_NativeVideoPlaybackInfo>();
+    if (!_disposed) _readVideoInfo(_id, result);
+    final info = result.ref;
+    return (
+      width: info.width,
+      height: info.height,
+      bitrate: info.bitrate,
+      fps: info.fps,
+      output: (
+        width: info.outputWidth,
+        height: info.outputHeight,
+        fps: info.outputWidth > 0 && info.outputHeight > 0 && info.outputFps >= 0
+            ? info.outputFps
+            : null,
+      ),
+    );
+  });
 
   @override
   Duration? get currentPosition {
@@ -777,6 +863,111 @@ class VideoMenuOption extends StatelessWidget {
                 unawaited(_showFolderMenu(context, details.globalPosition)),
             child: tile,
           );
+  }
+}
+
+class VideoPlaybackInfoPanel extends StatefulWidget {
+  const VideoPlaybackInfoPanel({
+    super.key,
+    required this.tab,
+    required this.onClose,
+  });
+
+  final DesktopVideoTab tab;
+  final VoidCallback onClose;
+
+  @override
+  State<VideoPlaybackInfoPanel> createState() => _VideoPlaybackInfoPanelState();
+}
+
+class _VideoPlaybackInfoPanelState extends State<VideoPlaybackInfoPanel> {
+  late final Timer _refresh;
+  late VideoPlaybackInfo _info;
+
+  @override
+  void initState() {
+    super.initState();
+    _info = widget.tab.videoInfo;
+    _refresh = Timer.periodic(const Duration(milliseconds: 750), (_) {
+      final info = widget.tab.videoInfo;
+      if (info != _info) setState(() => _info = info);
+    });
+  }
+
+  @override
+  void dispose() {
+    _refresh.cancel();
+    super.dispose();
+  }
+
+  String _number(double value) =>
+      value.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
+
+  static const _unavailable = '暂不可用';
+
+  String _resolution(int width, int height) =>
+      width > 0 && height > 0 ? '$width × $height' : _unavailable;
+
+  String _fps(double? fps) => switch (fps) {
+    null => _unavailable,
+    0 => '0 fps',
+    _ => '≈ ${_number(fps)} fps',
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final (:width, :height, :bitrate, :fps, :output) = _info;
+    final bitrateLabel = switch (bitrate) {
+      >= 1000000 => '≈ ${_number(bitrate / 1000000)} Mbps',
+      > 0 => '≈ ${_number(bitrate / 1000)} kbps',
+      _ => _unavailable,
+    };
+    final colors = Theme.of(context).colorScheme;
+    const heading = TextStyle(color: Color(0xff80cfbf), fontWeight: FontWeight.w600);
+
+    Widget metric(String label, String value) => Padding(
+      padding: const EdgeInsets.only(top: 3),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Text(label, style: TextStyle(color: colors.onSurfaceVariant)),
+          const SizedBox(width: 8),
+          Flexible(child: Text(value, textAlign: TextAlign.end)),
+        ],
+      ),
+    );
+
+    return SizedBox(
+      width: 220,
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(14, 5, 14, 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Text('视频源', style: heading),
+                IconButton(
+                  tooltip: '关闭视频信息',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: widget.onClose,
+                  icon: const Icon(Icons.close_rounded, size: 18),
+                ),
+              ],
+            ),
+            metric('分辨率', _resolution(width, height)),
+            metric('帧率', _fps(fps > 0 ? fps : null)),
+            metric('码率', bitrateLabel),
+            const Divider(height: 17),
+            const Text('播放输出', style: heading),
+            metric('分辨率', _resolution(output.width, output.height)),
+            metric('帧率', _fps(output.fps)),
+            metric('码率', bitrate > 0 ? '原码流 · $bitrateLabel' : _unavailable),
+          ],
+        ),
+      ),
+    );
   }
 }
 

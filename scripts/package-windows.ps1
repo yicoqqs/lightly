@@ -44,7 +44,8 @@ foreach ($file in $obsoleteFiles) {
 $releaseFiles = Get-ChildItem -LiteralPath $release -Force | Where-Object {
     $_.Name -notin $obsoleteFiles -and
     $_.Name -notin 'webview2-runtime', 'amule',
-        'ffmpeg.exe', 'FFmpeg-LICENSE.txt', 'FFmpeg-SOURCE.txt', 'set_bootstrap_icon.exe', 'windows_cleanup_test.exe' -and
+        'ffmpeg.exe', 'ffprobe.exe', 'FFmpeg-LICENSE.txt', 'FFmpeg-SOURCE.txt', 'set_bootstrap_icon.exe', 'windows_cleanup_test.exe' -and
+    $_.Name -notin 'yt-dlp.exe', 'yt-dlp-LICENSE.txt', 'yt-dlp-THIRD-PARTY-LICENSES.txt', 'node.exe', 'Node-LICENSE.txt' -and
         $_.Name -notlike '*.previous-*' -and $_.Name -notlike '*.pdb'
 }
 # Bundle the official app-local VC++ runtime, so a clean Windows machine does
@@ -85,4 +86,5 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'start-engine-watchdog.ps1') -De
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'start.cmd') -Destination $package -Force
 & (Join-Path $PSScriptRoot 'prepare-amule.ps1') -Destination $package
 & (Join-Path $PSScriptRoot 'prepare-ffmpeg.ps1') -Destination $package
+& (Join-Path $PSScriptRoot 'prepare-youtube.ps1') -Destination $package
 Write-Output "已打包：$package"

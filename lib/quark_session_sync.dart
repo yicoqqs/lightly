@@ -5,8 +5,6 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
-import 'android_storage.dart';
-
 const quarkSessionSyncKey = 'cloud-session:quark';
 final syncedQuarkSessionRevision = ValueNotifier<int>(0);
 
@@ -46,10 +44,9 @@ abstract interface class QuarkSessionStore {
 }
 
 class LocalQuarkSessionStore implements QuarkSessionStore {
-  LocalQuarkSessionStore(this.profileDirectory, {this.onAndroidChanged});
+  LocalQuarkSessionStore(this.profileDirectory);
 
   final Directory profileDirectory;
-  final Future<void> Function()? onAndroidChanged;
 
   String get _desktopStateDirectory =>
       Platform.environment['CLEAR_DOWNLOAD_ENGINE_STATE_DIR'] ??
@@ -57,20 +54,13 @@ class LocalQuarkSessionStore implements QuarkSessionStore {
       '${profileDirectory.path}${Platform.pathSeparator}http-tasks';
 
   @override
-  File get changeFile => Platform.isAndroid
-      ? File('${profileDirectory.path}/quark-session-changed')
-      : File(
-          '$_desktopStateDirectory/${Platform.isLinux || Platform.isMacOS ? 'quark-session-changed' : 'quark-account.dpapi'}',
-        );
+  File get changeFile => File(
+    '$_desktopStateDirectory/${Platform.isLinux || Platform.isMacOS ? 'quark-session-changed' : 'quark-account.dpapi'}',
+  );
 
   @override
-  Future<QuarkSession?> read() async => decodeQuarkSession(
-    Platform.isAndroid
-        ? await androidQuarkLogin.invokeMapMethod<String, String>(
-            'readSyncAccount',
-          )
-        : await _desktopAccount('read'),
-  );
+  Future<QuarkSession?> read() async =>
+      decodeQuarkSession(await _desktopAccount('read'));
 
   @override
   Future<bool> replace(QuarkSession? expected, QuarkSession? next) async {
@@ -78,31 +68,17 @@ class LocalQuarkSessionStore implements QuarkSessionStore {
       'expected': encodeQuarkSession(expected),
       'next': encodeQuarkSession(next),
     };
-    final applied = Platform.isAndroid
-        ? await androidQuarkLogin.invokeMethod<bool>(
-            'replaceSyncAccount',
-            arguments,
-          )
-        : await _desktopAccount('replace', arguments);
+    final applied = await _desktopAccount('replace', arguments);
     if (applied is! bool) {
       throw PlatformException(code: 'quark_session_response');
     }
-    if (applied) await _notifyChange();
+    if (applied) syncedQuarkSessionRevision.value++;
     return applied;
   }
 
   @override
   Future<void> clear() async {
-    if (Platform.isAndroid) {
-      await androidQuarkLogin.invokeMethod<void>('clear');
-    } else {
-      await _desktopAccount('clear');
-    }
-    await _notifyChange();
-  }
-
-  Future<void> _notifyChange() async {
-    if (Platform.isAndroid) await onAndroidChanged?.call();
+    await _desktopAccount('clear');
     syncedQuarkSessionRevision.value++;
   }
 

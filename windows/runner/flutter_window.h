@@ -8,6 +8,7 @@
 #include <memory>
 #include <map>
 #include <optional>
+#include <tuple>
 
 #include <flutter/encodable_value.h>
 #include <flutter/method_channel.h>
@@ -22,6 +23,7 @@ class DouyinWebView;
 class FlutterWindow : public Win32Window {
  public:
   static constexpr UINT kNewWindow = WM_APP + 32;
+  static constexpr wchar_t kDetachedBrowserWindow[] = L"LightlyDetachedBrowser";
   static constexpr UINT kBrowserShortcut = WM_APP + 80;
   static constexpr UINT kShowDownloads = WM_APP + 33;
   static constexpr UINT kBrowserDownload = WM_APP + 34;
@@ -37,6 +39,7 @@ class FlutterWindow : public Win32Window {
                          bool start_maximized = false, bool private_window = false);
   virtual ~FlutterWindow();
   bool DismissBookmarkMenuForInput(const MSG& message);
+  bool HasDetachedTabs() const { return !detached_windows_.empty(); }
   void TraceCefInitializationResources(const CefInitializationTiming& timing);
   void TraceBrowserStartup(const char* stage, int32_t tab = -1,
                            const char* source = nullptr, double paint_ms = -1,
@@ -50,13 +53,28 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
-  std::vector<std::pair<std::string, std::string>> pending_downloads_;
+  std::vector<std::tuple<int32_t, std::string, std::string>> pending_downloads_;
   void ConfigureBrowserTabs();
   bool CreateBrowserTab(int32_t id, std::string url);
-  std::pair<FlutterWindow*, double> TabDropTarget(double x, double y);
+  std::pair<FlutterWindow*, double> TabDropTarget(double x, double y, HWND view);
   void ClearTabDragTarget();
   bool MoveBrowserTab(int32_t id, FlutterWindow& target, double x,
                       const flutter::EncodableMap& snapshot);
+  class DetachedBrowserWindow;
+  flutter::EncodableValue DetachTab(int32_t id, double x, double y,
+                                   int64_t engine_id, HWND source_view);
+  bool AssignDetachedTab(int32_t tab, int64_t view);
+  bool CloseDetachedWindow(int64_t view);
+  DetachedBrowserWindow* WindowForTab(int32_t id) const;
+  bool IsPresentedTab(int32_t id) const;
+  LRESULT HandleDroppedFiles(HWND hwnd, HANDLE drop, DetachedBrowserWindow* detached);
+  HWND DragSourceView(int64_t view) const;
+  void LayoutDetachedTab(int32_t id);
+  class TabDragPreview;
+  std::unique_ptr<TabDragPreview> tab_drag_preview_;
+  std::map<int32_t, int64_t> detached_tabs_;
+  std::map<int64_t, std::unique_ptr<DetachedBrowserWindow>> detached_windows_;
+  bool hidden_for_detached_tabs_ = false;
   void LayoutBrowserTab();
   CefRefPtr<CefRequestContext> GetBrowserContext();
   void SetBrowserFullscreen(bool fullscreen);
@@ -81,6 +99,8 @@ class FlutterWindow : public Win32Window {
     RECT bounds;
     int corner_diameter;
   };
+  static bool ApplyBrowserCutouts(HWND window, HWND parent,
+                                  const std::vector<BrowserCutout>& cutouts);
   bool SetTabPreviewRegion(const std::vector<BrowserCutout>& cutouts);
   struct BrowserTabRoute {
     FlutterWindow* owner;
@@ -94,6 +114,7 @@ class FlutterWindow : public Win32Window {
     std::shared_ptr<BrowserTabRoute> route;
     bool site_panel_visible = false;
     bool has_navigation = false;
+    bool translation_comparison = false;
     std::string title;
     std::string favicon;
     std::string url;
@@ -103,6 +124,9 @@ class FlutterWindow : public Win32Window {
     std::string fallback_origin;
     CefRefPtr<CefRegistration> preview_registration;
     CefRefPtr<CefRegistration> bookmark_background_registration;
+    CefRefPtr<CefRegistration> translation_registration;
+    CefRefPtr<CefRegistration> translation_wait_registration;
+    CefRefPtr<CefRegistration> translation_comparison_registration;
     CefRefPtr<CefRegistration> microphone_test_registration;
     std::string preview_url;
     std::string preview_image;
@@ -115,15 +139,15 @@ class FlutterWindow : public Win32Window {
     double device_pixel_ratio = 3;
     double device_scale = 0;
   };
-  void LayoutMobilePreview(BrowserTab& tab, RECT& page);
-  void SetMobilePreview(BrowserTab& tab, BrowserTab::Device device);
+  void LayoutMobilePreview(BrowserTab& tab, RECT& page, UINT window_dpi);
+  void SetMobilePreview(int32_t id, BrowserTab& tab, BrowserTab::Device device);
   void SetPreviewNetwork(BrowserTab& tab, int download, int upload,
                          int latency, bool offline);
   void SetPreviewSaveData(BrowserTab& tab, int mode);
   int preview_bounds_tab_ = -1;
   double preview_left_ = 0;
   double preview_width_ = 0;
-  void CaptureTabPreview(int32_t id);
+  void CaptureTabPreview(int32_t id, bool dragging = false);
   HWND preview_clipped_window_ = nullptr;
   HWND preview_clipped_tools_window_ = nullptr;
   HWND preview_clipped_splitter_ = nullptr;
@@ -174,6 +198,9 @@ class FlutterWindow : public Win32Window {
   const bool start_maximized_;
   const bool private_window_;
   CefRefPtr<CefRequestContext> private_context_;
+  CefRefPtr<CefBrowser> bergamot_browser_;
+  CefRefPtr<CefRegistration> bergamot_registration_;
+  bool bergamot_opening_ = false;
   ULONGLONG flutter_controller_start_tick_ = 0;
   ULONGLONG flutter_controller_ready_tick_ = 0;
 

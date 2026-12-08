@@ -1,10 +1,13 @@
 ﻿#include "cef_browser.h"
+#include "cef_qq_login.h"
 #include "flutter_window.h"
+#include "web_video_controls.h"
 #include "browser_passwords.h"
 #include "browser_login_fields.h"
 
 #include "../../native/cef_favicon_download.h"
 #include "../../native/cef_tab_media.h"
+#include "../../native/cef_web_popup.h"
 
 #include <shlobj.h>
 #include <shellapi.h>
@@ -16,12 +19,16 @@
 #include <utility>
 
 #include "include/cef_client.h"
+#include "include/cef_command_line.h"
 #include "include/cef_devtools_message_observer.h"
 #include "include/cef_id_mappers.h"
 #include "include/cef_image.h"
 #include "include/cef_parser.h"
+#include "include/cef_render_handler.h"
+#include "include/cef_ssl_info.h"
 #include "include/cef_v8.h"
 #include "include/cef_task.h"
+#include "include/wrapper/cef_stream_resource_handler.h"
 
 namespace {
 using lightly::FaviconDownload;
@@ -115,22 +122,29 @@ const std::string kSaveLoginScript = std::string(R"JS((() => {
     }));
   };
   let lastQuery;
-  const choose = (field, force = false, allowPassword = false) => {
+  const choose = (field, explicit = false) => {
     if (typeof window.clearDownloadSaveLogin !== 'function' ||
         !(field instanceof HTMLInputElement) || !usable(field) ||
         !['text', 'email', 'tel', 'number', 'password'].includes(field.type)) return false;
-    const scope = field.form || document;
-    const passwords = Array.from(scope.querySelectorAll('input[type=password]'))
-      .filter(usable);
+    if (field.type === 'password' && !explicit) return false;
+    const form = field.form;
+    const root = field.getRootNode();
+    const fields = form ? form.elements : root.querySelectorAll('input[type=password]');
+    const passwords = Array.from(fields).filter(input =>
+      input instanceof HTMLInputElement && input.type === 'password' &&
+      input.form === form && usable(input));
     if (passwords.length !== 1 ||
         passwords[0].autocomplete.split(' ').includes('new-password')) return false;
-    if (field === passwords[0] && !allowPassword) return false;
-    if (field !== passwords[0] &&
-        findLoginUsername(passwords[0], document, usable, false) !== field) {
+    if (form && new URL(form.getAttribute('action') || document.URL, document.baseURI)
+        .origin !== location.origin) return false;
+    const password = passwords[0];
+    if (field !== password && findLoginUsername(password, root, usable, false) !== field) {
       return false;
     }
-    const query = field === passwords[0] ? '' : field.value.slice(0, 513);
-    if (!force && field === suggestionField && query === lastQuery) return true;
+    // A deliberate request shows all accounts for this origin, even if the
+    // page already put another account in the username field.
+    const query = explicit ? '' : field.value.slice(0, 513);
+    if (!explicit && field === suggestionField && query === lastQuery) return true;
     suggestionField = field;
     lastQuery = query;
     const rect = field.getBoundingClientRect();
@@ -153,7 +167,7 @@ const std::string kSaveLoginScript = std::string(R"JS((() => {
   document.addEventListener('focusout', dismissSuggestions, true);
   document.addEventListener('input', event => {
     if (event.isTrusted && !event.isComposing && event.target === document.activeElement) {
-      choose(event.target);
+      if (!choose(event.target)) dismissSuggestions();
     }
   }, true);
   document.addEventListener('compositionend', event => {
@@ -165,7 +179,7 @@ const std::string kSaveLoginScript = std::string(R"JS((() => {
   document.addEventListener('click', event => {
     if (!event.isTrusted || event.button !== 0) return;
     const target = event.target;
-    if (choose(target)) return;
+    if (choose(target, true)) return;
     dismissSuggestions();
     if (!(target instanceof Element) ||
         target.closest('textarea, select, [contenteditable]') ||
@@ -185,7 +199,7 @@ const std::string kSaveLoginScript = std::string(R"JS((() => {
     if (event.key === 'Escape') dismissSuggestions();
     if (event.key === 'ArrowDown' && event.altKey && !event.ctrlKey &&
         !event.metaKey && !event.shiftKey) {
-      if (choose(event.target, true, true)) event.preventDefault();
+      if (choose(event.target, true)) event.preventDefault();
       return;
     }
     const field = event.target;
@@ -199,543 +213,8 @@ const std::string kSaveLoginScript = std::string(R"JS((() => {
     }
   }, true);
 })();)JS";
-const std::string kPlayerDownloadButton = std::string(R"JS(
-((sendCast) => {
-  if (typeof window.__clearDownloadPlayer === 'function') {
-    window.__clearDownloadPlayer();
-    return;
-  }
-  const douyin = location.hostname === 'www.douyin.com';
-  const bilibili = location.hostname === 'www.bilibili.com';
-  let castRequestId = 0;
-  const castDocument = crypto.randomUUID?.() || String(Math.random());
-  const castRequests = new WeakMap();
-  const recentPlaylists = new Set();
-  const rememberPlaylist = entry => {
-    const url = new URL(entry.name);
-    if (!/^https?:$/.test(url.protocol) || !/\.(m3u8|mpd)$/i.test(url.pathname)) return;
-    recentPlaylists.delete(url.href);
-    recentPlaylists.add(url.href);
-    if (recentPlaylists.size > 12) recentPlaylists.delete(recentPlaylists.keys().next().value);
-  };
-  const mediaRequests = new PerformanceObserver(list => {
-    for (const entry of list.getEntries()) rememberPlaylist(entry);
-  });
-  mediaRequests.observe({type: 'resource', buffered: true});
-  const hasWork = () => {
-    if (!douyin) return location.pathname.startsWith('/video/');
-    const ids = new URLSearchParams(location.search).getAll('modal_id');
-    return /^\/video\/\d{8,30}\/?$/.test(location.pathname) ||
-        (/^\/jingxuan\/?$/.test(location.pathname) &&
-         ids.length === 1 && /^\d{8,30}$/.test(ids[0]));
-  };
-  const isLivePage = () => douyin && /^\/live(?:\/|$)/.test(location.pathname);
-  const cardWorkId = video => {
-    const idOn = element => {
-      for (const name of ['data-aweme-id', 'data-video-id', 'data-item-id']) {
-        const id = element.getAttribute(name);
-        if (id && /^\d{8,30}$/.test(id)) return id;
-      }
-      return null;
-    };
-    const videoId = idOn(video);
-    if (videoId) return videoId;
-    // The recommendation player can receive the work as component props
-    // without rendering a permalink or a data attribute.
-    let playerFiber;
-    for (let element = video; element && element !== document.body;
-         element = element.parentElement) {
-      if (element.querySelectorAll('video').length > 1) break;
-      const key = Object.getOwnPropertyNames(element)
-          .find(name => name.startsWith('__reactFiber$'));
-      if (key) {
-        playerFiber = element[key];
-        break;
-      }
-    }
-    for (let fiber = playerFiber, depth = 0;
-         fiber && depth < 24; fiber = fiber.return, ++depth) {
-      const node = fiber.stateNode;
-      if (node instanceof Element && node.querySelectorAll('video').length > 1) break;
-      const ids = new Set();
-      const collect = (work, depth) => {
-        if (!work || typeof work !== 'object' || Array.isArray(work)) return;
-        const id = work.aweme_id ?? work.awemeId ??
-            (work.video && (work.desc || work.author) ? work.id : null);
-        if (typeof id === 'string' && /^\d{8,30}$/.test(id)) ids.add(id);
-        if (!depth) return;
-        for (const key of ['aweme', 'awemeInfo', 'awemeDetail', 'awemeData',
-                           'item', 'itemInfo', 'itemData', 'videoInfo', 'data']) {
-          collect(work[key], depth - 1);
-        }
-      };
-      collect(fiber.memoizedProps, 3);
-      if (ids.size === 1) return ids.values().next().value;
-      if (ids.size > 1) break;
-    }
-    for (let card = video.parentElement; card && card !== document.body;
-         card = card.parentElement) {
-      if (card.querySelectorAll('video').length !== 1) break;
-      const cardId = idOn(card);
-      if (cardId) return cardId;
-      const ids = new Set();
-      for (const link of card.querySelectorAll('a[href]')) {
-        const url = new URL(link.href, location.href);
-        if (url.origin !== location.origin) continue;
-        const match = /^\/video\/(\d{8,30})\/?$/.exec(url.pathname);
-        if (match) ids.add(match[1]);
-        if (/^\/jingxuan\/?$/.test(url.pathname)) {
-          const modalIds = url.searchParams.getAll('modal_id');
-          if (modalIds.length === 1 && /^\d{8,30}$/.test(modalIds[0])) {
-            ids.add(modalIds[0]);
-          }
-        }
-      }
-      if (ids.size) return ids.size === 1 ? ids.values().next().value : null;
-    }
-    return null;
-  };
-  const playingVideo = () => {
-    let video;
-    let visibleArea = 0;
-    for (const candidate of document.querySelectorAll('video')) {
-      if (candidate.paused || candidate.ended || candidate.readyState < 2) continue;
-      const rect = candidate.getBoundingClientRect();
-      const area = Math.max(0, Math.min(rect.right, innerWidth) - Math.max(0, rect.left)) *
-          Math.max(0, Math.min(rect.bottom, innerHeight) - Math.max(0, rect.top));
-      if (area > visibleArea) {
-        visibleArea = area;
-        video = candidate;
-      }
-    }
-    return video;
-  };
-  let currentPlayer;
-  let currentVideo;
-  let castPanelVideo;
-  let castingVideo;
-  let castingDevice;
-  let detach = () => {};
-  const attach = () => {
-    let player;
-    let video;
-    if (!isLivePage()) {
-      video = castPanelVideo?.isConnected ? castPanelVideo
-          : playingVideo() || (castingVideo?.isConnected ? castingVideo : null);
-      if (!video && bilibili && hasWork()) {
-        const container = document.querySelector('#bilibili-player, .bpx-player-container');
-        video = container?.querySelector('video, bwp-video');
-      }
-      player = video?.parentElement;
-    }
-    if (player === currentPlayer && video === currentVideo &&
-        (!video || document.querySelector('[data-clear-download-button]'))) return;
-    detach();
-    detach = () => {};
-    currentPlayer = player;
-    currentVideo = video;
-    if (!video) return;
-    const svgNamespace = 'http://www.w3.org/2000/svg';
-    const iconButton = (label, shape) => {
-      const control = document.createElement('button');
-      control.type = 'button';
-      control.title = label;
-      control.setAttribute('aria-label', label);
-      control.style.cssText = 'display:grid;place-items:center;min-width:36px;' +
-          'min-height:36px;white-space:nowrap;writing-mode:horizontal-tb;' +
-          'padding:0 5px;border:0;border-radius:12px;' +
-          'background:transparent;color:white;font:13px system-ui;cursor:pointer';
-      const icon = document.createElementNS(svgNamespace, 'svg');
-      icon.setAttribute('width', '25');
-      icon.setAttribute('height', '25');
-      icon.setAttribute('viewBox', '0 0 24 24');
-      icon.setAttribute('aria-hidden', 'true');
-      const path = document.createElementNS(svgNamespace, 'path');
-      path.setAttribute('d', shape);
-      path.setAttribute('fill', 'none');
-      path.setAttribute('stroke', 'currentColor');
-      path.setAttribute('stroke-width', '2.15');
-      path.setAttribute('stroke-linecap', 'round');
-      path.setAttribute('stroke-linejoin', 'round');
-      const contrast = path.cloneNode();
-      contrast.setAttribute('stroke', '#000');
-      contrast.setAttribute('stroke-opacity', '.5');
-      contrast.setAttribute('stroke-width', '3.9');
-      icon.append(contrast, path);
-      control.append(icon);
-      return [control, icon];
-    };
-    const toolbar = document.createElement('div');
-    toolbar.dataset.clearDownloadButton = '';
-    toolbar.style.cssText = 'position:fixed;top:0;left:0;z-index:2147483647;' +
-        'display:flex;gap:6px;width:max-content;align-items:center;pointer-events:none';
-    const [button, icon] = iconButton('\u4e0b\u8f7d\u5f53\u524d\u89c6\u9891',
-        'M8.6 2.1H6.7Q2 2.1 2 6.8v10.3q0 4.7 4.7 4.7h10.6Q22 21.8 22 17.1V6.8q0-4.7-4.7-4.7h-1.9' +
-        'M12 6.9V16m-3.75-3.65L12 16l3.75-3.65');
-)JS") + R"JS(
-    const [cast] = iconButton('\u6295\u5c4f',
-        'M4.25 2.75h15.5A2.25 2.25 0 0 1 22 5v11a2.25 2.25 0 0 1-2.25 2.25h-15.5A2.25 2.25 0 0 1 2 16V5a2.25 2.25 0 0 1 2.25-2.25z' +
-        'M7.5 21.5h9M5.75 8.5h5.35M8.4 8.5v5.05M12.95 8.5l2.65 5.05 2.65-5.05');
-    button.style.pointerEvents = cast.style.pointerEvents = 'auto';
-    cast.setAttribute('aria-expanded', 'false');
-    cast.setAttribute('aria-haspopup', 'dialog');
-    const panel = document.createElement('div');
-    panel.setAttribute('role', 'dialog');
-    panel.setAttribute('aria-label', '\u6295\u5c4f\u8bbe\u5907');
-    panel.style.cssText = 'display:none;pointer-events:auto;position:absolute;top:calc(100% + 8px);' +
-        'left:50%;transform:translateX(-50%);box-sizing:border-box;' +
-        'width:min(300px,var(--cast-panel-width,300px));max-height:var(--cast-panel-height,260px);' +
-        'overflow:auto;overscroll-behavior:contain;padding:12px;border:1px solid #ffffff26;' +
-        'border-radius:14px;background:#1f2024;color:#fff;box-shadow:0 8px 24px #0006;' +
-        'font:13px/1.45 system-ui;text-align:left;writing-mode:horizontal-tb';
-    const heading = document.createElement('div');
-    heading.style.cssText = 'display:flex;align-items:center;justify-content:space-between;' +
-        'gap:8px;font-size:14px;font-weight:650';
-    const title = document.createElement('span');
-    title.textContent = '\u6295\u5c4f\u8bbe\u5907';
-    const actionButton = (label, prominent = false) => {
-      const action = document.createElement('button');
-      action.type = 'button';
-      action.textContent = label;
-      action.style.cssText = 'padding:6px 9px;border:0;border-radius:8px;' +
-          'font:inherit;cursor:pointer;color:#fff;background:' +
-          (prominent ? '#474a55' : 'transparent');
-      return action;
-    };
-    const close = actionButton('\u00d7');
-    close.setAttribute('aria-label', '\u5173\u95ed');
-    heading.append(title, close);
-    const status = document.createElement('p');
-    status.setAttribute('role', 'status');
-    status.style.cssText = 'margin:5px 0 10px;color:#d2d3da;font:inherit';
-    const actions = document.createElement('div');
-    actions.style.cssText = 'display:flex;flex-wrap:wrap;gap:4px';
-    const retry = actionButton('\u91cd\u65b0\u641c\u7d22');
-    const remote = actionButton('\u6295\u5c4f\u9065\u63a7');
-    remote.hidden = true;
-    const windows = actionButton('Windows \u65e0\u7ebf\u663e\u793a');
-    const devices = document.createElement('div');
-    actions.append(retry, remote, windows);
-    panel.append(heading, status, devices, actions);
-    toolbar.append(button, cast, panel);
-
-    let panelOpen = false;
-    let selectingQuality = false;
-    let casting = false;
-    let discoveryTimer;
-    let discoveryStage;
-    let deviceSelected = false;
-    if (!castRequests.has(video)) {
-      castRequests.set(video, castDocument + ':' + ++castRequestId);
-    }
-    const requestId = castRequests.get(video);
-    const command = (action, extra = {}) => sendCast?.(
-        JSON.stringify({action, requestId, ...extra}));
-    const stopSearch = () => {
-      if (panelOpen) command('close');
-    };
-    const closePanel = (notify = true) => {
-      clearTimeout(discoveryTimer);
-      if (notify) stopSearch();
-      panelOpen = false;
-      if (castPanelVideo === video) castPanelVideo = undefined;
-      panel.style.display = 'none';
-      cast.setAttribute('aria-expanded', 'false');
-    };
-    const dismissOutside = event => {
-      if (panelOpen && !panel.contains(event.target) && !cast.contains(event.target)) closePanel();
-    };
-    const dismissOnEscape = event => {
-      if (panelOpen && event.key === 'Escape') {
-        closePanel();
-        cast.focus({preventScroll:true});
-      }
-    };
-    for (const type of ['pointerdown', 'click']) {
-      panel.addEventListener(type, event => event.stopPropagation());
-    }
-    const castTarget = () => {
-      if (video.mediaKeys) return null;
-      const source = video.currentSrc || video.src;
-      const url = source ? new URL(source, document.baseURI) : null;
-      const playlist = url && /^https?:$/.test(url.protocol) && /\.(m3u8|mpd)$/i.test(url.pathname)
-          ? url.href
-          : (!douyin && (!url || url.protocol === 'blob:')) ? Array.from(recentPlaylists).pop() : null;
-      if (playlist) return playlist;
-      return url && /^https?:$/.test(url.protocol) ? url.href : null;
-    };
-    const discover = () => {
-      clearTimeout(discoveryTimer);
-      deviceSelected = false;
-      discoveryStage = 0;
-      devices.replaceChildren();
-      status.textContent = '\u6b63\u5728\u641c\u7d22\u9644\u8fd1\u8bbe\u5907\u2026';
-      const searching = status.textContent;
-      discoveryTimer = setTimeout(() => {
-        if (panelOpen && status.textContent === searching) {
-          const messages = [
-            '\u6d4f\u89c8\u5668\u672a\u786e\u8ba4\u6295\u5c4f\u8bf7\u6c42',
-            '\u5e94\u7528\u672a\u8fd4\u56de\u6295\u5c4f\u72b6\u6001',
-            '\u6295\u5c4f\u641c\u7d22\u672a\u8fd4\u56de\u6700\u7ec8\u7ed3\u679c',
-          ];
-          status.textContent = messages[discoveryStage];
-        }
-      }, 15000);
-      command('discover');
-    };
-    cast.addEventListener('click', event => {
-      if (!event.isTrusted || !video.isConnected) return;
-      event.stopPropagation();
-      if (panelOpen) {
-        closePanel();
-        return;
-      }
-      panelOpen = true;
-      castPanelVideo = video;
-      panel.style.display = 'block';
-      cast.setAttribute('aria-expanded', 'true');
-      if (sendCast) discover();
-      else {
-        retry.hidden = true;
-        status.textContent = '\u53ef\u901a\u8fc7 Windows \u8fde\u63a5\u65e0\u7ebf\u663e\u793a\u5668';
-      }
-      updatePosition();
-    });
-    remote.addEventListener('click', event => {
-      if (event.isTrusted) {
-        closePanel();
-        command('remote');
-      }
-    });
-    const applyCastState = state => {
-      if (state?.requestId !== requestId || !video.isConnected) return;
-      if (typeof state.activeCast === 'boolean') remote.hidden = !state.activeCast;
-      if (typeof state.casting === 'boolean') {
-        casting = state.casting;
-        if (casting) {
-          castingVideo = video;
-          castingDevice = state.device;
-        } else if (castingVideo === video) {
-          castingVideo = undefined;
-          castingDevice = undefined;
-        }
-        cast.title = casting ? '\u6295\u5c4f\u4e2d\uff1a' + state.device : '\u6295\u5c4f';
-        cast.setAttribute('aria-label', cast.title);
-        cast.style.color = casting ? '#8ab4f8' : '';
-        if (casting && !state.otherVideo) {
-          closePanel();
-          video.pause();
-        }
-        if (typeof state.resumeMs === 'number') {
-          video.currentTime = state.resumeMs / 1000;
-        }
-        if (state.resume) video.play().catch(() => {});
-      }
-      if (typeof state.message === 'string' &&
-          (!deviceSelected || !Array.isArray(state.devices))) {
-        if (!Array.isArray(state.devices)) selectingQuality = false;
-        status.textContent = state.message;
-      }
-      if (Array.isArray(state.devices)) {
-        discoveryStage = 2;
-        devices.replaceChildren(...state.devices.map(device => {
-          const item = actionButton(device.name + (device.recent
-              ? ' \u00b7 \u4e0a\u6b21\u4f7f\u7528' : ''), true);
-          item.style.cssText += ';display:block;margin-bottom:5px;max-width:100%;overflow-wrap:anywhere';
-          item.addEventListener('click', event => {
-            if (!event.isTrusted || selectingQuality) return;
-            deviceSelected = true;
-            clearTimeout(discoveryTimer);
-            const workId = douyin && !video.mediaKeys
-                ? (/^\/video\/(\d{8,30})\/?$/.exec(location.pathname)?.[1] ||
-                   (hasWork() ? new URLSearchParams(location.search).get('modal_id') : cardWorkId(video)))
-                : null;
-            const chooseQuality = Boolean(workId || (bilibili && hasWork() && !video.mediaKeys));
-            const url = chooseQuality ? null : castTarget();
-            const direct = url && !/\.mpd$/i.test(new URL(url).pathname);
-            if (!direct && !chooseQuality) {
-              status.textContent = '\u5f53\u524d\u89c6\u9891\u6682\u4e0d\u652f\u6301\u6295\u5c4f';
-              return;
-            }
-            selectingQuality = chooseQuality;
-            status.textContent = chooseQuality
-                ? '\u6b63\u5728\u6253\u5f00\u6e05\u6670\u5ea6\u9009\u62e9\u2026'
-                : '\u6b63\u5728\u8fde\u63a5 ' + device.name + '\u2026';
-            const title = (navigator.mediaSession?.metadata?.title || document.title).slice(0, 160);
-            command('start', {device:device.index, url:direct ? url : null, workId, chooseQuality, title,
-              position:Number.isFinite(video.currentTime) ? video.currentTime : 0});
-          });
-          return item;
-        }));
-      }
-    };
-    const receiveCastState = event => {
-      const state = event.detail;
-      if (state?.requestId !== requestId && state?.casting === false &&
-          state.requestId === castRequests.get(castingVideo)) {
-        castingVideo = undefined;
-        castingDevice = undefined;
-      }
-      applyCastState(state);
-    };
-    document.addEventListener('clear-download-cast-state', receiveCastState);
-    const acknowledgeCast = () => {
-      if (panelOpen && discoveryStage === 0) discoveryStage = 1;
-    };
-    document.addEventListener('clear-download-cast-received', acknowledgeCast);
-    if (castingVideo === video) {
-      applyCastState({
-        requestId, casting:true, device:castingDevice, otherVideo:true
-      });
-    }
-    close.addEventListener('click', () => {
-      closePanel();
-      cast.focus({preventScroll:true});
-    });
-    retry.addEventListener('click', event => {
-      if (event.isTrusted) discover();
-    });
-    windows.addEventListener('click', event => {
-      if (event.isTrusted && video.isConnected) {
-        closePanel();
-        location.href = '/.clear-download/windows-cast';
-      }
-    });
-    document.addEventListener('pointerdown', dismissOutside, true);
-    document.addEventListener('keydown', dismissOnEscape, true);
-    let messageTimer;
-    const showMessage = message => {
-      button.textContent = message;
-      button.style.backgroundColor = '#202124b3';
-      clearTimeout(messageTimer);
-      messageTimer = setTimeout(() => {
-        button.replaceChildren(icon);
-        button.style.backgroundColor = 'transparent';
-        updatePosition();
-      }, 2500);
-      updatePosition();
-    };
-    button.addEventListener('click', event => {
-      if (!event.isTrusted || !video.isConnected) return;
-      event.stopPropagation();
-      if (location.origin === 'https://www.youtube.com' && location.pathname === '/watch' &&
-          /^[A-Za-z0-9_-]{11}$/.test(new URLSearchParams(location.search).get('v') || '')) {
-        location.href = '/.clear-download/youtube-video';
-        return;
-      }
-      if (douyin || (bilibili && hasWork())) {
-        const id = douyin && !hasWork()
-            ? cardWorkId(playingVideo() ?? video)
-            : null;
-        if (!id && !hasWork()) {
-          showMessage('\u8bf7\u4ece\u5206\u4eab\u83dc\u5355\u590d\u5236\u4f5c\u54c1\u94fe\u63a5');
-          return;
-        }
-        location.href = id ? '/.clear-download/video?id=' + id : '/.clear-download/video';
-        return;
-      }
-      const source = video.currentSrc || video.src;
-      const url = source ? new URL(source, document.baseURI) : null;
-      if (video.mediaKeys) {
-        showMessage('\u6b64\u89c6\u9891\u4f7f\u7528 DRM\uff0c\u65e0\u6cd5\u4e0b\u8f7d');
-        return;
-      }
-      const manifest = url && /^https?:$/.test(url.protocol) && /\.(m3u8|mpd)$/i.test(url.pathname)
-          ? url.href
-          : (!url || url.protocol === 'blob:') ? Array.from(recentPlaylists).pop() : null;
-      if (manifest) {
-        const title = Array.from(navigator.mediaSession?.metadata?.title ||
-            (window === window.top ? document.title : '')).slice(0, 160).join('');
-        const format = /\.mpd$/i.test(new URL(manifest).pathname) ? 'dash' : 'hls';
-        location.href = '/.clear-download/' + format + '-video?url=' + encodeURIComponent(manifest) +
-            '&title=' + encodeURIComponent(title);
-        return;
-      }
-      if (!url || !/^https?:$/.test(url.protocol)) {
-        showMessage('\u5f53\u524d\u89c6\u9891\u6ca1\u6709\u53ef\u76f4\u63a5\u4e0b\u8f7d\u7684\u5730\u5740');
-        return;
-      }
-      location.href = '/.clear-download/direct-video?url=' + encodeURIComponent(url.href);
-    });
-)JS" + R"JS(
-    const fullscreen = document.fullscreenElement;
-    const fullscreenPlayer = fullscreen?.contains(video) ? fullscreen : null;
-    const overlay = fullscreenPlayer && fullscreenPlayer !== video
-        ? fullscreenPlayer : document.body;
-    overlay.append(toolbar);
-    const updatePosition = () => {
-      const bounds = video.getBoundingClientRect();
-      const visibleTop = Math.max(bounds.top, 0);
-      const visibleBottom = Math.min(bounds.bottom, innerHeight);
-      const visibleLeft = Math.max(bounds.left, 0);
-      const visibleRight = Math.min(bounds.right, innerWidth);
-      const top = visibleTop + 12;
-      toolbar.style.setProperty('--cast-panel-width', Math.max(0, visibleRight - visibleLeft - 12) + 'px');
-      toolbar.style.setProperty('--cast-panel-height', Math.max(0, visibleBottom - top - 48) + 'px');
-      toolbar.style.visibility =
-          visibleBottom - top >= toolbar.offsetHeight &&
-          visibleRight - visibleLeft >= toolbar.offsetWidth ? 'visible' : 'hidden';
-      toolbar.style.left = ((visibleLeft + visibleRight - toolbar.offsetWidth) / 2) + 'px';
-      toolbar.style.top = top + 'px';
-    };
-    const refreshFullscreen = () => {
-      detach();
-      attach();
-    };
-    let controlsTimer;
-    const activityEvents = ['pointermove', 'pointerdown', 'keydown', 'wheel'];
-    const showControls = () => {
-      clearTimeout(controlsTimer);
-      button.style.visibility = '';
-      cast.style.visibility = '';
-      controlsTimer = setTimeout(() => {
-        button.style.visibility = 'hidden';
-        cast.style.visibility = 'hidden';
-      }, 2500);
-    };
-    for (const type of activityEvents) {
-      document.addEventListener(type, showControls, true);
-    }
-    const resize = new ResizeObserver(updatePosition);
-    resize.observe(player);
-    resize.observe(video);
-    window.addEventListener('scroll', updatePosition, true);
-    window.addEventListener('resize', updatePosition);
-    document.addEventListener('fullscreenchange', refreshFullscreen);
-    detach = () => {
-      clearTimeout(messageTimer);
-      clearTimeout(controlsTimer);
-      for (const type of activityEvents) {
-        document.removeEventListener(type, showControls, true);
-      }
-      closePanel(!selectingQuality);
-      document.removeEventListener('pointerdown', dismissOutside, true);
-      document.removeEventListener('keydown', dismissOnEscape, true);
-      document.removeEventListener('clear-download-cast-received', acknowledgeCast);
-      resize.disconnect();
-      window.removeEventListener('scroll', updatePosition, true);
-      window.removeEventListener('resize', updatePosition);
-      document.removeEventListener('fullscreenchange', refreshFullscreen);
-      document.removeEventListener('clear-download-cast-state', receiveCastState);
-      toolbar.remove();
-    };
-    showControls();
-    updatePosition();
-  };
-  window.__clearDownloadPlayer = attach;
-  attach();
-  const observer = new MutationObserver(attach);
-  observer.observe(document.documentElement, {childList:true, subtree:true});
-  document.addEventListener('loadeddata', attach, true);
-  document.addEventListener('playing', attach, true);
-  document.addEventListener('pause', attach, true);
-  document.addEventListener('ended', attach, true);
-  window.addEventListener('scroll', attach, true);
-  if (douyin) {
-    window.addEventListener('popstate', attach);
-  }
-})(typeof sendCast === "function" ? sendCast : undefined);
-)JS";
+const std::string kPlayerDownloadButton(
+    reinterpret_cast<const char*>(kWebVideoControls), sizeof(kWebVideoControls));
 bool initialized = false;
 std::function<bool()> initialize_on_demand;
 int browser_count = 0;
@@ -814,6 +293,96 @@ class SiteStorageClearer final : public CefClient,
   CefRefPtr<CefRegistration> registration_;
   IMPLEMENT_REFCOUNTING(SiteStorageClearer);
 };
+
+constexpr char kBergamotUrl[] = "https://bergamot.lightly.invalid/";
+
+class BergamotBrowserClient final : public CefClient,
+                                      public CefLifeSpanHandler,
+                                      public CefLoadHandler,
+                                      public CefRenderHandler,
+                                      public CefRequestHandler,
+                                      public CefResourceRequestHandler {
+ public:
+  BergamotBrowserClient(std::filesystem::path model_path,
+                        std::filesystem::path wasm_path,
+                        std::function<void(CefRefPtr<CefBrowser>)> ready)
+      : model_path_(std::move(model_path)), wasm_path_(std::move(wasm_path)),
+        ready_(std::move(ready)) {}
+
+  CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+  CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
+  CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
+  CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+
+  void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override {
+    rect = CefRect(0, 0, 1, 1);
+  }
+
+  void OnPaint(CefRefPtr<CefBrowser>, PaintElementType, const RectList&,
+               const void*, int, int) override {}
+
+  void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
+    --pending_browser_count;
+    ++browser_count;
+    CefPostDelayedTask(TID_UI, new SiteStorageTask(
+        [self = CefRefPtr<BergamotBrowserClient>(this), browser] {
+          if (self->ready_ && browser->IsValid()) browser->GetHost()->CloseBrowser(true);
+        }), 10000);
+  }
+
+  bool OnBeforeBrowse(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+                      CefRefPtr<CefRequest> request, bool, bool) override {
+    return request->GetURL() != kBergamotUrl;
+  }
+
+  CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
+      CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest>,
+      bool, bool, const CefString&, bool& disable_default_handling) override {
+    disable_default_handling = true;
+    return this;
+  }
+
+  CefRefPtr<CefResourceHandler> GetResourceHandler(
+      CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest> request) override {
+    if (request->GetMethod() != "GET") return nullptr;
+    const auto url = request->GetURL().ToString();
+    constexpr std::string_view origin(kBergamotUrl);
+    if (!url.starts_with(origin)) return nullptr;
+    const auto file = std::string_view(url).substr(origin.size());
+    if (file.empty()) {
+      static char page[] = "<!doctype html><meta charset=utf-8><title>Bergamot</title>";
+      auto stream = CefStreamReader::CreateForData(page, sizeof(page) - 1);
+      return new CefStreamResourceHandler("text/html", stream);
+    }
+    if (file == "bergamot.wasm") {
+      auto stream = CefStreamReader::CreateForFile(wasm_path_.native());
+      return stream ? new CefStreamResourceHandler("application/wasm", stream) : nullptr;
+    }
+    if (file != "model" && file != "lex" && file != "srcvocab" && file != "trgvocab") {
+      return nullptr;
+    }
+    auto stream = CefStreamReader::CreateForFile((model_path_ / file).native());
+    return stream ? new CefStreamResourceHandler("application/octet-stream", stream) : nullptr;
+  }
+
+  void OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int) override {
+    if (frame->IsMain() && frame->GetURL() == kBergamotUrl) {
+      if (auto ready = std::exchange(ready_, {})) ready(browser);
+    }
+  }
+
+  void OnBeforeClose(CefRefPtr<CefBrowser>) override {
+    --browser_count;
+    if (auto ready = std::exchange(ready_, {})) ready(nullptr);
+  }
+
+ private:
+  const std::filesystem::path model_path_;
+  const std::filesystem::path wasm_path_;
+  std::function<void(CefRefPtr<CefBrowser>)> ready_;
+  IMPLEMENT_REFCOUNTING(BergamotBrowserClient);
+};
+
 CefRefPtr<CefRequestContext> persistent_context;
 
 class WorkBridge final : public CefV8Handler {
@@ -1054,6 +623,18 @@ class BrowserApp final : public CefApp,
                          public CefRenderProcessHandler,
                          public CefBrowserProcessHandler {
  public:
+  void OnBeforeCommandLineProcessing(
+      const CefString& process_type, CefRefPtr<CefCommandLine> command_line) override {
+    if (!process_type.empty()) return;
+
+    // Chromium can leave the Win32 cursor display count negative when a
+    // keystroke opens a Flutter dialog before the web pane sees mouse movement.
+    auto disabled = command_line->GetSwitchValue("disable-features").ToString();
+    if (!disabled.empty()) disabled += ',';
+    disabled += "HideCursorWhileTyping";
+    command_line->AppendSwitchWithValue("disable-features", disabled);
+  }
+
   CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override {
     return this;
   }
@@ -1369,6 +950,15 @@ class NavigationFailureObserver final : public CefDevToolsMessageObserver {
   IMPLEMENT_REFCOUNTING(NavigationFailureObserver);
 };
 
+constexpr int kCompareTranslatedParagraph = MENU_ID_USER_FIRST;
+
+bool IsHttpsSite(const CefString& url) {
+  CefURLParts parts;
+  return CefParseURL(url, parts) && CefString(&parts.scheme) == "https" &&
+         !CefString(&parts.host).empty() && CefString(&parts.username).empty() &&
+         CefString(&parts.password).empty();
+}
+
 class BrowserClient final : public CefClient,
                             public CefFrameHandler,
                             public CefDisplayHandler,
@@ -1392,7 +982,9 @@ class BrowserClient final : public CefClient,
                 std::function<void(const CefString&)> on_view_source = {},
                 std::function<void(CefRefPtr<CefBrowser>, bool)> on_fullscreen = {},
                 BrowserOpenLink on_open_link = {},
-                std::function<void(int)> on_closed = {})
+                std::function<void(int)> on_closed = {},
+                std::function<void(CefRefPtr<CefBrowser>)> on_document_changed = {},
+                BrowserTranslationComparison on_translation_comparison = {})
       : filter_(std::move(filter)), redirect_popups_(redirect_popups),
         on_message_(std::move(on_message)), on_state_(std::move(on_state)),
         on_download_(std::move(on_download)),
@@ -1405,7 +997,9 @@ class BrowserClient final : public CefClient,
         on_audio_changed_(std::move(on_audio_changed)),
         on_view_source_(std::move(on_view_source)),
         on_fullscreen_(std::move(on_fullscreen)),
-        on_open_link_(std::move(on_open_link)), on_closed_(std::move(on_closed)) {}
+        on_open_link_(std::move(on_open_link)), on_closed_(std::move(on_closed)),
+        on_document_changed_(std::move(on_document_changed)),
+        on_translation_comparison_(std::move(on_translation_comparison)) {}
 
   CefRefPtr<CefFrameHandler> GetFrameHandler() override {
     return on_audio_changed_ ? this : nullptr;
@@ -1419,12 +1013,14 @@ class BrowserClient final : public CefClient,
   void OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                    TransitionType) override {
     if (frame->IsMain()) {
+      CancelCertificateRequest();
+      if (on_document_changed_) on_document_changed_(browser);
       HideBrowserLoginSuggestions(browser);
       if (!failed_url_.empty() && filter_(frame->GetURL())) {
         failed_url_.clear();
         failed_error_ = 0;
-        PublishState(browser);
       }
+      PublishState(browser);
     }
     UpdateMediaState(browser, frame, false);
   }
@@ -1467,13 +1063,18 @@ class BrowserClient final : public CefClient,
     }
     const auto key = event.windows_key_code;
     const bool shift = (event.modifiers & EVENTFLAG_SHIFT_DOWN) != 0;
-    if (shift ? key != 'O' && key != 'B' && key != 'A' && key != 'T'
-              : key != 'N' && key != 'D' && key != 'H') {
+    const auto pane = browser->GetHost()->GetWindowHandle();
+    const auto window = GetAncestor(pane, GA_ROOT);
+    const bool detached = window && GetPropW(window, FlutterWindow::kDetachedBrowserWindow);
+    const bool detached_shortcut = detached && !shift &&
+        (key == 'T' || key == 'W' || key == 'J' || key == 'L');
+    if (!detached_shortcut &&
+        (shift ? key != 'O' && key != 'B' && key != 'A' && key != 'T'
+               : key != 'N' && key != 'D' && key != 'H')) {
       return false;
     }
     if (!(event.modifiers & EVENTFLAG_IS_REPEAT)) {
-      const auto window = GetAncestor(browser->GetHost()->GetWindowHandle(), GA_ROOT);
-      PostMessageW(window, FlutterWindow::kBrowserShortcut, key, 0);
+      PostMessageW(window, FlutterWindow::kBrowserShortcut, key, key == 'T' && !shift);
     }
     return true;
   }
@@ -1571,6 +1172,41 @@ class BrowserClient final : public CefClient,
 
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+
+  bool OnCertificateError(CefRefPtr<CefBrowser> browser,
+                          cef_errorcode_t error, const CefString& url,
+                          CefRefPtr<CefSSLInfo> ssl_info,
+                          CefRefPtr<CefCallback> callback) override {
+    constexpr unsigned certificate_errors = 0xffff | CERT_STATUS_CT_COMPLIANCE_FAILED;
+    constexpr unsigned confirmable_errors = CERT_STATUS_AUTHORITY_INVALID |
+        CERT_STATUS_COMMON_NAME_INVALID | CERT_STATUS_DATE_INVALID;
+    if (!on_audio_changed_ || !on_state_ || !ssl_info || !callback ||
+        (error != ERR_CERT_AUTHORITY_INVALID && error != ERR_CERT_COMMON_NAME_INVALID &&
+         error != ERR_CERT_DATE_INVALID) ||
+        (ssl_info->GetCertStatus() & (certificate_errors & ~confirmable_errors)) ||
+        !IsHttpsSite(url) || !filter_(url)) {
+      return false;
+    }
+    CancelCertificateRequest();
+    static int64_t next_request = 0;  // CEF UI thread.
+    certificate_request_ = ++next_request;
+    certificate_callback_ = callback;
+    failed_url_ = url;
+    failed_error_ = error;
+    PublishState(browser);
+    return true;
+  }
+
+  int64_t PendingCertificateRequest() const { return certificate_request_; }
+
+  bool ContinueCertificateRequest(CefRefPtr<CefBrowser> browser, int64_t request) {
+    if (!certificate_callback_ || request != certificate_request_) return false;
+    auto callback = std::exchange(certificate_callback_, nullptr);
+    certificate_request_ = 0;
+    callback->Continue();
+    PublishState(browser);
+    return true;
+  }
   CefRefPtr<CefCommandHandler> GetCommandHandler() override {
     return on_open_passwords_ || on_view_source_ ? this : nullptr;
   }
@@ -1602,7 +1238,9 @@ class BrowserClient final : public CefClient,
   }
 
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
+    CancelCertificateRequest();
     navigation_failure_registration_ = nullptr;
+    if (web_popups_) web_popups_->Close();
     login_registration_ = nullptr;
     login_observer_ = nullptr;
     --browser_count;
@@ -1720,6 +1358,10 @@ class BrowserClient final : public CefClient,
     }
     if (!frame->IsMain()) return false;
     if (!filter_(url)) return true;
+    if (certificate_callback_) {
+      CancelCertificateRequest();
+      PublishState(browser);
+    }
     // Leave the failed native page hidden until an HTTP response finishes.
     if (!on_download_ || !user_gesture || is_redirect ||
         request->GetMethod() != "GET") return false;
@@ -1763,10 +1405,10 @@ class BrowserClient final : public CefClient,
   }
 
   bool OnBeforePopup(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int,
-                     const CefString& target_url, const CefString&,
+                     const CefString& target_url, const CefString& frame_name,
                      cef_window_open_disposition_t disposition, bool user_gesture,
-                     const CefPopupFeatures&,
-                     CefWindowInfo&, CefRefPtr<CefClient>&, CefBrowserSettings&,
+                     const CefPopupFeatures& features,
+                     CefWindowInfo&, CefRefPtr<CefClient>& client, CefBrowserSettings&,
                      CefRefPtr<CefDictionaryValue>&, bool*) override {
     if (OpenPasswordsForUrl(target_url)) return true;
     if (on_open_link_ && frame && IsPanSouAdRedirect(frame->GetURL(), target_url)) return true;
@@ -1775,7 +1417,14 @@ class BrowserClient final : public CefClient,
       return false;
     }
     if (on_open_link_) {
-      if (user_gesture && filter_(target_url)) on_open_link_(target_url, disposition);
+      if (!user_gesture) return true;
+      if (lightly::NeedsWebPopupWindow(target_url, frame_name, disposition, features)) {
+        if (!lightly::CanNavigateWebPopup(target_url)) return true;
+        if (!web_popups_) web_popups_ = new lightly::WebPopupClient;
+        client = web_popups_;
+        return false;
+      }
+      if (filter_(target_url)) on_open_link_(target_url, disposition);
       return true;
     }
     if (redirect_popups_ && filter_(target_url)) {
@@ -1785,12 +1434,28 @@ class BrowserClient final : public CefClient,
   }
 
   CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override {
-    return on_open_link_ ? this : nullptr;
+    return on_open_link_ || on_translation_comparison_ ? this : nullptr;
   }
 
-  bool OnContextMenuCommand(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+  void OnBeforeContextMenu(CefRefPtr<CefBrowser> browser,
+                           CefRefPtr<CefFrame> frame,
+                           CefRefPtr<CefContextMenuParams> params,
+                           CefRefPtr<CefMenuModel> model) override {
+    if (!on_translation_comparison_ || !frame->IsMain() || params->IsEditable() ||
+        !on_translation_comparison_(browser, false)) return;
+    if (model->GetCount() > 0) model->AddSeparator();
+    model->AddItem(kCompareTranslatedParagraph, L"查看此段原文");
+  }
+
+  bool OnContextMenuCommand(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                             CefRefPtr<CefContextMenuParams> params,
                             int command_id, EventFlags) override {
+    if (command_id == kCompareTranslatedParagraph) {
+      if (on_translation_comparison_ && frame->IsMain()) {
+        on_translation_comparison_(browser, true);
+      }
+      return true;
+    }
     if (!on_open_link_) return false;
     CEF_DECLARE_COMMAND_ID(IDC_CONTENT_CONTEXT_OPENLINKNEWTAB);
     CEF_DECLARE_COMMAND_ID(IDC_CONTENT_CONTEXT_OPENLINKNEWWINDOW);
@@ -1926,7 +1591,7 @@ class BrowserClient final : public CefClient,
 
   void ReportNavigationFailure(CefRefPtr<CefBrowser> browser, const CefString& url,
                                int code) {
-    if (!filter_(url)) return;
+    if (certificate_callback_ || !filter_(url)) return;
     if (failed_url_ == url &&
         (failed_error_ == code || !code ||
          (failed_error_ >= 500 && code == ERR_HTTP_RESPONSE_CODE_FAILURE))) return;
@@ -1938,6 +1603,13 @@ class BrowserClient final : public CefClient,
   void PublishState(CefRefPtr<CefBrowser> browser, const CefString* title = nullptr,
                     const CefString* favicon = nullptr, double progress = -1) {
     if (on_state_) on_state_(browser, title, favicon, progress, failed_url_, failed_error_);
+  }
+
+  void CancelCertificateRequest() {
+    certificate_request_ = 0;
+    if (auto callback = std::exchange(certificate_callback_, nullptr)) {
+      callback->Cancel();
+    }
   }
 
   bool OpenPasswordsForUrl(const CefString& url) {
@@ -1964,6 +1636,9 @@ class BrowserClient final : public CefClient,
   const std::function<void(CefRefPtr<CefBrowser>, bool)> on_fullscreen_;
   const BrowserOpenLink on_open_link_;
   std::function<void(int)> on_closed_;
+  const std::function<void(CefRefPtr<CefBrowser>)> on_document_changed_;
+  const BrowserTranslationComparison on_translation_comparison_;
+  CefRefPtr<lightly::WebPopupClient> web_popups_;
   std::set<std::string> playing_frames_;
   std::string page_title_;
   CefRefPtr<LoginCaptureObserver> login_observer_;
@@ -1972,10 +1647,24 @@ class BrowserClient final : public CefClient,
   CefString favicon_page_;
   CefString failed_url_;
   int failed_error_ = 0;
+  int64_t certificate_request_ = 0;
+  CefRefPtr<CefCallback> certificate_callback_;
   unsigned favicon_request_ = 0;
   IMPLEMENT_REFCOUNTING(BrowserClient);
 };
 }  // namespace
+
+int64_t PendingCefCertificateRequest(const CefRefPtr<CefBrowser>& browser) {
+  const auto client = browser->GetHost()->GetClient();
+  const auto* tab = dynamic_cast<BrowserClient*>(client.get());
+  return tab ? tab->PendingCertificateRequest() : 0;
+}
+
+bool ContinueCefCertificateRequest(const CefRefPtr<CefBrowser>& browser, int64_t request) {
+  const auto client = browser->GetHost()->GetClient();
+  auto* tab = dynamic_cast<BrowserClient*>(client.get());
+  return tab && tab->ContinueCertificateRequest(browser, request);
+}
 
 CefRefPtr<CefFrame> GetLiveBrowserMainFrame(const CefRefPtr<CefBrowser>& browser) {
   // Chrome can detach the main frame before notifying the embedder of closure.
@@ -2005,6 +1694,7 @@ bool InitializeCef(const CefMainArgs& args, CefRefPtr<CefApp> app, void* sandbox
   CoTaskMemFree(local);
   CefSettings settings;
   settings.command_line_args_disabled = true;
+  settings.windowless_rendering_enabled = true;
   CefString(&settings.locale) = L"zh-CN";
   CefString(&settings.root_cache_path) = profile.native();
   const auto as_ticks = [](const FILETIME& time) {
@@ -2043,7 +1733,8 @@ bool InitializeCef(const CefMainArgs& args, CefRefPtr<CefApp> app, void* sandbox
     CefRequestContextSettings context;
     CefString(&context.cache_path) = (profile / L"Profile").native();
     context.persist_session_cookies = true;
-    persistent_context = CefRequestContext::CreateContext(context, nullptr);
+    persistent_context = CefRequestContext::CreateContext(
+        context, new lightly::QqLoginRequestContextHandler);
     timing.context_end = GetTickCount64();
   }
   return initialized;
@@ -2052,7 +1743,7 @@ bool InitializeCef(const CefMainArgs& args, CefRefPtr<CefApp> app, void* sandbox
 void ShutdownCef() {
   if (!initialized) return;
   const auto pending_deadline = GetTickCount64() + 1000;
-  while (browser_count > 0 ||
+  while (browser_count > 0 || lightly::WebPopupClient::HasOpenWindows() ||
          (pending_browser_count > 0 && GetTickCount64() < pending_deadline)) {
     CefDoMessageLoopWork();
     Sleep(10);
@@ -2074,7 +1765,9 @@ bool OpenCefTabAsync(
     std::function<void(const CefString&)> on_view_source,
     std::function<void(CefRefPtr<CefBrowser>, bool)> on_fullscreen,
     BrowserOpenLink on_open_link,
-    std::function<void(int)> on_closed) {
+    std::function<void(int)> on_closed,
+    std::function<void(CefRefPtr<CefBrowser>)> on_document_changed,
+    BrowserTranslationComparison on_translation_comparison) {
   if (!context || !IsWindow(parent)) return false;
   CefWindowInfo info;
   // Chrome can show the child before OnAfterCreated, even without WS_VISIBLE.
@@ -2083,6 +1776,7 @@ bool OpenCefTabAsync(
   RECT client_area{};
   if (!GetClientRect(parent, &client_area)) return false;
   info.SetAsChild(parent, CefRect(client_area.right, client_area.bottom, 1, 1));
+  info.runtime_style = CEF_RUNTIME_STYLE_CHROME;
   info.style &= ~WS_VISIBLE;
   auto client = new BrowserClient(
       std::move(allow_navigation), true, {}, std::move(on_state),
@@ -2093,7 +1787,8 @@ bool OpenCefTabAsync(
         created(browser);
       }, std::move(on_first_paint), std::move(on_audio_changed),
       std::move(on_view_source), std::move(on_fullscreen), std::move(on_open_link),
-      std::move(on_closed));
+      std::move(on_closed), std::move(on_document_changed),
+      std::move(on_translation_comparison));
   auto extra_info = CefDictionaryValue::Create();
   extra_info->SetBool(lightly::kTabMediaOption, true);
   if (!CefBrowserHost::CreateBrowser(info, client, CefString(),
@@ -2128,7 +1823,8 @@ CefRefPtr<CefRequestContext> BrowserContext(bool persistent) {
   }
   if (!initialized) return nullptr;
   if (persistent) return persistent_context;
-  return CefRequestContext::CreateContext(CefRequestContextSettings(), nullptr);
+  return CefRequestContext::CreateContext(
+      CefRequestContextSettings(), new lightly::QqLoginRequestContextHandler);
 }
 
 CefRefPtr<CefBrowser> OpenCefBrowser(
@@ -2172,6 +1868,29 @@ void ClearCefSiteStorage(HWND parent, CefRefPtr<CefRequestContext> context,
                                      CefBrowserSettings(), nullptr, context)) {
     done(false);
     return;
+  }
+  ++pending_browser_count;
+}
+
+void OpenBergamotBrowser(const std::wstring& model_path,
+                         std::function<void(CefRefPtr<CefBrowser>)> ready) {
+  const std::filesystem::path model(model_path);
+  wchar_t executable[32768];
+  const auto path_length = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
+  if (!model.is_absolute() || !path_length || path_length == ARRAYSIZE(executable)) {
+    return ready(nullptr);
+  }
+  const auto wasm = std::filesystem::path(executable).parent_path() /
+      L"data/flutter_assets/assets/bergamot/bergamot.wasm";
+  auto context = BrowserContext(false);
+  if (!context) return ready(nullptr);
+  CefWindowInfo info;
+  // The WASM engine runs JavaScript only, so it never needs a native window.
+  info.SetAsWindowless(nullptr);
+  if (!CefBrowserHost::CreateBrowser(info, new BergamotBrowserClient(model, wasm, ready),
+                                     kBergamotUrl, CefBrowserSettings(), nullptr,
+                                     context)) {
+    return ready(nullptr);
   }
   ++pending_browser_count;
 }

@@ -75,13 +75,18 @@ target_compile_features(set_bootstrap_icon PRIVATE cxx_std_17)
 set_target_properties(set_bootstrap_icon PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tools")
 set(CEF_LAUNCHER "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/launcher/${BINARY_NAME}.exe")
+set(CEF_LAUNCHER_MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/runner.exe.manifest")
 add_custom_command(OUTPUT "${CEF_LAUNCHER}"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/launcher"
   COMMAND "${CMAKE_COMMAND}" -E copy "${CEF_BINARY_DIR_RELEASE}/bootstrap.exe" "${CEF_LAUNCHER}"
   COMMAND set_bootstrap_icon "${CEF_LAUNCHER}" "${CMAKE_CURRENT_SOURCE_DIR}/resources/app_icon.ico"
     "$<TARGET_FILE:${BINARY_NAME}>"
+  # Windows reads DPI awareness from the process executable, not the runner DLL.
+  COMMAND "${CMAKE_MT}" -nologo -manifest "${CEF_LAUNCHER_MANIFEST}"
+    "-updateresource:${CEF_LAUNCHER};#1"
   DEPENDS set_bootstrap_icon ${BINARY_NAME} "${CEF_BINARY_DIR_RELEASE}/bootstrap.exe"
-    "${CMAKE_CURRENT_SOURCE_DIR}/resources/app_icon.ico" VERBATIM)
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/app_icon.ico" "${CEF_LAUNCHER_MANIFEST}"
+  VERBATIM)
 add_custom_target(${BINARY_NAME}_runtime ALL
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different
     ${CEF_BUNDLE_FILES} ${CEF_RESOURCE_FILES} "${CEF_BUNDLE_DIR}"

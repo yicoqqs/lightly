@@ -1,16 +1,17 @@
 import 'dart:io';
 
 import 'package:clear_download/cast_dialog.dart';
+import 'package:clear_download/cast_video_format.dart';
 import 'package:clear_download/dlna_cast.dart';
 import 'package:clear_download/video_playlist.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _RemoteSession extends Fake implements CastSession {
-  _RemoteSession(this.playlist);
+  _RemoteSession(this.playlist, {this.webMode});
 
   @override
-  final VideoPlaylist playlist;
+  final VideoPlaylist? playlist;
   final changes = ChangeNotifier();
 
   @override
@@ -30,9 +31,29 @@ class _RemoteSession extends Fake implements CastSession {
   @override
   String? get playlistError => null;
   @override
-  String get title => playlist.items[playlist.currentIndex].name;
+  String get title => playlist?.items[playlist!.currentIndex].name ?? '测试网页视频';
   @override
-  String get mediaUrl => 'http://localhost/${playlist.currentIndex}';
+  String get mediaUrl => 'http://localhost/${playlist?.currentIndex ?? 0}';
+  @override
+  String get media => playlist?.items[playlist!.currentIndex].path ?? 'https://example.test/video.mp4';
+  @override
+  WebCastMode? webMode;
+  @override
+  bool get canDirectCast => webMode != null;
+  @override
+  final Future<CastVideoFormat?> videoFormat = Future.value((
+    width: 1920,
+    height: 1080,
+    fps: 29.97,
+    bitrate: 4500000.0,
+    totalBitrate: false,
+  ));
+
+  @override
+  Future<void> setWebMode(WebCastMode mode) async {
+    webMode = mode;
+    changes.notifyListeners();
+  }
 
   @override
   void addListener(VoidCallback listener) => changes.addListener(listener);
@@ -49,13 +70,13 @@ class _RemoteSession extends Fake implements CastSession {
 
   @override
   void setPlaylistMode(VideoPlaylistMode mode) {
-    playlist.setMode(mode);
+    playlist!.setMode(mode);
     changes.notifyListeners();
   }
 
   @override
   Future<void> playPlaylistItem(int index) async {
-    playlist.currentIndex = index;
+    playlist!.currentIndex = index;
     changes.notifyListeners();
   }
 }
@@ -82,6 +103,10 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      expect(find.text('分辨率 1920 × 1080'), findsOneWidget);
+      expect(find.text('帧率 29.97 fps'), findsOneWidget);
+      expect(find.text('码率 4.5 Mbps'), findsOneWidget);
+      expect(find.text('直连'), findsNothing);
       expect(
         tester
             .widget<IconButton>(
@@ -116,4 +141,22 @@ void main() {
       session.changes.dispose();
     },
   );
+
+  testWidgets('web cast offers original and direct playback', (tester) async {
+    final session = _RemoteSession(null, webMode: WebCastMode.original);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: CastRemotePage(session: session, onStop: () async {})),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('Windows 转发原始视频'), findsOneWidget);
+    await tester.tap(find.text('直连'));
+    await tester.pumpAndSettle();
+    expect(session.webMode, WebCastMode.direct);
+    expect(find.text('电视直接读取视频源'), findsOneWidget);
+    await tester.tap(find.text('原画'));
+    await tester.pumpAndSettle();
+    expect(session.webMode, WebCastMode.original);
+    await tester.pumpWidget(const SizedBox.shrink());
+    session.changes.dispose();
+  });
 }

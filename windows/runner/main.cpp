@@ -207,7 +207,8 @@ int RunWinMain(HINSTANCE instance, LPWSTR, int, void* sandbox,
       return secondary->GetHandle() == nullptr;
     });
     if (window.GetHandle() && IsWindowVisible(window.GetHandle())) primary_hidden = false;
-    if (secondary_windows.empty() && primary_hidden && window.GetHandle()) {
+    if (secondary_windows.empty() && primary_hidden && window.GetHandle() &&
+        !window.HasDetachedTabs()) {
       DestroyWindow(window.GetHandle());
     }
     if (running && IsCefInitialized()) CefDoMessageLoopWork();

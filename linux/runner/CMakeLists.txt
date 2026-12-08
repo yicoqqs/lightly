@@ -25,7 +25,11 @@ add_definitions(-DAPPLICATION_ID="${APPLICATION_ID}")
 target_link_libraries(${BINARY_NAME} PRIVATE flutter)
 target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::GTK)
 
-target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
+target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
+include(../../native/web_video_controls.cmake)
+include(../../native/web_playback_preferences.cmake)
+set_property(SOURCE browser_host.cc APPEND PROPERTY OBJECT_DEPENDS "${web_video_controls_header}")
+set_property(SOURCE browser_host.cc APPEND PROPERTY OBJECT_DEPENDS "${web_playback_preferences_header}")
 
 set(CEF_ROOT "$ENV{CEF_ROOT}" CACHE PATH "Path to the Linux x64 CEF SDK")
 if(NOT EXISTS "${CEF_ROOT}/Release/libcef.so")

@@ -9,6 +9,14 @@ class _VideoTab implements WindowsVideoTab {
   late int dockHeight;
   int pauseToggles = 0;
   int fullscreenToggles = 0;
+  @override
+  VideoPlaybackInfo videoInfo = (
+    width: 0,
+    height: 0,
+    bitrate: 0,
+    fps: 0,
+    output: (width: 0, height: 0, fps: null),
+  );
 
   @override
   void togglePause() => pauseToggles++;
@@ -37,6 +45,58 @@ class _VideoTab implements WindowsVideoTab {
 }
 
 void main() {
+  testWidgets('video information refreshes in the playback surface popup', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final tab = _VideoTab();
+    var closed = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Material(
+          child: WindowsVideoSurface(
+            tab: tab,
+            visible: true,
+            popup: VideoPlaybackInfoPanel(tab: tab, onClose: () => closed = true),
+          ),
+        ),
+      ),
+    );
+    expect(find.text('视频源'), findsOneWidget);
+    expect(find.text('播放输出'), findsOneWidget);
+    expect(find.text('暂不可用'), findsNWidgets(6));
+
+    tab.videoInfo = (
+      width: 3840,
+      height: 2160,
+      bitrate: 49200000,
+      fps: 60,
+      output: (width: 1264, height: 2247, fps: 59.35),
+    );
+    await tester.pump(const Duration(milliseconds: 750));
+    expect(find.text('3840 × 2160'), findsOneWidget);
+    expect(find.text('≈ 60 fps'), findsOneWidget);
+    expect(find.text('≈ 49.2 Mbps'), findsOneWidget);
+    expect(find.text('1264 × 2247'), findsOneWidget);
+    expect(find.text('≈ 59.35 fps'), findsOneWidget);
+    expect(find.text('原码流 · ≈ 49.2 Mbps'), findsOneWidget);
+    tab.videoInfo = (
+      width: 3840,
+      height: 2160,
+      bitrate: 49200000,
+      fps: 60,
+      output: (width: 1280, height: 720, fps: 0),
+    );
+    await tester.pump(const Duration(milliseconds: 750));
+    expect(find.text('1280 × 720'), findsOneWidget);
+    expect(find.text('0 fps'), findsOneWidget);
+    expect(tab.popupBounds.right, tab.bounds.width - 8);
+    expect(tab.popupBounds.bottom, tab.bounds.height);
+    await tester.tap(find.byTooltip('关闭视频信息'));
+    expect(closed, isTrue);
+  });
+
   testWidgets('single and double clicks on the video surface are exclusive', (
     tester,
   ) async {

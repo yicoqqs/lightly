@@ -28,6 +28,63 @@ class BrowserChrome {
   static const outline = Color(0xffe5dceb);
 }
 
+class DetachedBrowserTitleBar extends StatelessWidget {
+  const DetachedBrowserTitleBar({
+    super.key,
+    required this.tabStrip,
+    required this.onNewTab,
+    required this.onDrag,
+    required this.onToggleMaximized,
+    required this.actions,
+  });
+
+  final Widget tabStrip;
+  final VoidCallback onNewTab;
+  final VoidCallback onDrag;
+  final VoidCallback onToggleMaximized;
+  final List<Widget> actions;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    height: 42,
+    color: const Color(0xfff0eafa),
+    child: Row(
+      children: [
+        Expanded(
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onPanStart: (_) => onDrag(),
+                onDoubleTap: onToggleMaximized,
+              ),
+              Padding(
+                padding: const EdgeInsets.only(right: 32),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Flexible(child: tabStrip),
+                      BrowserActionButton(
+                        command: BrowserCommand.newTab,
+                        compact: true,
+                        onPressed: onNewTab,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        ...actions,
+      ],
+    ),
+  );
+}
+
 class BrowserActionButton extends StatelessWidget {
   const BrowserActionButton({
     super.key,
@@ -135,6 +192,7 @@ class BrowserAddressField extends StatelessWidget {
     this.compact = false,
     this.leading,
     this.trailing,
+    this.trailingWidth = 34,
   });
 
   final TextEditingController controller;
@@ -143,6 +201,7 @@ class BrowserAddressField extends StatelessWidget {
   final bool compact;
   final Widget? leading;
   final Widget? trailing;
+  final double trailingWidth;
 
   @override
   Widget build(BuildContext context) {
@@ -175,7 +234,7 @@ class BrowserAddressField extends StatelessWidget {
             : null,
         suffixIcon: trailing,
         suffixIconConstraints: compact
-            ? const BoxConstraints.tightFor(width: 34, height: 30)
+            ? BoxConstraints.tightFor(width: trailingWidth, height: 30)
             : null,
         filled: true,
         fillColor: const Color(0xfff8f4fa),

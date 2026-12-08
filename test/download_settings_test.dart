@@ -18,11 +18,13 @@ void main() {
       DownloadSettings(
         directory: directory.path,
         connections: 32,
+        taskLimit: 50,
       ),
     );
     final reopened = DownloadSettingsStore(file).load();
     expect(reopened.directory, directory.path);
     expect(reopened.connections, 32);
+    expect(reopened.taskLimit, 50);
   });
 
   test('completed view writes merge with the latest local preference', () {

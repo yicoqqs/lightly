@@ -1,66 +1,76 @@
-import 'dart:async';
+@Timeout(Duration(minutes: 2))
+library;
+
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:clear_download/android_browser_profile.dart';
 import 'package:clear_download/browser_settings.dart';
 import 'package:clear_download/browser_sync.dart';
 import 'package:clear_download/browser_sync_state.dart';
-import 'package:clear_download/download_settings.dart';
 import 'package:clear_download/quark_session_sync.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _MemoryGist extends GistSyncApi {
-  _MemoryGist() : super('github', 'fixture-key', 'fixture-id');
+  _MemoryGist(String platform) : super(platform, 'fixture-key', 'fixture-id');
   final files = <String, String>{};
   final writtenNames = <String>[];
+  final deletedNames = <String>[];
+  bool failCleanup = false;
   int requests = 0;
   bool offline = false;
   bool loseResponse = false;
   String? concurrentUpload;
-  int heldReads = 0;
-  Completer<void>? gate;
-
-  void concurrentReads() {
-    heldReads = 2;
-    gate = Completer<void>();
-  }
-
+  int staleVerificationReads = 0;
+  Map<String, String>? staleFiles;
+  bool reformatUploads = false;
   @override
   Future<Map<String, dynamic>> request(
     String method, [
     String? content,
     String fileName = syncFileName,
+    List<String> deleteFiles = const [],
   ]) async {
     requests++;
     if (offline) throw SyncFailure('offline');
-    if (method == 'PATCH') {
+    if (deleteFiles.isNotEmpty) {
+      if (failCleanup) throw SyncFailure('cleanup failed');
+      assert(method == 'PATCH' && content == null);
+      for (final name in deleteFiles) {
+        deletedNames.add(name);
+        files.remove(name);
+      }
+    }
+    if (method == 'PATCH' && content != null) {
       writtenNames.add(fileName);
-      files[fileName] = concurrentUpload ?? content!;
+      if (staleVerificationReads > 0) staleFiles = Map.of(files);
+      files[fileName] =
+          concurrentUpload ??
+          (reformatUploads
+              ? const JsonEncoder.withIndent('  ').convert(jsonDecode(content))
+              : content);
       concurrentUpload = null;
       if (loseResponse) {
         loseResponse = false;
         throw SyncFailure('response lost');
       }
     }
+    final visible = method == 'GET' && staleFiles != null ? staleFiles! : files;
+    if (method == 'GET' && staleFiles != null && --staleVerificationReads == 0) {
+      staleFiles = null;
+    }
     final snapshot = <String, dynamic>{
       'files': {
-        for (final entry in files.entries) entry.key: {'content': entry.value},
+        for (final entry in visible.entries) entry.key: {'content': entry.value},
       },
     };
-    if (method == 'GET' && heldReads > 0) {
-      heldReads--;
-      if (heldReads == 0) gate!.complete();
-      await gate!.future;
-    }
     return snapshot;
   }
 
   Future<SyncState> state() async {
     var state = SyncState();
     for (final entry in files.entries.where(
-      (entry) => entry.key.startsWith(syncDevicePrefix),
+      (entry) => entry.key == syncSharedFileName || entry.key.startsWith(syncDevicePrefix),
     )) {
       state = state.merge(
         SyncState.fromJson(
@@ -100,12 +110,12 @@ class _MemoryQuarkSessions implements QuarkSessionStore {
 
 class _Fixture {
   final root = Directory.systemTemp.createTempSync('sync_clients_');
-  final gist = _MemoryGist();
+  final _MemoryGist gist;
   final clients = <BrowserSync>[];
   final passwords = <String, Map<String, dynamic>>{};
   bool failSyncCredentialDelete = false;
 
-  _Fixture() {
+  _Fixture({String platform = 'github'}) : gist = _MemoryGist(platform) {
     const vault = MethodChannel('clear_download/browser_passwords');
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -160,6 +170,7 @@ class _Fixture {
               passwords.clear();
             },
           )
+          ..platform = gist.platform
           ..token = 'fixture-key'
           ..gistId = 'fixture-id'
           ..password = 'fixture-password'
@@ -219,16 +230,16 @@ void main() {
     final phoneStore = _MemoryQuarkSessions(second);
     final phone = f.client('phone', quarkSessions: phoneStore);
 
-    f.gist.concurrentReads();
-    await Future.wait([f.sync(desktop), f.sync(phone)]);
-    await desktop.synchronize();
-    final conflict = desktop.conflictItems.single;
+    await f.sync(desktop);
+    await phone.synchronize();
+    final conflict = phone.conflictItems.single;
     expect(conflict.subtitle, '夸克网盘');
     final labels = conflict.options.map((option) => option.summary).join(' ');
     expect(labels, contains('电脑账号'));
     expect(labels, contains('手机账号'));
     expect(labels, isNot(contains('__pus')));
-    await desktop.synchronize(resolutions: {conflict.key: 'local'});
+    final choice = conflict.options.singleWhere((option) => option.summary.contains('电脑账号'));
+    await phone.synchronize(resolutions: {conflict.key: choice.id});
     await f.sync(phone);
     expect(phoneStore.account, first);
     final remote = Map<String, String>.of(f.gist.files);
@@ -257,14 +268,15 @@ void main() {
   });
 
   test(
-    'Android and desktop profiles exchange bookmarks, settings and logins',
+    'independent Android and desktop profiles exchange bookmarks, settings and logins',
     () async {
       final f = _Fixture();
       final desktop = f.client('desktop');
       final phone = f.client('android');
-      final profile = AndroidBrowserProfile(phone.directory);
       const url = 'https://example.com/desktop';
       const copy = '$url\u0000copy';
+      const mobile = 'https://example.com/mobile';
+      const addedOnMobile = 'https://example.com/new';
       f.write(desktop, 'bookmarks.json', {
         'defaultFolderId': '\u0000',
         'bookmarks': {url: 'Desktop bookmark', copy: 'Copied bookmark'},
@@ -293,36 +305,43 @@ void main() {
       await f.sync(desktop);
       f.passwords.clear();
 
-      f.write(phone, 'settings.json', {
-        'directory': '/storage/emulated/0/app/Download',
+      f.write(phone, 'bookmarks.json', {
+        'defaultFolderId': '\u0000',
+        'folders': ['\u0000'],
+        'bookmarks': {mobile: 'Existing phone bookmark'},
+        'locations': {mobile: '\u0000'},
+        'order': {
+          '': ['url:$mobile'],
+        },
       });
-      DownloadSettingsStore(
-        f.file(phone, 'settings.json'),
-      ).migrateAndroidDirectory();
-      profile.importLegacyBookmarks([
-        (
-          url: 'https://example.com/mobile',
-          title: 'Existing phone bookmark',
-          folder: null,
-        ),
-      ]);
       await f.sync(phone);
-      expect(
-        profile.readBookmarks().map((entry) => (entry.title, entry.folder)),
-        containsAll([
-          ('Desktop bookmark', null),
-          ('Copied bookmark', '工作'),
-          ('Existing phone bookmark', null),
-        ]),
+      final phoneBookmarks = f.read(phone, 'bookmarks.json') as Map<String, dynamic>;
+      final phoneTitles = phoneBookmarks['bookmarks'] as Map<String, dynamic>;
+      final phoneLocations = phoneBookmarks['locations'] as Map<String, dynamic>;
+      final phoneOrder = phoneBookmarks['order'] as Map<String, dynamic>;
+      expect(phoneTitles[url], 'Desktop bookmark');
+      expect(phoneTitles[copy], 'Copied bookmark');
+      expect(phoneTitles[mobile], 'Existing phone bookmark');
+      expect(phoneLocations[copy], '工作');
+      final preferences = BrowserPreferences.load(
+        f.file(phone, 'browser-settings.json'),
       );
-      expect(profile.preferences.openHomeInNewTabs, isTrue);
-      expect(profile.preferences.recordHistory, isFalse);
-      expect(profile.bookmarkBar, isTrue);
+      expect(preferences.openHomeInNewTabs, isTrue);
+      expect(preferences.recordHistory, isFalse);
+      expect(f.read(phone, 'bookmarks-bar.json'), isTrue);
       expect(f.read(phone, 'settings.json'), {'connections': 12});
       expect(f.passwords.values.single['password'], 'fixture-site-password');
       expect(phone.appliedDataRevision, 1);
 
-      profile.toggleBookmark('https://example.com/new', 'Added on Android');
+      f.write(phone, 'bookmarks.json', {
+        ...phoneBookmarks,
+        'bookmarks': {...phoneTitles, addedOnMobile: 'Added on Android'},
+        'locations': {...phoneLocations, addedOnMobile: '\u0000'},
+        'order': {
+          ...phoneOrder,
+          '': [...(phoneOrder[''] as List), 'url:$addedOnMobile'],
+        },
+      });
       final phoneSettings = f.read(phone, 'browser-settings.json') as Map;
       f.write(phone, 'browser-settings.json', {
         ...phoneSettings,
@@ -331,7 +350,7 @@ void main() {
       await f.sync(phone);
       await f.sync(desktop);
       final bookmarks = f.read(desktop, 'bookmarks.json')['bookmarks'] as Map;
-      expect(bookmarks['https://example.com/new'], 'Added on Android');
+      expect(bookmarks[addedOnMobile], 'Added on Android');
       expect(bookmarks[copy], 'Copied bookmark');
       const BrowserPreferences().save(f.file(desktop, 'browser-settings.json'));
       await f.sync(desktop);
@@ -388,7 +407,7 @@ void main() {
     expect(f.file(desktop, 'sync-pending.json').existsSync(), isFalse);
   });
 
-  test('cloud restore replaces local changes after a device file conflict', () async {
+  test('cloud restore replaces local changes after an unconfirmed shared upload', () async {
     final f = _Fixture();
     final target = f.client('target');
     await target.configure(
@@ -406,16 +425,19 @@ void main() {
     f.write(target, 'browser-settings.json', {'homeUrl': 'https://local.test'});
     f.write(target, 'bookmarks-bar.json', true);
     f.write(target, 'settings.json', {'directory': r'E:\Downloads', 'connections': 10});
-    f.gist.concurrentUpload = cloud.values.single;
+    final competingPayload = await SyncCipher.encrypt(
+      await SyncCipher.decrypt(cloud.values.single, target.password),
+      target.password,
+    );
+    f.gist.concurrentUpload = competingPayload;
+    cloud[cloud.keys.single] = competingPayload;
     await target.synchronize();
-    expect(target.status, contains('设备同步文件发生冲突'));
+    expect(target.status, contains('云端暂未确认上传'));
     expect(f.file(target, 'sync-outbox-v2.json').existsSync(), isTrue);
     final writes = f.gist.writtenNames.length;
 
     final restarted = f.client('target');
     await restarted.initialize();
-    await restarted.synchronize(automaticRun: true);
-    expect(f.gist.writtenNames, hasLength(writes));
     await restarted.restoreFromCloud();
     expect(restarted.status, '已按云端数据恢复');
     expect(f.read(restarted, 'browser-settings.json')['homeUrl'], 'https://cloud.test');
@@ -427,6 +449,121 @@ void main() {
     await f.sync(restarted);
     expect(f.gist.writtenNames, hasLength(writes));
     expect(f.gist.files, cloud);
+
+    f.write(restarted, 'bookmarks.json', {'https://new.test': '新书签'});
+    f.gist.staleVerificationReads = 1;
+    f.gist.reformatUploads = true;
+    await f.sync(restarted);
+    expect(f.gist.writtenNames, hasLength(writes + 1));
+    expect(f.gist.writtenNames.last, cloud.keys.single);
+    expect(f.file(restarted, 'sync-outbox-v2.json').existsSync(), isFalse);
+    final observer = f.client('observer');
+    await f.sync(observer);
+    expect(f.read(observer, 'bookmarks.json')['bookmarks'], {
+      'https://new.test': '新书签',
+    });
+  });
+
+  test('an unconfirmed upload keeps bookmark edits available for retry', () async {
+    final f = _Fixture();
+    final target = f.client('target');
+    f.write(target, 'bookmarks.json', {'https://example.test': '旧标题'});
+    await f.sync(target);
+    final lastSync = target.lastSync;
+
+    f.write(target, 'bookmarks.json', {'https://example.test': '新标题'});
+    f.gist.staleVerificationReads = 3;
+    await target.synchronize();
+    expect(target.status, contains('云端暂未确认上传'));
+    expect(target.lastSync, lastSync);
+    expect(f.file(target, 'sync-outbox-v2.json').existsSync(), isTrue);
+    expect(f.read(target, 'bookmarks.json'), {'https://example.test': '新标题'});
+
+    await f.sync(target);
+    expect(f.file(target, 'sync-outbox-v2.json').existsSync(), isFalse);
+    final observer = f.client('observer');
+    await f.sync(observer);
+    expect(f.read(observer, 'bookmarks.json')['bookmarks'], {
+      'https://example.test': '新标题',
+    });
+  });
+
+  test('Gitee migrates a full Gist before deleting only old sync files', () async {
+    final f = _Fixture(platform: 'gitee');
+    final ids = ['1' * 32, '2' * 32];
+    final old = await Future.wait([
+      for (final id in ids)
+        SyncCipher.encrypt({
+          ...SyncState().edit(
+            id, {}, flattenSyncRecords({'file:bookmarks.json': {'https://$id.test': id}}),
+          ).toJson(),
+          'device': id,
+        }, 'fixture-password'),
+    ]);
+    for (var index = 0; index < ids.length; index++) {
+      f.gist.files['$syncDevicePrefix${ids[index]}.json'] = old[index];
+    }
+    for (var index = 0; index < 8; index++) {
+      f.gist.files['notes-$index.txt'] = 'keep';
+    }
+
+    final target = f.client('target');
+    f.write(target, 'bookmarks.json', {'https://local.test': '本机新增'});
+    f.gist.loseResponse = true;
+    await target.synchronize();
+    expect(target.status, 'response lost');
+    expect(f.gist.files, hasLength(10));
+    expect(f.gist.deletedNames, isEmpty);
+    expect(f.file(target, 'sync-outbox-v2.json').existsSync(), isTrue);
+
+    f.gist.failCleanup = true;
+    await target.synchronize();
+    expect(target.status, 'cleanup failed');
+    expect(f.gist.files, hasLength(10));
+    expect(f.gist.deletedNames, isEmpty);
+
+    f.gist.failCleanup = false;
+    await f.sync(target);
+    final shared = '$syncDevicePrefix${ids.first}.json';
+    expect(f.gist.writtenNames, [shared]);
+    expect(f.gist.deletedNames, ['$syncDevicePrefix${ids.last}.json']);
+    expect(f.gist.files, hasLength(9));
+    expect(f.gist.files['notes-0.txt'], 'keep');
+    expect(f.read(target, 'bookmarks.json')['bookmarks'], {
+      for (final id in ids) 'https://$id.test': id,
+      'https://local.test': '本机新增',
+    });
+
+    final newcomer = f.client('newcomer');
+    f.write(newcomer, 'bookmarks.json', {'https://new.test': '新设备'});
+    await f.sync(newcomer);
+    await f.sync(target);
+    expect(f.gist.writtenNames, [shared, shared]);
+    expect(f.read(target, 'bookmarks.json')['bookmarks']['https://new.test'], '新设备');
+  });
+
+  test('Legacy devices that publish again are merged before their files are removed', () async {
+    final f = _Fixture();
+    final target = f.client('target');
+    f.write(target, 'bookmarks.json', {'https://current.test': '共享数据'});
+    await f.sync(target);
+    final id = 'a' * 32;
+    final obsolete = '$syncDevicePrefix$id.json';
+    f.gist.files[obsolete] = await SyncCipher.encrypt({
+      ...SyncState().edit(
+        id, {}, flattenSyncRecords({'file:bookmarks.json': {'https://old.test': '旧设备新增'}}),
+      ).toJson(),
+      'device': id,
+    }, 'fixture-password');
+
+    await f.sync(target);
+    expect(f.gist.files.keys, [syncSharedFileName]);
+    final peer = f.client('peer');
+    await f.sync(peer);
+    expect(f.read(peer, 'bookmarks.json')['bookmarks'], {
+      'https://current.test': '共享数据',
+      'https://old.test': '旧设备新增',
+    });
   });
 
   test('cloud restore refuses a missing snapshot and resumes interrupted work', () async {
@@ -746,7 +883,7 @@ void main() {
   );
 
   test(
-    'Legacy data migrates once without overwriting its source; device identity survives restart',
+    'Legacy data migrates into one shared file; device identity survives restart',
     () async {
       final f = _Fixture();
       final a = f.client('a');
@@ -756,8 +893,9 @@ void main() {
       f.gist.files[syncFileName] = legacy;
       await f.sync(a);
       expect(f.read(a, 'browser-settings.json'), {'homeUrl': 'legacy'});
-      expect(f.gist.files[syncFileName], legacy);
-      expect(f.gist.writtenNames.single, startsWith(syncDevicePrefix));
+      expect(f.gist.files.keys, [syncSharedFileName]);
+      expect(f.gist.deletedNames, [syncFileName]);
+      expect(f.gist.writtenNames.single, syncSharedFileName);
       final id = f.read(a, 'sync-device.json');
       final restarted = f.client('a');
       await f.sync(restarted);
@@ -767,7 +905,7 @@ void main() {
   );
 
   test(
-    'Simultaneous uploads preserve both files and converge on both devices',
+    'Each upload reads the shared file first and merges changes from both devices',
     () async {
       final f = _Fixture();
       final a = f.client('a');
@@ -776,10 +914,10 @@ void main() {
       f.write(b, 'browser-settings.json', {'recordHistory': false});
       f.write(a, 'bookmarks.json', {'https://a.test': 'A'});
       f.write(b, 'bookmarks.json', {'https://b.test': 'B'});
-      f.gist.concurrentReads();
-      await Future.wait([f.sync(a), f.sync(b)]);
-      expect(f.gist.files, hasLength(2));
-      expect(f.gist.writtenNames.toSet(), hasLength(2));
+      await f.sync(a);
+      await f.sync(b);
+      expect(f.gist.files.keys, [syncSharedFileName]);
+      expect(f.gist.writtenNames, [syncSharedFileName, syncSharedFileName]);
       await f.sync(a);
       await f.sync(b);
       for (final client in [a, b]) {
@@ -801,6 +939,9 @@ void main() {
       final f = _Fixture();
       final a = f.client('a');
       final b = f.client('b');
+      f.write(a, 'browser-settings.json', {'homeUrl': 'baseline'});
+      await f.sync(a);
+      await f.sync(b);
       f.write(a, 'browser-settings.json', {
         'homeUrl': 'choice-a',
         'recordHistory': true,
@@ -809,8 +950,7 @@ void main() {
         'homeUrl': 'choice-b',
         'recordHistory': false,
       });
-      f.gist.concurrentReads();
-      await Future.wait([f.sync(a), f.sync(b)]);
+      await f.sync(b);
       final cloud = Map<String, String>.of(f.gist.files);
       final checkpoint = f.file(a, 'sync-state-v2.json').readAsStringSync();
       await a.synchronize();

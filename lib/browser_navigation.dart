@@ -42,6 +42,16 @@ Uri? browserWebAddress(String? value) {
       : null;
 }
 
+const browserExtensionsUrl = 'chrome://extensions/';
+
+Uri? browserExtensionsPage(String value) {
+  if (value == 'chrome://extensions') return Uri.parse(browserExtensionsUrl);
+  if (value.startsWith(browserExtensionsUrl)) {
+    return Uri.tryParse(value);
+  }
+  return null;
+}
+
 Uri? resolveBrowserInput(String input) {
   final value = input.trim();
   if (value.isEmpty) return null;

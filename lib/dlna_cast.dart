@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import 'cast_server.dart';
+import 'cast_video_format.dart';
 import 'video_playlist.dart';
 
 /// A DLNA MediaRenderer found on the local network.
@@ -577,6 +578,28 @@ Future<void> _releaseCastDevice(
   }
 }
 
+enum WebCastMode { original, direct }
+
+Uri? _webMediaUri(String media) {
+  final uri = Uri.tryParse(media);
+  return uri != null &&
+          (uri.scheme == 'http' || uri.scheme == 'https') &&
+          uri.host.isNotEmpty &&
+          uri.userInfo.isEmpty
+      ? uri
+      : null;
+}
+
+String? _directMediaUrl(String media) {
+  final uri = _webMediaUri(media);
+  if (uri == null ||
+      uri.host == 'localhost' ||
+      InternetAddress.tryParse(uri.host)?.isLoopback == true) {
+    return null;
+  }
+  return uri.toString();
+}
+
 /// One active cast: the local media server plus the renderer session.
 class CastSession extends ChangeNotifier {
   CastSession._(
@@ -585,6 +608,8 @@ class CastSession extends ChangeNotifier {
     required String media,
     required String title,
     required Duration? position,
+    required bool webVideo,
+    Future<void> Function()? disposeMedia,
     VideoPlaylist? playlist,
     int Function(String)? resumePosition,
     void Function(String, int)? savePosition,
@@ -592,6 +617,9 @@ class CastSession extends ChangeNotifier {
        _media = media,
        _title = title,
        _lastPosition = position,
+       _webMode = webVideo ? WebCastMode.original : null,
+       _directUrl = webVideo ? _directMediaUrl(media) : null,
+       _disposeMedia = disposeMedia,
        _resumePosition = resumePosition,
        _savePosition = savePosition {
     if (playlist != null) {
@@ -607,6 +635,10 @@ class CastSession extends ChangeNotifier {
   VideoPlaylist? _playlist;
   final int Function(String)? _resumePosition;
   final void Function(String, int)? _savePosition;
+  final Future<void> Function()? _disposeMedia;
+  final String? _directUrl;
+  WebCastMode? _webMode;
+  Future<CastVideoFormat?>? _videoFormat;
   String _media;
   String _title;
   Duration? _lastPosition;
@@ -622,13 +654,23 @@ class CastSession extends ChangeNotifier {
   String? _playlistError;
 
   CastDevice get device => _controller.device;
-  String get mediaUrl => _server.playUrl;
+  String get mediaUrl => _webMode == WebCastMode.direct ? _directUrl! : _server.playUrl;
   String get media => _media;
   String get title => _title;
   bool get active => !_closing;
   bool get switching => _pendingChange != null;
   VideoPlaylist? get playlist => _playlist;
   String? get playlistError => _playlistError;
+  WebCastMode? get webMode => _webMode;
+  bool get canDirectCast => _directUrl != null;
+
+  Future<CastVideoFormat?> get videoFormat {
+    final remote = _webMediaUri(_media) != null;
+    return _videoFormat ??= probeCastVideo(
+      remote ? _server.inspectionUrl : _media,
+      remote: remote,
+    );
+  }
 
   Future<void> pause() async {
     await _controller.pause();
@@ -644,8 +686,11 @@ class CastSession extends ChangeNotifier {
 
   Future<void> seek(Duration position) async {
     final server = _server;
+    final mode = _webMode;
     await _controller.seek(position);
-    if (identical(server, _server) && !switching) _lastPosition = position;
+    if (identical(server, _server) && mode == _webMode && !switching) {
+      _lastPosition = position;
+    }
   }
 
   Future<void> setVolume(int level) => _controller.setVolume(level);
@@ -654,8 +699,9 @@ class CastSession extends ChangeNotifier {
 
   Future<({Duration? position, Duration? duration})> positionInfo() async {
     final server = _server;
+    final mode = _webMode;
     final info = await _controller.positionInfo();
-    if (identical(server, _server) && !switching) {
+    if (identical(server, _server) && mode == _webMode && !switching) {
       if (info.position case final position?
           when position > Duration.zero || _lastPosition == null) {
         _lastPosition = position;
@@ -669,8 +715,11 @@ class CastSession extends ChangeNotifier {
 
   Future<String> transportState() async {
     final server = _server;
+    final mode = _webMode;
     final state = await _controller.transportState();
-    if (identical(server, _server) && !switching) _lastTransport = state;
+    if (identical(server, _server) && mode == _webMode && !switching) {
+      _lastTransport = state;
+    }
     return state;
   }
 
@@ -739,6 +788,7 @@ class CastSession extends ChangeNotifier {
       _server = next;
       next = null;
       _media = item.path;
+      _videoFormat = null;
       _title = item.name;
       _mime = null;
       list.currentIndex = index;
@@ -776,6 +826,57 @@ class CastSession extends ChangeNotifier {
     }
   }
 
+  Future<void> setWebMode(WebCastMode mode) async {
+    if (_webMode == null || _webMode == mode) return;
+    if (!active || switching || (mode == WebCastMode.direct && !canDirectCast)) {
+      throw StateError('当前视频无法切换投屏模式');
+    }
+    final change = Completer<void>();
+    _pendingChange = change.future;
+    notifyListeners();
+    try {
+      final controller = _controller;
+      final previousUrl = mediaUrl;
+      final nextUrl = mode == WebCastMode.direct ? _directUrl! : _server.playUrl;
+      final (position, paused) = await (
+        _readPosition(),
+        _readPaused(controller, _lastTransport == 'PAUSED_PLAYBACK'),
+      ).wait;
+      if (!active) return;
+      try {
+        await _playAddress(controller, nextUrl, position, paused);
+      } catch (_) {
+        try {
+          await _playAddress(controller, previousUrl, position, paused);
+        } catch (_) {
+          // The previous source remains available for another attempt.
+        }
+        rethrow;
+      }
+      _webMode = mode;
+      _lastPosition = position;
+      _lastTransport = paused ? 'PAUSED_PLAYBACK' : 'PLAYING';
+    } finally {
+      _pendingChange = null;
+      change.complete();
+      notifyListeners();
+    }
+  }
+
+  Future<void> _playAddress(
+    DlnaController controller,
+    String url,
+    Duration? position,
+    bool paused,
+  ) async {
+    await controller.setMedia(url: url, title: title, mime: _mediaMime);
+    await controller.play(from: position);
+    if (paused) await controller.pause();
+  }
+
+  String get _mediaMime =>
+      _mime ?? CastServer.contentTypeFor(CastManager._nameOf(_server.playUrl));
+
   Future<void> _switchDevice(CastDevice device) async {
     if (switching) throw StateError('正在切换投屏，请稍后重试');
     final change = Completer<void>();
@@ -790,12 +891,13 @@ class CastSession extends ChangeNotifier {
       ).wait;
       final server = await previousServer.forDevice(device.host);
       final controller = DlnaController(device);
+      final url = _webMode == WebCastMode.direct ? _directUrl! : server.playUrl;
       var accepted = false;
       try {
         await controller.setMedia(
-          url: server.playUrl,
+          url: url,
           title: title,
-          mime: _mime ?? CastServer.contentTypeFor(CastManager._nameOf(server.playUrl)),
+          mime: _mediaMime,
         );
         accepted = true;
         await controller.play(from: position);
@@ -899,7 +1001,11 @@ class CastSession extends ChangeNotifier {
       // The TV may already be offline or playing something else.
     }
     await _controller.dispose();
-    await _server.close();
+    try {
+      await _server.close();
+    } finally {
+      await _disposeMedia?.call();
+    }
     if (position != null) _savePosition?.call(_media, position.inMilliseconds);
     return position;
   }
@@ -944,6 +1050,10 @@ class CastManager {
     required String title,
     Duration? position,
     String? mime,
+    Map<String, String> upstreamHeaders = const {},
+    String? upstreamProxy,
+    Future<void> Function()? disposeMedia,
+    bool webVideo = false,
     VideoPlaylist? playlist,
     int Function(String path)? resumePosition,
     void Function(String path, int positionMs)? savePosition,
@@ -953,6 +1063,9 @@ class CastManager {
       page: page,
       title: title,
       host: device.host,
+      mime: mime,
+      upstreamHeaders: upstreamHeaders,
+      upstreamProxy: upstreamProxy,
     );
     final controller = DlnaController(device);
     try {
@@ -978,6 +1091,8 @@ class CastManager {
       media: media,
       title: title,
       position: position,
+      disposeMedia: disposeMedia,
+      webVideo: webVideo,
       playlist: playlist,
       resumePosition: resumePosition,
       savePosition: savePosition,

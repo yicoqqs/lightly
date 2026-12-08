@@ -13,11 +13,16 @@ class BrowserPreferences {
     this.homeUrl,
     this.openHomeInNewTabs = false,
     this.recordHistory = true,
+    this.autoTranslateHosts = const {},
   });
 
   final String? homeUrl;
   final bool openHomeInNewTabs;
   final bool recordHistory;
+  final Set<String> autoTranslateHosts;
+
+  static Set<String> _translationHosts(Object? value) =>
+      value is List ? value.whereType<String>().toSet() : {};
 
   static String? parseHomeUrl(String input) {
     final value = input.trim();
@@ -43,6 +48,7 @@ class BrowserPreferences {
           homeUrl: url,
           openHomeInNewTabs: url != null && data['openHomeInNewTabs'] == true,
           recordHistory: data['recordHistory'] != false,
+          autoTranslateHosts: _translationHosts(data['autoTranslateHosts']),
         );
       }
     } on FileSystemException {
@@ -53,7 +59,30 @@ class BrowserPreferences {
     return const BrowserPreferences();
   }
 
-  void save(File? file) {
+  void save(File? file) => _update(file, (data) {
+    data.addAll({
+      'homeUrl': homeUrl,
+      'openHomeInNewTabs': openHomeInNewTabs,
+      'recordHistory': recordHistory,
+    });
+  });
+
+  static void setAutoTranslateHost(File? file, String host, bool enabled) {
+    _update(file, (data) {
+      final hosts = _translationHosts(data['autoTranslateHosts']);
+      if (enabled) {
+        hosts.add(host);
+      } else {
+        hosts.remove(host);
+      }
+      data['autoTranslateHosts'] = hosts.toList()..sort();
+    });
+  }
+
+  static void _update(
+    File? file,
+    void Function(Map<String, dynamic>) update,
+  ) {
     if (file == null) return;
     withProfileFileWriteLock(file, () {
       Map<String, dynamic> previous = {};
@@ -65,16 +94,9 @@ class BrowserPreferences {
       } on FormatException {
         // Allow the settings page to repair invalid JSON.
       }
+      update(previous);
       final temporary = File('${file.path}.$pid.tmp');
-      temporary.writeAsStringSync(
-        jsonEncode({
-          ...previous,
-          'homeUrl': homeUrl,
-          'openHomeInNewTabs': openHomeInNewTabs,
-          'recordHistory': recordHistory,
-        }),
-        flush: true,
-      );
+      temporary.writeAsStringSync(jsonEncode(previous), flush: true);
       temporary.renameSync(file.path);
     });
   }

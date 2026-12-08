@@ -188,34 +188,231 @@ final class MacServices {
   }
 }
 
-private final class MacVideoWindow: NSWindowController, NSWindowDelegate {
+@MainActor
+private final class MacVideoWindow: NSWindowController, NSWindowDelegate, NSPopoverDelegate {
+  private static let volumePreference = "player.volume"
+  private static let ratePreference = "player.rate"
   private let player: AVPlayer
+  private let playerView = AVPlayerView()
   private let finish: (Int?) -> Void
+  private let videoInfo = MacVideoInfoPanel()
+  private let infoPopover = NSPopover()
+  private var infoTimer: Timer?
+  private var sourceTask: Task<Void, Never>?
+  private var sourceSize: CGSize?
+  private var sourceFPS: Double?
+  private var sourceBitrate: Double?
+  private var volumeObservation: NSKeyValueObservation?
+  private var rateObservation: NSKeyValueObservation?
 
   init(url: URL, title: String, position: Int, finish: @escaping (Int?) -> Void) {
     player = AVPlayer(url: url)
     self.finish = finish
-    let view = AVPlayerView()
-    view.player = player
-    view.controlsStyle = .floating
+    playerView.player = player
+    playerView.controlsStyle = .floating
     let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 900, height: 540),
       styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
     window.title = title
-    window.contentView = view
     window.isReleasedWhenClosed = false
     window.center()
     super.init(window: window)
     window.delegate = self
+    let content = NSView()
+    window.contentView = content
+    let infoButton = NSButton(title: "!", target: self, action: #selector(toggleVideoInfo(_:)))
+    if let icon = NSImage(systemSymbolName: "exclamationmark.circle", accessibilityDescription: "视频信息") {
+      infoButton.image = icon
+      infoButton.imagePosition = .imageOnly
+    }
+    infoButton.bezelStyle = .texturedRounded
+    infoButton.appearance = NSAppearance(named: .darkAqua)
+    infoButton.toolTip = "视频信息"
+    infoButton.setAccessibilityLabel("视频信息")
+    for child in [playerView, infoButton] {
+      child.translatesAutoresizingMaskIntoConstraints = false
+      content.addSubview(child)
+    }
+    NSLayoutConstraint.activate([
+      playerView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+      playerView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+      playerView.topAnchor.constraint(equalTo: content.topAnchor),
+      playerView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+      infoButton.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+      infoButton.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: 12),
+      infoButton.widthAnchor.constraint(equalToConstant: 34),
+      infoButton.heightAnchor.constraint(equalToConstant: 28),
+    ])
+    infoPopover.contentViewController = videoInfo
+    infoPopover.contentSize = NSSize(width: 240, height: 190)
+    infoPopover.appearance = NSAppearance(named: .darkAqua)
+    infoPopover.behavior = .transient
+    infoPopover.delegate = self
+    let preferences = UserDefaults.standard
+    if let volume = preferences.object(forKey: Self.volumePreference) as? NSNumber,
+       (0...1).contains(volume.floatValue) {
+      player.volume = volume.floatValue
+    }
+    volumeObservation = player.observe(\.volume, options: [.new]) { _, change in
+      if let volume = change.newValue, (0...1).contains(volume) {
+        preferences.set(volume, forKey: Self.volumePreference)
+      }
+    }
+    if #available(macOS 13.0, *) {
+      let rate = preferences.float(forKey: Self.ratePreference)
+      if rate.isFinite, rate > 0 { player.defaultRate = rate }
+      rateObservation = player.observe(\.defaultRate, options: [.new]) { _, change in
+        if let rate = change.newValue, rate.isFinite, rate > 0 {
+          preferences.set(rate, forKey: Self.ratePreference)
+        }
+      }
+    }
     if position > 0 { player.seek(to: CMTime(value: Int64(position), timescale: 1000)) }
     player.play()
   }
 
   required init?(coder: NSCoder) { return nil }
 
+  @objc private func toggleVideoInfo(_ button: NSButton) {
+    if infoPopover.isShown {
+      infoPopover.performClose(button)
+      return
+    }
+    infoPopover.show(relativeTo: button.bounds, of: button, preferredEdge: .maxY)
+    readSourceInfo()
+    updateVideoInfo()
+    infoTimer?.invalidate()
+    infoTimer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
+      Task { @MainActor in self?.updateVideoInfo() }
+    }
+  }
+
+  private func readSourceInfo() {
+    guard sourceTask == nil, let item = player.currentItem else { return }
+    sourceTask = Task { @MainActor [weak self] in
+      guard let tracks = try? await item.asset.loadTracks(withMediaType: .video),
+            let track = tracks.first else { return }
+      let size = try? await track.load(.naturalSize)
+      let fps = try? await track.load(.nominalFrameRate)
+      let bitrate = try? await track.load(.estimatedDataRate)
+      guard !Task.isCancelled, let self = self else { return }
+      self.sourceSize = size
+      self.sourceFPS = fps.map { Double($0) }
+      self.sourceBitrate = bitrate.map { Double($0) }
+      self.updateVideoInfo()
+    }
+  }
+
+  private func updateVideoInfo() {
+    guard infoPopover.isShown, let item = player.currentItem else { return }
+    let visibleVideo = playerView.videoBounds.intersection(playerView.bounds)
+    let outputSize = visibleVideo.isEmpty ? CGSize.zero : playerView.convertToBacking(visibleVideo).size
+    var outputFPS: Double?
+    if item.status == .readyToPlay && outputSize.width > 0 && outputSize.height > 0 {
+      if player.timeControlStatus != .playing {
+        outputFPS = 0
+      } else if let sourceFPS = sourceFPS, sourceFPS.isFinite, sourceFPS > 0 {
+        let fpsAtSpeed = sourceFPS * Double(abs(player.rate))
+        let displayFPS = Double(playerView.window?.screen?.maximumFramesPerSecond ?? 0)
+        outputFPS = displayFPS > 0 ? min(fpsAtSpeed, displayFPS) : fpsAtSpeed
+      }
+    }
+    videoInfo.update(sourceSize: sourceSize ?? item.presentationSize, sourceFPS: sourceFPS,
+      bitrate: sourceBitrate, outputSize: outputSize, outputFPS: outputFPS)
+  }
+
+  func popoverDidClose(_ notification: Notification) {
+    infoTimer?.invalidate()
+    infoTimer = nil
+  }
+
   func windowWillClose(_ notification: Notification) {
+    infoPopover.close()
+    infoTimer?.invalidate()
+    sourceTask?.cancel()
     player.pause()
     let time = player.currentTime().seconds
     finish(time.isFinite && time >= 0 ? Int(time * 1000) : nil)
+  }
+}
+
+@MainActor
+private final class MacVideoInfoPanel: NSViewController {
+  private let source = (0..<3).map { _ in NSTextField(labelWithString: "暂不可用") }
+  private let output = (0..<3).map { _ in NSTextField(labelWithString: "暂不可用") }
+  private let numbers: NumberFormatter = {
+    let formatter = NumberFormatter()
+    formatter.numberStyle = .decimal
+    formatter.maximumFractionDigits = 2
+    formatter.usesGroupingSeparator = false
+    return formatter
+  }()
+
+  override func loadView() {
+    view = NSView()
+    let stack = NSStackView()
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.spacing = 6
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(stack)
+    NSLayoutConstraint.activate([
+      stack.topAnchor.constraint(equalTo: view.topAnchor, constant: 12),
+      stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
+      stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
+      stack.bottomAnchor.constraint(lessThanOrEqualTo: view.bottomAnchor, constant: -10),
+    ])
+
+    for (title, values) in [("视频源", source), ("播放输出", output)] {
+      if title == "播放输出" {
+        let divider = NSBox()
+        divider.boxType = .separator
+        stack.addArrangedSubview(divider)
+        divider.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+      }
+      let heading = NSTextField(labelWithString: title)
+      heading.textColor = NSColor(srgbRed: 0.50, green: 0.81, blue: 0.75, alpha: 1)
+      heading.font = .systemFont(ofSize: 13, weight: .semibold)
+      stack.addArrangedSubview(heading)
+      let grid = NSGridView(views: zip(["分辨率", "帧率", "码率"], values).map { text, value -> [NSView] in
+        let label = NSTextField(labelWithString: text)
+        label.textColor = .secondaryLabelColor
+        value.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        return [label, value]
+      })
+      grid.rowSpacing = 3
+      grid.columnSpacing = 10
+      grid.column(at: 0).xPlacement = .leading
+      grid.column(at: 1).xPlacement = .trailing
+      stack.addArrangedSubview(grid)
+      grid.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    }
+  }
+
+  func update(sourceSize: CGSize, sourceFPS: Double?, bitrate: Double?, outputSize: CGSize, outputFPS: Double?) {
+    func dimensions(_ size: CGSize) -> String {
+      guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else {
+        return "暂不可用"
+      }
+      return "\(Int(size.width.rounded())) × \(Int(size.height.rounded()))"
+    }
+    func fps(_ value: Double?, estimated: Bool) -> String {
+      guard let value = value, value.isFinite, value >= 0 else { return "暂不可用" }
+      let formatted = numbers.string(from: NSNumber(value: value)) ?? "0"
+      return (estimated && value > 0 ? "≈ " : "") + formatted + " fps"
+    }
+
+    var bitrateText = "暂不可用"
+    if let bitrate = bitrate, bitrate.isFinite, bitrate > 0 {
+      let mbps = bitrate >= 1_000_000
+      let formatted = numbers.string(from: NSNumber(value: bitrate / (mbps ? 1_000_000 : 1_000))) ?? "0"
+      bitrateText = "≈ \(formatted) \(mbps ? "Mbps" : "kbps")"
+    }
+    source[0].stringValue = dimensions(sourceSize)
+    source[1].stringValue = fps(sourceFPS.flatMap { $0 > 0 ? $0 : nil }, estimated: false)
+    source[2].stringValue = bitrateText
+    output[0].stringValue = dimensions(outputSize)
+    output[1].stringValue = fps(outputFPS, estimated: true)
+    output[2].stringValue = bitrateText == "暂不可用" ? bitrateText : "原码流 · \(bitrateText)"
   }
 }
 

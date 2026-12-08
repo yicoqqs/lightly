@@ -1,8 +1,13 @@
 import 'package:flutter/material.dart';
 
-typedef VideoSelection = ({Uri url, Uri? audioUrl, String title});
+typedef VideoSelection = ({
+  Uri url,
+  Uri? audioUrl,
+  List<Uri> audioBackups,
+  String title,
+});
 
-class VideoDownloadDialog extends StatelessWidget {
+class VideoDownloadDialog<T> extends StatelessWidget {
   const VideoDownloadDialog({
     super.key,
     required this.site,
@@ -13,7 +18,7 @@ class VideoDownloadDialog extends StatelessWidget {
 
   final String site;
   final List<Widget> children;
-  final VideoSelection? selection;
+  final T? selection;
   final bool forCasting;
 
   @override
@@ -36,7 +41,7 @@ class VideoDownloadDialog extends StatelessWidget {
       ),
       if (selection != null)
         FilledButton.icon(
-          onPressed: () => Navigator.pop(context, selection),
+          onPressed: () => Navigator.pop<T>(context, selection),
           icon: Icon(forCasting ? Icons.cast : Icons.download),
           label: Text(forCasting ? '开始投屏' : '下载视频'),
         ),

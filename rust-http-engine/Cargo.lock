@@ -393,6 +393,7 @@ dependencies = [
  "base64 0.22.1",
  "flate2",
  "if-addrs",
+ "libc",
  "librqbit",
  "qrcode",
  "regex",

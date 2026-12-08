@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
+use std::error::Error;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -18,7 +19,6 @@ use tiny_http::{Header, Request, Response, Server};
 
 mod bt;
 mod preview;
-#[cfg(not(target_os = "android"))]
 mod quick_transfer;
 mod cloud_share;
 mod quark;
@@ -169,6 +169,8 @@ struct Task {
     bilibili_video: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bilibili_audio: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bilibili_audio_backups: Vec<String>,
     #[serde(default)]
     expected_sha256: Option<String>,
     #[serde(default)]
@@ -419,6 +421,27 @@ fn client(https_only: bool, video: Option<VideoSite>) -> Result<Client, String> 
     builder.build().map_err(|e| e.to_string())
 }
 
+fn request_error(error: reqwest::Error) -> String {
+    // Keep the OS error without including the URLs or request details in the chain.
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if let Some(io) = cause
+            .downcast_ref::<std::io::Error>()
+            .filter(|io| io.raw_os_error().is_some())
+        {
+            return format!("网络请求失败：{io}");
+        }
+        source = cause.source();
+    }
+    if error.is_timeout() {
+        return "网络请求超时".into();
+    }
+    if error.is_connect() {
+        return "无法连接下载源".into();
+    }
+    error.without_url().to_string()
+}
+
 fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
     let value = value.strip_prefix("bytes ")?;
     let (range, total) = value.split_once('/')?;
@@ -447,7 +470,7 @@ fn probe(
             let response = request_source(http, &task.source, quark_download)
                 .header(RANGE, "bytes=0-0")
                 .send()
-                .map_err(|e| e.without_url().to_string())?;
+                .map_err(request_error)?;
             let range = response
                 .headers()
                 .get(CONTENT_RANGE)
@@ -473,7 +496,7 @@ fn probe(
     let response = request_source(http, &task.source, quark_download)
         .header(RANGE, "bytes=0-0")
         .send()
-        .map_err(|e| e.without_url().to_string())?;
+        .map_err(request_error)?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
@@ -567,7 +590,7 @@ fn download_segment_once(
         }
     }
     let started = Instant::now();
-    let mut response = request.send().map_err(|e| e.without_url().to_string())?;
+    let mut response = request.send().map_err(request_error)?;
     {
         let mut t = task.lock().map_err(|e| e.to_string())?;
         if t.generation != generation {
@@ -816,8 +839,8 @@ fn download_segment(
     }
 }
 
-fn run(task: Shared, generation: u64, state_dir: PathBuf) {
-    let result = run_inner(task.clone(), generation, &state_dir);
+fn run(task: Shared, generation: u64, state_dir: PathBuf, worker_limit: usize) {
+    let result = run_inner(task.clone(), generation, &state_dir, worker_limit);
     if let Err(error) = result {
         if let Ok(mut t) = task.lock() {
             if t.status == "active" && t.generation == generation {
@@ -941,12 +964,71 @@ impl Drop for DashFiles {
     }
 }
 
+fn download_bilibili_audio(
+    http: &Client,
+    primary: &str,
+    backups: &[String],
+    path: &Path,
+    can_continue: impl Fn() -> Result<bool, String>,
+) -> Result<bool, String> {
+    let download = |url: &str| -> Result<bool, String> {
+        if !can_continue()? {
+            return Ok(false);
+        }
+        let mut response = http
+            .get(url)
+            .timeout(Duration::from_secs(300))
+            .send()
+            .map_err(|error| {
+                if error.is_redirect() {
+                    "B 站音轨的重定向地址不受支持".into()
+                } else {
+                    format!("B 站音轨下载失败：{}", request_error(error))
+                }
+            })?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "B 站音轨下载失败（HTTP {}）",
+                response.status().as_u16()
+            ));
+        }
+        let expected = response.content_length();
+        let mut audio = fs::File::create(path).map_err(|e| e.to_string())?;
+        let mut buffer = [0; 64 * 1024];
+        let mut written = 0u64;
+        loop {
+            if !can_continue()? {
+                return Ok(false);
+            }
+            let count = response.read(&mut buffer).map_err(|e| e.to_string())?;
+            if count == 0 {
+                break;
+            }
+            audio.write_all(&buffer[..count]).map_err(|e| e.to_string())?;
+            written += count as u64;
+        }
+        if written == 0 || expected.is_some_and(|size| size != written) {
+            return Err("B 站音轨下载不完整".into());
+        }
+        Ok(true)
+    };
+    let mut result = download(primary);
+    for backup in backups {
+        if result.is_ok() {
+            break;
+        }
+        result = download(backup);
+    }
+    result
+}
+
 fn mux_bilibili(
     task: &Shared,
     generation: u64,
     http: &Client,
     video_path: &str,
     audio_url: &str,
+    audio_backups: &[String],
     files: &DashFiles,
 ) -> Result<bool, String> {
     let set_phase = |phase: &str| -> Result<bool, String> {
@@ -962,37 +1044,10 @@ fn mux_bilibili(
     if !set_phase("正在下载 B 站音轨")? {
         return Ok(false);
     }
-    let mut response = http
-        .get(audio_url)
-        .timeout(Duration::from_secs(300))
-        .send()
-        .map_err(|e| e.without_url().to_string())?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "B 站音轨下载失败（HTTP {}）",
-            response.status().as_u16()
-        ));
-    }
-    let expected = response.content_length();
-    let mut audio = fs::File::create(&files.audio).map_err(|e| e.to_string())?;
-    let mut buffer = [0; 64 * 1024];
-    let mut written = 0u64;
-    while set_phase("")? {
-        let count = response.read(&mut buffer).map_err(|e| e.to_string())?;
-        if count == 0 {
-            break;
-        }
-        audio
-            .write_all(&buffer[..count])
-            .map_err(|e| e.to_string())?;
-        written += count as u64;
-    }
-    drop(audio);
-    if !set_phase("正在合并 B 站音视频")? {
+    if !download_bilibili_audio(http, audio_url, audio_backups, &files.audio, || {
+        set_phase("")
+    })? || !set_phase("正在合并 B 站音视频")? {
         return Ok(false);
-    }
-    if written == 0 || expected.is_some_and(|size| size != written) {
-        return Err("B 站音轨下载不完整".into());
     }
     let program = std::env::current_exe()
         .ok()
@@ -1041,7 +1096,12 @@ fn mux_bilibili(
     }
 }
 
-fn run_inner(task: Shared, generation: u64, state_dir: &Path) -> Result<(), String> {
+fn run_inner(
+    task: Shared,
+    generation: u64,
+    state_dir: &Path,
+    worker_limit: usize,
+) -> Result<(), String> {
     let mut prepared = {
         let t = task.lock().map_err(|e| e.to_string())?;
         if t.status != "active" || t.generation != generation {
@@ -1119,7 +1179,7 @@ fn run_inner(task: Shared, generation: u64, state_dir: &Path) -> Result<(), Stri
             })
             .collect::<VecDeque<_>>();
         let count = if t.range_supported && !pending.is_empty() {
-            t.connections
+            t.connections.min(worker_limit)
         } else {
             1
         };
@@ -1228,6 +1288,7 @@ fn run_inner(task: Shared, generation: u64, state_dir: &Path) -> Result<(), Stri
     let expected = t.expected_sha256.clone();
     let part_path = t.part_path.clone();
     let audio_url = t.bilibili_audio.clone();
+    let audio_backups = t.bilibili_audio_backups.clone();
     if expected.is_some() {
         t.integrity_status = "正在校验最终 SHA256".into();
     }
@@ -1242,7 +1303,15 @@ fn run_inner(task: Shared, generation: u64, state_dir: &Path) -> Result<(), Stri
             audio: PathBuf::from(format!("{part_path}.{generation}.audio")),
             output: PathBuf::from(format!("{part_path}.{generation}.mux")),
         };
-        if !mux_bilibili(&task, generation, &http, &part_path, &audio_url, &files)? {
+        if !mux_bilibili(
+            &task,
+            generation,
+            &http,
+            &part_path,
+            &audio_url,
+            &audio_backups,
+            &files,
+        )? {
             return Ok(());
         }
         Some(files)
@@ -1280,19 +1349,24 @@ fn run_inner(task: Shared, generation: u64, state_dir: &Path) -> Result<(), Stri
     save(&t, state_dir)
 }
 
-fn launch(task: Shared, generation: u64, state_dir: PathBuf) {
-    thread::spawn(move || run(task, generation, state_dir));
-}
+const MAX_DOWNLOAD_TASKS: usize = 50;
 
 struct DownloadQueue {
     limit: usize,
     last_order: u64,
+    http_worker_limit: usize,
 }
 
 impl DownloadQueue {
     fn next_order(&mut self) -> u64 {
         self.last_order += 1;
         self.last_order
+    }
+
+    fn launch_http(&self, task: Shared, generation: u64, state_dir: &Path) {
+        let state_dir = state_dir.to_path_buf();
+        let worker_limit = self.http_worker_limit;
+        thread::spawn(move || run(task, generation, state_dir, worker_limit));
     }
 
     fn dispatch(&self, tasks: &HashMap<String, Shared>, bt: &bt::BtEngine, state_dir: &Path) {
@@ -1332,7 +1406,7 @@ impl DownloadQueue {
                 task.error = error;
                 continue;
             }
-            launch(shared.clone(), task.generation, state_dir.to_path_buf());
+            self.launch_http(shared.clone(), task.generation, state_dir);
             slots -= 1;
             if slots == 0 {
                 break;
@@ -1472,8 +1546,9 @@ fn rpc(
             queue.limit = params
                 .first()
                 .and_then(Value::as_u64)
-                .filter(|limit| (1..=16).contains(limit))
-                .ok_or("同时下载任务数必须为 1 到 16")? as usize;
+                .filter(|limit| (1..=MAX_DOWNLOAD_TASKS as u64).contains(limit))
+                .ok_or_else(|| format!("同时下载任务数必须为 1 到 {MAX_DOWNLOAD_TASKS}"))?
+                as usize;
             Ok(json!(queue.limit))
         }
         "setHttpDownloadLimit" => {
@@ -1523,6 +1598,24 @@ fn rpc(
                 bilibili_title.is_none() || !is_video_media_url(url, VideoSite::Bilibili)
             }) {
                 return Err("无效的 B 站音轨链接".into());
+            }
+            let mut bilibili_audio_backups = Vec::new();
+            if let Some(value) = options.get("bilibiliAudioBackups") {
+                let urls = value.as_array().ok_or("无效的 B 站备用音轨列表")?;
+                if bilibili_audio.is_none() || urls.len() > 8 {
+                    return Err("无效的 B 站备用音轨列表".into());
+                }
+                for url in urls {
+                    let url = url
+                        .as_str()
+                        .filter(|url| is_video_media_url(url, VideoSite::Bilibili))
+                        .ok_or("无效的 B 站备用音轨链接")?;
+                    if Some(url) != bilibili_audio
+                        && !bilibili_audio_backups.iter().any(|existing| existing == url)
+                    {
+                        bilibili_audio_backups.push(url.to_owned());
+                    }
+                }
             }
             let cloud_file = if method == "addCloudShareFile" {
                 let provider = cloud_share::provider(source).ok_or("无效的网盘分享链接")?;
@@ -1660,6 +1753,7 @@ fn rpc(
                 douyin_video: douyin_title.is_some(),
                 bilibili_video: bilibili_title.is_some(),
                 bilibili_audio: bilibili_audio.map(str::to_owned),
+                bilibili_audio_backups,
                 expected_sha256,
                 integrity_status: String::new(),
                 dir: dir.to_string(),
@@ -1779,7 +1873,7 @@ fn rpc(
                     t.active_connections = 0;
                     archive_interrupted(&mut t);
                     t.speed = 0;
-                    launch(shared.clone(), t.generation, state_dir.to_path_buf());
+                    queue.launch_http(shared.clone(), t.generation, state_dir);
                 }
                 save(&t, state_dir)?;
             }
@@ -1843,9 +1937,40 @@ fn respond_json(request: Request, answer: Value) {
     let _ = request.respond(Response::from_string(answer.to_string()).with_header(header));
 }
 
+#[cfg(target_os = "macos")]
+fn http_worker_limit() -> usize {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes to an initialized rlimit at this address.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return 1;
+    }
+    let desired = limit.rlim_max.min(8192);
+    if limit.rlim_cur < desired {
+        let raised = libc::rlimit {
+            rlim_cur: desired,
+            rlim_max: limit.rlim_max,
+        };
+        // SAFETY: raised is valid for this call. Only the process's soft limit changes.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
+            limit = raised;
+        }
+    }
+    // Reserve descriptors for the RPC server, probes, and task state. Budget for
+    // a socket, a file, and a spare descriptor per worker with all slots in use.
+    (limit.rlim_cur.saturating_sub(64) / (MAX_DOWNLOAD_TASKS as u64 * 3)).clamp(1, 32)
+        as usize
+}
+
+#[cfg(not(target_os = "macos"))]
+fn http_worker_limit() -> usize {
+    32
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<String> = std::env::args().collect();
-    #[cfg(not(target_os = "android"))]
     if quick_transfer::dispatch(&args)? {
         return Ok(());
     }
@@ -1877,12 +2002,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .map(|arg| arg.parse::<usize>())
         .transpose()?
         .unwrap_or(3);
-    if !(1..=16).contains(&limit) {
-        return Err("同时下载任务数必须为 1 到 16".into());
+    if !(1..=MAX_DOWNLOAD_TASKS).contains(&limit) {
+        return Err(format!("同时下载任务数必须为 1 到 {MAX_DOWNLOAD_TASKS}").into());
     }
     let mut queue = DownloadQueue {
         limit,
         last_order: 0,
+        http_worker_limit: http_worker_limit(),
     };
     let http_limit = Arc::new(Mutex::new(HttpLimit::default()));
     for entry in fs::read_dir(&state_dir)? {
@@ -2052,6 +2178,49 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
+
+    #[test]
+    fn bilibili_uses_backup_audio_after_a_rejected_redirect() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", server.server_addr());
+        let responder = thread::spawn(move || {
+            let primary = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert_eq!(primary.url(), "/primary.m4s");
+            primary
+                .respond(Response::empty(302).with_header(
+                    tiny_http::Header::from_bytes("Location", "/blocked").unwrap(),
+                ))
+                .unwrap();
+            let backup = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert_eq!(backup.url(), "/backup.m4s");
+            backup.respond(Response::from_data(vec![1, 2, 3])).unwrap();
+        });
+        let http = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                attempt.error("unsupported media redirect")
+            }))
+            .build()
+            .unwrap();
+        let output = std::env::temp_dir().join(format!(
+            "lightly-backup-audio-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let downloaded = download_bilibili_audio(
+            &http,
+            &format!("{origin}/primary.m4s"),
+            &[format!("{origin}/backup.m4s")],
+            &output,
+            || Ok(true),
+        );
+        responder.join().unwrap();
+        assert!(downloaded.unwrap());
+        let bytes = fs::read(&output);
+        fs::remove_file(output).unwrap();
+        assert_eq!(bytes.unwrap(), [1, 2, 3]);
+    }
+
     #[test]
     fn legacy_task_loads_and_diagnostics_are_transient() {
         let mut task: Task = serde_json::from_value(json!({

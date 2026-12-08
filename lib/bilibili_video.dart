@@ -56,6 +56,7 @@ typedef BilibiliPart = ({int cid, int index, String title});
 typedef BilibiliMedia = ({
   Uri url,
   Uri? audioUrl,
+  List<Uri> audioBackups,
   int size,
   int qualityCode,
   Map<int, String> qualities,
@@ -242,18 +243,18 @@ class BilibiliClient {
         tracks[code] = (url: url, avc: avc, bitrate: bitrate);
       }
     }
-    Uri? audio;
+    var audio = const <Uri>[];
     var audioBitrate = -1;
     for (final entry in dash['audio'] as List? ?? const []) {
       if (entry is! Map) continue;
-      final url = _trackUrl(entry, entry['baseUrl'] ?? entry['base_url']);
+      final urls = _trackUrls(entry, entry['baseUrl'] ?? entry['base_url']);
       final bitrate = entry['bandwidth'] as int? ?? 0;
-      if (url != null && bitrate > audioBitrate) {
-        audio = url;
+      if (urls.isNotEmpty && bitrate > audioBitrate) {
+        audio = urls;
         audioBitrate = bitrate;
       }
     }
-    if (tracks.isEmpty || audio == null) return null;
+    if (tracks.isEmpty || audio.isEmpty) return null;
     final codes = tracks.keys.toList()..sort((a, b) => b.compareTo(a));
     final code = requested == null
         ? codes.first
@@ -263,7 +264,8 @@ class BilibiliClient {
           );
     return (
       url: tracks[code]!.url,
-      audioUrl: audio,
+      audioUrl: audio.first,
+      audioBackups: audio.skip(1).take(8).toList(growable: false),
       size: 0,
       qualityCode: code,
       qualities: {for (final value in codes) value: qualityLabel(value)},
@@ -311,19 +313,22 @@ class BilibiliClient {
     return (
       url: url,
       audioUrl: null,
+      audioBackups: const [],
       size: item['size'] as int? ?? 0,
       qualityCode: quality,
       qualities: {for (final code in codes) code: offered[code]!},
     );
   }
 
-  static Uri? _trackUrl(Map track, Object? primary) {
+  static Uri? _trackUrl(Map track, Object? primary) =>
+      _trackUrls(track, primary).firstOrNull;
+
+  static List<Uri> _trackUrls(Map track, Object? primary) {
     final urls = track['backupUrl'] ?? track['backup_url'];
-    for (final candidate in [primary, if (urls is List) ...urls]) {
-      final url = _mediaUrl(candidate);
-      if (url != null) return url;
-    }
-    return null;
+    return {
+      for (final candidate in [primary, if (urls is List) ...urls])
+        if (_mediaUrl(candidate) case final url?) url,
+    }.toList(growable: false);
   }
 
   static Uri? _mediaUrl(Object? value) {

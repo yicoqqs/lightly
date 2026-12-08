@@ -169,11 +169,7 @@ void main() {
     final messenger = TestDefaultBinaryMessengerBinding
         .instance
         .defaultBinaryMessenger;
-    final channel = MethodChannel(
-      Platform.isWindows
-          ? 'clear_download/explorer'
-          : 'clear_download/android_downloads',
-    );
+    const channel = MethodChannel('clear_download/explorer');
     messenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call);
       return null;
@@ -888,11 +884,18 @@ void main() {
     expect(copied, url);
   });
 
-  testWidgets('puts TV casting directly below play for completed videos', (
+  testWidgets('puts TV casting below playback in video task menus', (
     tester,
   ) async {
+    final engine = FakeDownloadEngine()..currentStatus = 'active';
     final history = TaskHistoryStore.memory()
       ..save([
+        {
+          'source': 'https://example.com/sample.mp4',
+          'kind': 'HTTP 文件',
+          'gid': 'http-video-test',
+          'state': 'active',
+        },
         {
           'filename': '找不到的视频.mp4',
           'outputPath': '找不到的视频.mp4',
@@ -910,43 +913,62 @@ void main() {
       MaterialApp(
         theme: ThemeData(splashFactory: InkRipple.splashFactory),
         home: DownloadHome(
-          downloadEngine: FakeDownloadEngine(),
+          downloadEngine: engine,
           historyStore: history,
           settingsStore: testSettings(),
         ),
       ),
     );
+    await tester.pumpAndSettle();
+
+    Future<void> openTaskMenu(String name) async {
+      await tester.tap(
+        find.text(name),
+        kind: PointerDeviceKind.mouse,
+        buttons: kSecondaryMouseButton,
+      );
+      await tester.pumpAndSettle();
+    }
+
+    Iterable<String?> menuActions() => tester
+        .widgetList<PopupMenuItem<String>>(find.byType(PopupMenuItem<String>))
+        .map((item) => item.value);
+
+    await openTaskMenu('sample.mp4');
+    expect(menuActions().take(2), ['play', 'cast']);
+    await tester.tap(find.text('投屏到电视'));
+    await tester.pumpAndSettle();
+    expect(engine.previewRequests, ['http-video-test']);
+    expect(find.widgetWithText(AlertDialog, '投屏到电视'), findsOneWidget);
+    await tester.tap(find.widgetWithText(TextButton, '关闭'));
+    await tester.pumpAndSettle();
+
     await tester.tap(find.text('已完成').first);
     await tester.pumpAndSettle();
-    await tester.tapAt(
-      tester.getCenter(find.text('找不到的视频.mp4')),
-      kind: PointerDeviceKind.mouse,
-      buttons: kSecondaryMouseButton,
-    );
-    await tester.pumpAndSettle();
-    final actions = tester
-        .widgetList<PopupMenuItem<String>>(find.byType(PopupMenuItem<String>))
-        .map((item) => item.value)
-        .toList();
-    expect(actions.take(3), ['play', 'cast', 'folder']);
+    await openTaskMenu('找不到的视频.mp4');
+    expect(menuActions().take(3), ['play', 'cast', 'folder']);
     await tester.tap(find.text('投屏到电视'));
     await tester.pumpAndSettle();
     expect(find.text('找不到下载的视频'), findsOneWidget);
 
-    await tester.tapAt(
-      tester.getCenter(find.text('report.zip')),
-      kind: PointerDeviceKind.mouse,
-      buttons: kSecondaryMouseButton,
-    );
-    await tester.pumpAndSettle();
+    await openTaskMenu('report.zip');
     expect(find.text('投屏到电视'), findsNothing);
-  }, skip: !Platform.isWindows);
+  }, skip: !(Platform.isWindows || Platform.isMacOS));
 
   testWidgets('completed task remains in history after reopening', (
     tester,
   ) async {
+    final chosenDirectory = Platform.isWindows
+        ? Directory('${downloadDirectory.path}\\custom-save')
+        : downloadDirectory;
+    if (Platform.isWindows) {
+      chosenDirectory.createSync();
+      addTearDown(chosenDirectory.deleteSync);
+    }
     final history = TaskHistoryStore.memory();
-    final engine = FakeDownloadEngine()..currentStatus = 'complete';
+    final engine = FakeDownloadEngine()
+      ..currentStatus = 'complete'
+      ..outputPath = File.fromUri(chosenDirectory.uri.resolve('saved.zip')).path;
     await tester.pumpWidget(
       MaterialApp(
         theme: ThemeData(splashFactory: InkRipple.splashFactory),
@@ -963,6 +985,7 @@ void main() {
       newTaskFields.first,
       'https://example.com/saved.zip',
     );
+    await tester.enterText(newTaskFields.last, chosenDirectory.path);
     await tester.pump();
     await tester.tap(find.text('立即下载'));
     await tester.pumpAndSettle();
@@ -970,7 +993,26 @@ void main() {
     await tester.pumpAndSettle();
     expect(history.load().single['state'], 'complete');
     expect(history.load().single['completedAt'], isA<int>());
+    expect(history.load().single['downloadDirectory'], chosenDirectory.path);
 
+    Future<void> expectCompletedFile() async {
+      await tester.tap(find.text('已完成').first);
+      await tester.pumpAndSettle();
+      expect(find.text('saved.zip'), findsOneWidget);
+      expect(find.text('custom-save'), findsNothing);
+    }
+
+    await expectCompletedFile();
+
+    final reopenedSettings = testSettings();
+    if (Platform.isWindows) {
+      reopenedSettings.save(
+        DownloadSettings(
+          directory: '${downloadDirectory.path}\\later-default',
+          connections: 8,
+        ),
+      );
+    }
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpWidget(
       MaterialApp(
@@ -978,13 +1020,11 @@ void main() {
         home: DownloadHome(
           downloadEngine: FakeDownloadEngine(),
           historyStore: history,
-          settingsStore: testSettings(),
+          settingsStore: reopenedSettings,
         ),
       ),
     );
-    await tester.tap(find.text('已完成').first);
-    await tester.pumpAndSettle();
-    expect(find.text('saved.zip'), findsOneWidget);
+    await expectCompletedFile();
   });
 
   testWidgets(
@@ -995,6 +1035,7 @@ void main() {
           {
             'filename': 'report.zip',
             'outputPath': r'Projects\report.zip',
+            'downloadDirectory': downloadDirectory.path,
             'state': 'complete',
             'completedAt': 3000,
           },
@@ -1002,6 +1043,8 @@ void main() {
             'filename': 'clip.zip',
             'outputPath':
                 '${downloadDirectory.path}\\PROJECTS\\Media\\clip.zip',
+            'downloadDirectory': '${downloadDirectory.path}\\PROJECTS\\Media',
+            'cloudFolderDepth': 2,
             'state': 'complete',
             'completedAt': 2000,
           },
@@ -1084,7 +1127,13 @@ void main() {
       final clip = fixture('Projects/Media/clip.mp4');
       final archive = fixture('Projects Archive/archive.zip');
       final differentCase = Platform.isLinux ? fixture('projects/keep.zip') : null;
-      final keptFiles = [archive, if (differentCase != null) differentCase];
+      final standalone =
+          Platform.isWindows ? fixture('Projects/standalone.zip') : null;
+      final keptFiles = [
+        archive,
+        if (differentCase != null) differentCase,
+        if (standalone != null) standalone,
+      ];
       final history = TaskHistoryStore.memory()
         ..save([
           for (final file in [report, clip, ...keptFiles])
@@ -1093,6 +1142,7 @@ void main() {
               'outputPath': Platform.isLinux && file == clip
                   ? 'Projects/Media/clip.mp4'
                   : file.path,
+              if (file == standalone) 'downloadDirectory': file.parent.path,
               'state': 'complete',
             },
         ]);
@@ -1119,6 +1169,9 @@ void main() {
       );
       await tester.tap(find.text('已完成').first);
       await tester.pumpAndSettle();
+      if (standalone != null) {
+        expect(find.text('standalone.zip'), findsOneWidget);
+      }
 
       Future<void> rightClickFolder() async {
         await tester.runAsync(() async {
@@ -1172,7 +1225,9 @@ void main() {
         history.load().map((task) => task['filename']),
         unorderedEquals(keptFiles.map((file) => file.uri.pathSegments.last)),
       );
-      expect(report.parent.existsSync(), isFalse);
+      expect(report.existsSync(), isFalse);
+      expect(clip.existsSync(), isFalse);
+      expect(report.parent.existsSync(), standalone != null);
       for (final file in keptFiles) {
         expect(file.existsSync(), isTrue);
       }
@@ -1196,12 +1251,16 @@ void main() {
       final archive = fixture('Projects Archive/archive.zip');
       final untracked = fixture('Projects/keep.txt');
       final export = fixture('Exports/2026/results.zip');
+      final standalone =
+          Platform.isWindows ? fixture('Projects/standalone.zip') : null;
+      final keptFiles = [archive, if (standalone != null) standalone];
       final history = TaskHistoryStore.memory()
         ..save([
-          for (final file in [report, clip, archive, export])
+          for (final file in [report, clip, export, ...keptFiles])
             {
               'filename': file.uri.pathSegments.last,
               'outputPath': file.path,
+              if (file == standalone) 'downloadDirectory': file.parent.path,
               'state': 'complete',
             },
         ]);
@@ -1263,20 +1322,25 @@ void main() {
       await tester.runAsync(() async {
         confirm.onPressed!();
         final elapsed = Stopwatch()..start();
-        while (history.load().length > 1 &&
+        while (history.load().length > keptFiles.length &&
             elapsed.elapsed < const Duration(seconds: 5)) {
           await Future<void>.delayed(const Duration(milliseconds: 20));
         }
       });
       await tester.pumpAndSettle();
-      expect(history.load().single['filename'], 'archive.zip');
+      expect(
+        history.load().map((task) => task['filename']),
+        unorderedEquals(keptFiles.map((file) => file.uri.pathSegments.last)),
+      );
       expect(report.existsSync(), isFalse);
       expect(clip.existsSync(), isFalse);
       expect(clip.parent.existsSync(), isFalse);
       expect(export.existsSync(), isFalse);
       expect(export.parent.parent.existsSync(), isFalse);
       expect(directory.existsSync(), isTrue);
-      expect(archive.existsSync(), isTrue);
+      for (final file in keptFiles) {
+        expect(file.existsSync(), isTrue);
+      }
       expect(untracked.existsSync(), isTrue);
       expect(find.text('Projects'), findsNothing);
       expect(find.text('Projects Archive'), findsOneWidget);
@@ -1463,11 +1527,16 @@ void main() {
       '512',
     );
     tester.widget<Slider>(find.byType(Slider)).onChanged!(12);
+    expect(
+      tester.widget<DropdownButton<int>>(find.byType(DropdownButton<int>))
+          .items!.last.value,
+      50,
+    );
     tester
         .widget<DropdownButtonFormField<int>>(
           find.byType(DropdownButtonFormField<int>),
         )
-        .onChanged!(2);
+        .onChanged!(50);
     await tester.pump();
     await tester.ensureVisible(find.text('保存设置'));
     await tester.tap(find.text('保存设置'));
@@ -1475,9 +1544,11 @@ void main() {
     expect(settingsStore.load().directory, directory.path);
     expect(settingsStore.load().connections, 12);
     expect(settingsStore.load().httpLimitKiB, 512);
-    expect(settingsStore.load().taskLimit, 2);
+    expect(settingsStore.load().taskLimit, 50);
     if (Platform.isWindows) expect(engine.httpLimitKiB, 512);
-    if (Platform.isWindows) expect(engine.taskLimit, 2);
+    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+      expect(engine.taskLimit, 50);
+    }
 
     await tester.tap(find.text('下载任务').first);
     await tester.pumpAndSettle();
@@ -1524,6 +1595,7 @@ class FakeDownloadEngine extends DownloadEngine {
   }
 
   bool readyCalled = false;
+  final previewRequests = <String>[];
   String? submittedUrl;
   String? submittedDouyinTitle;
   String? submittedAmule;
@@ -1625,6 +1697,12 @@ class FakeDownloadEngine extends DownloadEngine {
         {'path': outputPath},
       ],
   };
+
+  @override
+  Future<Uri> previewUri(String gid) async {
+    previewRequests.add(gid);
+    return Uri.http('127.0.0.1:8181', '/preview/$gid');
+  }
 
   @override
   Future<void> pause(String gid) async {
