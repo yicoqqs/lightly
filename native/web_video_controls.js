@@ -301,15 +301,20 @@
           'min-height:36px;white-space:nowrap;writing-mode:horizontal-tb;' +
           'padding:0 5px;border:0;border-radius:12px;' +
           'background:transparent;color:white;font:13px system-ui;cursor:pointer';
-      const icon = document.createElementNS(svgNamespace, 'svg');
-      icon.setAttribute('width', '25');
-      icon.setAttribute('height', '25');
-      icon.setAttribute('viewBox', '0 0 24 24');
+      // The toolbar moves into the site's fullscreen player. Keep the icon
+      // artwork outside the reach of the player's SVG styling rules.
+      const icon = document.createElement('span');
       icon.setAttribute('aria-hidden', 'true');
+      icon.style.cssText = 'display:block;width:25px;height:25px;pointer-events:none';
+      const svg = document.createElementNS(svgNamespace, 'svg');
+      svg.style.display = 'block';
+      svg.setAttribute('width', '25');
+      svg.setAttribute('height', '25');
+      svg.setAttribute('viewBox', '0 0 24 24');
       const path = document.createElementNS(svgNamespace, 'path');
       path.setAttribute('d', shape);
       path.setAttribute('fill', 'none');
-      path.setAttribute('stroke', 'currentColor');
+      path.setAttribute('stroke', '#fff');
       path.setAttribute('stroke-width', '2.15');
       path.setAttribute('stroke-linecap', 'round');
       path.setAttribute('stroke-linejoin', 'round');
@@ -317,7 +322,8 @@
       contrast.setAttribute('stroke', '#000');
       contrast.setAttribute('stroke-opacity', '.5');
       contrast.setAttribute('stroke-width', '3.9');
-      icon.append(contrast, path);
+      svg.append(contrast, path);
+      icon.attachShadow({mode: 'open'}).append(svg);
       control.append(icon);
       return [control, icon];
     };
