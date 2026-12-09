@@ -6021,7 +6021,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     final popup = controls != null &&
             playlist == null &&
             (!fullscreen || _playerDockVisible)
-        ? _buildVideoPopup(video, controls)
+        ? Builder(builder: (context) => _buildVideoPopup(context, video, controls))
         : null;
     if (fullscreen) {
       return WindowsVideoSurface(
@@ -6057,7 +6057,11 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     );
   }
 
-  Widget _buildVideoPopup(DesktopVideoTab video, _VideoControls controls) {
+  Widget _buildVideoPopup(
+    BuildContext context,
+    DesktopVideoTab video,
+    _VideoControls controls,
+  ) {
     final manager = CastManager.instance;
     final session = manager.session;
     return Theme(
@@ -6069,7 +6073,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         child: ConstrainedBox(
           constraints: BoxConstraints(
             maxWidth: 240,
-            maxHeight: (MediaQuery.sizeOf(context).height * 0.45).clamp(0.0, 220.0),
+            maxHeight: controls == _VideoControls.info
+                ? 220
+                : (MediaQuery.sizeOf(context).height * 0.45).clamp(0.0, 220.0),
           ),
           child: controls == _VideoControls.cast
               ? CastDevicePicker(
