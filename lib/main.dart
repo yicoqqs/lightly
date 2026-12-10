@@ -2473,6 +2473,13 @@ class _DownloadHomeState extends State<DownloadHome> {
                     const SizedBox(height: 8),
                     TextField(
                       controller: directoryController,
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      onChanged: (_) {
+                        if (directoryError != null) {
+                          update(() => directoryError = null);
+                        }
+                      },
                       style: TextStyle(fontSize: 13, color: textColor),
                       decoration: InputDecoration(
                         hintText: '本次下载目录',
@@ -2497,9 +2504,10 @@ class _DownloadHomeState extends State<DownloadHome> {
                                 directoryController.text.trim(),
                               );
                               if (chosen != null && context.mounted) {
-                                update(
-                                  () => directoryController.text = chosen,
-                                );
+                                update(() {
+                                  directoryController.text = chosen;
+                                  directoryError = null;
+                                });
                               }
                             } catch (_) {
                               if (context.mounted) {

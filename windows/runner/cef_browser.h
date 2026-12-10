@@ -70,7 +70,7 @@ bool OpenCefTabAsync(
     std::function<void(CefRefPtr<CefBrowser>, bool)> on_fullscreen,
     BrowserOpenLink on_open_link,
     std::function<void(int)> on_closed,
-    std::function<void(CefRefPtr<CefBrowser>)> on_document_changed,
+    std::function<void(CefRefPtr<CefBrowser>, const CefString&)> on_document_changed,
     BrowserTranslationComparison on_translation_comparison);
 void ClearCefSiteStorage(HWND parent, CefRefPtr<CefRequestContext> context,
                          std::string origin, std::function<void(bool)> done);

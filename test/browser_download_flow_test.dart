@@ -5,6 +5,7 @@ import 'package:clear_download/browser_home.dart';
 import 'package:clear_download/download_settings.dart';
 import 'package:clear_download/hls_video_dialog.dart';
 import 'package:clear_download/main.dart';
+import 'package:clear_download/native_dialog.dart';
 import 'package:clear_download/task_history.dart';
 import 'package:clear_download/video_download_dialog.dart';
 import 'package:flutter/material.dart';
@@ -19,6 +20,16 @@ const _page = 'https://www.douyin.com/?recommend=1';
 const _douyin = 'https://www.douyin.com/video/7712774295797107995';
 const _douyinMedia = 'https://v3-web.douyinvod.com/selected.mp4';
 const _bilibili = 'https://www.bilibili.com/video/BV1xx411c7mD';
+
+Future<void> _browserEvent(
+  WidgetTester tester,
+  String method,
+  Object? arguments,
+) => tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+  _browser.name,
+  const StandardMethodCodec().encodeMethodCall(MethodCall(method, arguments)),
+  (_) {},
+);
 
 Finder _downloadBadge() => find.descendant(
   of: find.byTooltip('打开下载标签页'),
@@ -45,13 +56,15 @@ Future<
     _BrowserEngine engine,
     TaskHistoryStore history,
     TextEditingController address,
-    Future<void> Function(String url, String name) request,
+    Directory directory,
+    Future<void> Function(String url, String name, {int tabId}) request,
   })
 >
 _openBrowser(
   WidgetTester tester, {
   String page = _page,
   String? background,
+  List<MethodCall>? nativeDialogs,
 }) async {
   final messenger = tester.binding.defaultBinaryMessenger;
   final directory = Directory.systemTemp.createTempSync(
@@ -67,6 +80,14 @@ _openBrowser(
   addTearDown(() => directory.deleteSync(recursive: true));
   addTearDown(downloadTaskCount.dispose);
   addTearDown(() => messenger.setMockMethodCallHandler(_browser, null));
+  if (nativeDialogs != null) {
+    const channel = MethodChannel('clear_download/dialog_window');
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      nativeDialogs.add(call);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+  }
   messenger.setMockMethodCallHandler(_browser, (call) async {
     if (call.method == 'captureBookmarkBackground') return background;
     if (call.method == 'takeDownloads') {
@@ -78,6 +99,9 @@ _openBrowser(
   });
   await tester.pumpWidget(
     MaterialApp(
+      builder: nativeDialogs == null
+          ? null
+          : (_, child) => WindowsDialogHost(child: child!),
       home: BrowserHome(
         bookmarksFile: File('${directory.path}/bookmarks.json'),
         downloadTaskCount: downloadTaskCount,
@@ -115,8 +139,9 @@ _openBrowser(
   );
   await tester.pumpAndSettle();
 
-  Future<void> request(String url, String name) async {
-    pending.add({'id': 0, 'url': url, 'name': name});
+  Future<void> request(String url, String name, {int tabId = 0}) async {
+    pending.add({'id': tabId, 'url': url, 'name': name});
+    await _browserEvent(tester, 'downloadsPending', null);
     await tester.pump(const Duration(seconds: 1));
     await tester.pump();
     if (background != null) {
@@ -131,12 +156,18 @@ _openBrowser(
       });
     }
     await tester.pump(const Duration(milliseconds: 350));
-    expect(address.text, page);
+    if (tabId == 0) expect(address.text, page);
     expect(find.byType(DownloadHome), findsNothing);
     expect(history.load(), isEmpty);
   }
 
-  return (engine: engine, history: history, address: address, request: request);
+  return (
+    engine: engine,
+    history: history,
+    address: address,
+    directory: directory,
+    request: request,
+  );
 }
 
 void main() {
@@ -173,7 +204,10 @@ void main() {
     expect(resolved, [_douyin, _douyin]);
     expect(find.byType(DownloadHome), findsNothing);
     expect(browser.address.text, _page);
-    expect(find.descendant(of: _downloadBadge(), matching: find.text('1')), findsOneWidget);
+    expect(
+      find.descendant(of: _downloadBadge(), matching: find.text('1')),
+      findsOneWidget,
+    );
     expect(browser.engine.submittedUrl, _douyinMedia);
   }, skip: !Platform.isWindows);
 
@@ -208,7 +242,9 @@ void main() {
       expect(browser.history.load(), isEmpty);
     }, skip: !Platform.isWindows);
     if (name.isNotEmpty) {
-      testWidgets('$title queues the download without leaving the web tab', (tester) async {
+      testWidgets('$title queues the download without leaving the web tab', (
+        tester,
+      ) async {
         final browser = await _openBrowser(tester);
         await browser.request(url, name);
         const filename = '已选择的清晰度.mp4';
@@ -279,7 +315,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(DownloadHome), findsNothing);
     expect(browser.address.text, _page);
-    expect(find.descendant(of: _downloadBadge(), matching: find.text('1')), findsOneWidget);
+    expect(
+      find.descendant(of: _downloadBadge(), matching: find.text('1')),
+      findsOneWidget,
+    );
     expect(browser.engine.submittedHttpUrls, [media.toString()]);
   }, skip: !Platform.isWindows);
 
@@ -302,7 +341,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(DownloadHome), findsNothing);
     expect(browser.address.text, _page);
-    expect(find.descendant(of: _downloadBadge(), matching: find.text('1')), findsOneWidget);
+    expect(
+      find.descendant(of: _downloadBadge(), matching: find.text('1')),
+      findsOneWidget,
+    );
     expect(browser.engine.submittedHttpUrls, [url]);
 
     browser.engine.currentStatus = 'complete';
@@ -314,5 +356,86 @@ void main() {
     await tester.tap(find.byTooltip('打开下载标签页'));
     await tester.pumpAndSettle();
     expect(find.byType(DownloadHome), findsOneWidget);
+  }, skip: !Platform.isWindows);
+
+  testWidgets('A download link keeps its dialog and directory on its own tab', (
+    tester,
+  ) async {
+    final nativeDialogs = <MethodCall>[];
+    final browser = await _openBrowser(tester, nativeDialogs: nativeDialogs);
+    const url = 'https://example.test/setup.EXE?version=1';
+    await _browserEvent(tester, 'openWebLink', {'id': 0, 'url': url});
+    await tester.pumpAndSettle();
+    expect(find.text('添加下载链接'), findsOneWidget);
+    expect(find.byKey(const ValueKey(1)), findsNothing);
+    expect(browser.address.text, _page);
+    expect(nativeDialogs, isEmpty);
+
+    final directoryField = find.byWidgetPredicate(
+      (widget) =>
+          widget is TextField && widget.decoration?.hintText == '本次下载目录',
+    );
+    await tester.enterText(directoryField, 'relative-folder');
+    await tester.tap(find.text('立即下载'));
+    await tester.pumpAndSettle();
+    expect(find.text('请输入完整的下载目录路径'), findsOneWidget);
+    final directory = Directory(
+      '${browser.directory.path}${Platform.pathSeparator}manual',
+    )..createSync();
+    await tester.enterText(directoryField, directory.path);
+    await tester.pumpAndSettle();
+    expect(find.text('请输入完整的下载目录路径'), findsNothing);
+
+    await tester.tap(find.byTooltip('新建标签页'));
+    await tester.pumpAndSettle();
+    expect(find.text('添加下载链接').hitTestable(), findsNothing);
+    const otherUrl = 'https://example.test/another.zip';
+    await browser.request(otherUrl, 'another.zip', tabId: 1);
+    await tester.pumpAndSettle();
+    expect(find.text(otherUrl).hitTestable(), findsOneWidget);
+    expect(find.text(url).hitTestable(), findsNothing);
+
+    await tester.tap(find.text('视频播放页'));
+    await tester.pumpAndSettle();
+    expect(find.text(url).hitTestable(), findsOneWidget);
+    expect(find.text(otherUrl).hitTestable(), findsNothing);
+    expect(find.text(directory.path).hitTestable(), findsOneWidget);
+    await tester.tap(find.text('立即下载').hitTestable());
+    await tester.pumpAndSettle();
+    expect(browser.engine.submittedHttpUrls, [url]);
+    expect(browser.engine.submittedDirectory, directory.path);
+    expect(browser.address.text, _page);
+
+    await tester.tap(find.byKey(const ValueKey(1)));
+    await tester.pumpAndSettle();
+    expect(find.text(otherUrl).hitTestable(), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭').hitTestable());
+    await tester.pumpAndSettle();
+  }, skip: !Platform.isWindows);
+
+  testWidgets('An attachment response opens on the source tab', (tester) async {
+    final browser = await _openBrowser(tester);
+    const url = 'https://example.test/get?id=1';
+    await _browserEvent(tester, 'openWebLink', {'id': 0, 'url': url});
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey(1)), findsNothing);
+    await browser.request(url, 'attachment.bin', tabId: 1);
+    expect(find.text('attachment.bin'), findsOneWidget);
+    expect(find.byKey(const ValueKey(1)), findsNothing);
+    expect(browser.address.text, _page);
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+
+    const pageUrl = 'https://example.test/article';
+    await _browserEvent(tester, 'openWebLink', {'id': 0, 'url': pageUrl});
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey(2)), findsNothing);
+    await _browserEvent(tester, 'tabDocumentChanged', {
+      'id': 2,
+      'url': pageUrl,
+    });
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey(2)), findsOneWidget);
+    expect(browser.address.text, pageUrl);
   }, skip: !Platform.isWindows);
 }

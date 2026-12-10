@@ -1657,6 +1657,12 @@ bool FlutterWindow::IsDroppedPdfUrl(int32_t id, const CefString& url) const {
   return decoded == path->second;
 }
 
+void FlutterWindow::PrepareInitialBrowserTab() {
+  // BrowserHome starts with tab 0. Its native pane stays parked until the
+  // first navigation, whether the address arrives before or after creation.
+  CreateBrowserTab(0, {});
+}
+
 bool FlutterWindow::CreateBrowserTab(int32_t id, std::string url) {
   using flutter::EncodableMap;
   using flutter::EncodableValue;
@@ -1921,16 +1927,19 @@ bool FlutterWindow::CreateBrowserTab(int32_t id, std::string url) {
           owner->browser_channel_->InvokeMethod("tabClosed",
               std::make_unique<EncodableValue>(id));
         }
-      }, [route](CefRefPtr<CefBrowser> browser) {
+      }, [route](CefRefPtr<CefBrowser> browser, const CefString& url) {
         auto* owner = route->Window();
         if (!owner || !owner->browser_channel_) return;
         const auto id = route->id;
         const auto tab = owner->browser_tabs_.find(id);
-        if (tab == owner->browser_tabs_.end() ||
+        if (tab == owner->browser_tabs_.end() || !tab->second.has_navigation ||
             tab->second.browser->GetIdentifier() != browser->GetIdentifier()) return;
         tab->second.translation_comparison = false;
         owner->browser_channel_->InvokeMethod("tabDocumentChanged",
-            std::make_unique<EncodableValue>(id));
+            std::make_unique<EncodableValue>(EncodableMap{
+                {EncodableValue("id"), EncodableValue(id)},
+                {EncodableValue("url"), EncodableValue(url.ToString())},
+            }));
       }, [route](CefRefPtr<CefBrowser> browser, bool execute) {
         auto* owner = route->Window();
         if (!owner || !owner->browser_channel_) return false;
@@ -3343,7 +3352,7 @@ void FlutterWindow::ConfigureBrowserTabs() {
       return;
     }
     if (method == "tabState") {
-      if (existing == browser_tabs_.end()) {
+      if (existing == browser_tabs_.end() || !existing->second.has_navigation) {
         result->Success();
         return;
       }
@@ -3868,7 +3877,7 @@ bool FlutterWindow::OnCreate() {
     TraceBrowserStartup("flutter_ready");
     if (browser_channel_) {
       browser_channel_->InvokeMethod("startupBrowserReady",
-          std::make_unique<flutter::EncodableValue>(false));
+          std::make_unique<flutter::EncodableValue>(browser_tabs_.contains(0)));
     }
   });
 
@@ -4107,6 +4116,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     auto* detached = WindowForTab(std::get<0>(download));
     const auto destination = detached ? detached->GetHandle() : hwnd;
     ShowWindow(destination, IsIconic(destination) ? SW_RESTORE : SW_SHOW);
+    browser_channel_->InvokeMethod("downloadsPending", nullptr);
     return 0;
   }
   if (message == kBrowserCastCommand && browser_channel_) {

@@ -4754,7 +4754,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   ]);
   ({int right, int top, bool drop})? _reportedQuickTransfer;
   String? _error;
-  Future<void> _downloadDialogs = Future.value();
+  final _downloadDialogs = <int, Future<void>>{};
+  final _pendingWebLinks =
+      <int, ({String url, int sourceId, bool background, Timer timeout})>{};
 
   _BrowserTab? get _current =>
       _active < 0 ? null : _tabs.firstWhere((tab) => tab.id == _active);
@@ -4782,7 +4784,12 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         return;
       }
       if (call.method == 'tabDocumentChanged' && mounted) {
-        final tab = _tabs.where((tab) => tab.id == call.arguments).firstOrNull;
+        final data = call.arguments;
+        final id = data is Map ? data['id'] as int : data as int;
+        if (data is Map && _pageOrigin(data['url'] as String) != null) {
+          unawaited(_revealPendingWebLink(id));
+        }
+        final tab = _tabs.where((tab) => tab.id == id).firstOrNull;
         if (tab != null &&
             (tab.autoTranslationAttempted ||
                 tab.translation != null ||
@@ -4917,9 +4924,13 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
           unawaited(_openWebLink(
             data['url'] as String,
             background: data['background'] == true,
-            window: _detachedTabs[data['id']],
+            sourceId: data['id'] as int?,
           ));
         }
+        return;
+      }
+      if (call.method == 'downloadsPending' && mounted) {
+        if (widget.downloads != null) unawaited(_takeDownloads());
         return;
       }
       if (call.method == 'openLocalVideo' && mounted) {
@@ -5610,8 +5621,14 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       );
       if (!mounted || items == null || items.isEmpty) return;
       for (final item in items) {
+        final id = item['id'] as int? ?? _active;
+        final link = _pendingWebLinks.remove(id);
+        if (link != null) {
+          link.timeout.cancel();
+          unawaited(_send('close', id));
+        }
         unawaited(_queueBrowserDownload(
-          item['id'] as int? ?? _active,
+          link?.sourceId ?? id,
           item['url'] as String,
           item['name'] as String,
         ));
@@ -5626,20 +5643,25 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   }
 
   Future<void> _queueBrowserDownload(int id, String url, String name) {
-    return _downloadDialogs = _downloadDialogs
+    late final Future<void> queued;
+    queued = (_downloadDialogs[id] ?? Future<void>.value())
         .then((_) => _confirmBrowserDownload(id, url, name))
         .catchError((Object error, StackTrace stack) {
           FlutterError.reportError(
             FlutterErrorDetails(exception: error, stack: stack),
           );
+        }).whenComplete(() {
+          if (identical(_downloadDialogs[id], queued)) {
+            _downloadDialogs.remove(id);
+          }
         });
+    return _downloadDialogs[id] = queued;
   }
 
   Future<void> _confirmBrowserDownload(int id, String url, String name) async {
     if (!mounted || _tabNavigators[id]?.currentState == null) return;
     final handleDownload = widget.onBrowserDownload;
     if (handleDownload == null || widget.downloads == null) return;
-    if (!_isSelectedTab(id)) _select(id);
     if (!_downloadsMounted) setState(() => _downloadsMounted = true);
     await WidgetsBinding.instance.endOfFrame;
     if (!mounted || _tabNavigators[id]?.currentState == null) return;
@@ -5653,6 +5675,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             _showTabDialog<T>(
               tabId: downloadsOpened ? _downloads : id,
               keepWebPageVisible: !downloadsOpened,
+              useNativeWindow: false,
               barrierDismissible: barrierDismissible,
               builder: builder,
             ),
@@ -5671,6 +5694,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
   void _applyTabState(Map<Object?, Object?> data) {
     final id = data['id'];
+    if (id is int && data['failed'] == true) {
+      unawaited(_revealPendingWebLink(id));
+    }
     for (final tab in _tabs.where((tab) => tab.id == id)) {
       if (!tab.requestedPage || tab.pageClosed) continue;
       final url = data['url'] as String;
@@ -5975,6 +6001,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    for (final link in _pendingWebLinks.values) {
+      link.timeout.cancel();
+    }
     for (final window in _detachedWindows.values) {
       window.dispose();
     }
@@ -6463,13 +6492,14 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     int? tabId,
     bool hideNativePage = true,
     bool keepWebPageVisible = false,
+    bool useNativeWindow = true,
     bool barrierDismissible = true,
     required WidgetBuilder builder,
   }) async {
     final id = tabId ?? _active;
     final navigator = _tabNavigators[id]?.currentState;
     if (navigator == null || !navigator.mounted) return null;
-    if (Platform.isWindows) {
+    if (Platform.isWindows && useNativeWindow) {
       final native = await openWindowsDialog<T>(
         context: navigator.context,
         builder: builder,
@@ -6488,7 +6518,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     var showingBackground = false;
     var hidingPage = false;
     try {
-      if (capturePage) {
+      if (capturePage && _isSelectedTab(id)) {
         final firstImage = await _capturePageDialogBackground(id, navigator);
         // Submitting a login can replace the page during the first capture.
         final image = firstImage ??
@@ -6520,7 +6550,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       if (hidePage) {
         _nativePageDialogs.update(id, (count) => count + 1, ifAbsent: () => 1);
         hidingPage = true;
-        if (_detachedTabs.containsKey(id)) {
+        if (_detachedTabs.containsKey(id) && _isSelectedTab(id)) {
           unawaited(_sendTabDrag('setDetachedPageVisible', {'id': id, 'visible': false}));
         } else if (_active == id) {
           unawaited(_selectNativeTab(id));
@@ -7849,9 +7879,33 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   Future<void> _openWebLink(
     String url, {
     required bool background,
-    _DetachedBrowserWindow? window,
+    int? sourceId,
   }) async {
     if (_pageOrigin(url) == null) return;
+    final origin = sourceId ?? _active;
+    final window = _detachedTabs[origin];
+    if (widget.downloads != null) {
+      final filename = _downloadLinkFilename(Uri.parse(url));
+      if (filename != null) {
+        await _queueBrowserDownload(origin, url, filename);
+        return;
+      }
+      if (Platform.isWindows && sourceId != null) {
+        // CEF can identify an attachment after following redirects. Keep the
+        // pending browser off the tab strip until a document actually loads.
+        final id = _nextId++;
+        _pendingWebLinks[id] = (
+          url: url,
+          sourceId: sourceId,
+          background: background,
+          timeout: Timer(const Duration(seconds: 30), () {
+            unawaited(_revealPendingWebLink(id));
+          }),
+        );
+        await _send('navigate', id, url, 'link_background');
+        return;
+      }
+    }
     if (window != null) {
       await _newDetachedWebTab(window, url: url, background: background);
       return;
@@ -7869,6 +7923,32 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     await WidgetsBinding.instance.endOfFrame;
     if (!mounted || !_tabs.contains(tab) || tab.navigation != 1) return;
     await _send('navigate', tab.id, url, 'link_background');
+  }
+
+  Future<void> _revealPendingWebLink(int id) async {
+    final link = _pendingWebLinks.remove(id);
+    if (link == null) return;
+    link.timeout.cancel();
+    if (!mounted) return;
+    final tab = _BrowserTab(id)
+      ..requestedPage = true
+      ..pendingUrl = link.url
+      ..navigation = 1;
+    _tabs.add(tab);
+    if (_detachedTabs[link.sourceId] case final window?) {
+      await _assignTabToWindow(
+        id,
+        window,
+        activate: !link.background && _isSelectedTab(link.sourceId),
+      );
+      if (_detachedTabs.containsKey(id)) return;
+    }
+    if (!mounted) return;
+    if (!link.background && _isSelectedTab(link.sourceId)) {
+      _select(id);
+    } else {
+      setState(() {});
+    }
   }
 
   bool get _supportsBrowserExtensions =>
@@ -8403,15 +8483,17 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     if (!mounted || !_tabs.contains(tab) || tab.navigation != navigation) {
       return;
     }
+    final attachment = _downloadLinkFilename(uri);
     if (droppedPdf == null &&
         !viewSource &&
         widget.downloads != null &&
+        attachment != null &&
         await _isDirectAttachment(uri)) {
       if (!mounted || !_tabs.contains(tab) || tab.navigation != navigation) {
         return;
       }
       setState(() => tab.pendingUrl = null);
-      await _queueBrowserDownload(tab.id, uri.toString(), uri.pathSegments.last);
+      await _queueBrowserDownload(tab.id, uri.toString(), attachment);
       return;
     }
     if (!mounted || !_tabs.contains(tab) || tab.navigation != navigation) {
@@ -8435,14 +8517,17 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     }
   }
 
+  static final _downloadLinkExtension = RegExp(
+    r'\.(zip|7z|rar|tar|gz|iso|exe|msi|apk)$',
+    caseSensitive: false,
+  );
+
+  String? _downloadLinkFilename(Uri uri) {
+    final name = uri.pathSegments.lastOrNull;
+    return name != null && _downloadLinkExtension.hasMatch(name) ? name : null;
+  }
+
   Future<bool> _isDirectAttachment(Uri uri) async {
-    if (uri.pathSegments.isEmpty ||
-        !RegExp(
-          r'\.(zip|7z|rar|tar|gz|iso|exe|msi|apk)$',
-          caseSensitive: false,
-        ).hasMatch(uri.pathSegments.last)) {
-      return false;
-    }
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
     try {
       final request = await client

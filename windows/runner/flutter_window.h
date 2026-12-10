@@ -40,6 +40,7 @@ class FlutterWindow : public Win32Window {
   virtual ~FlutterWindow();
   bool DismissBookmarkMenuForInput(const MSG& message);
   bool HasDetachedTabs() const { return !detached_windows_.empty(); }
+  void PrepareInitialBrowserTab();
   void TraceCefInitializationResources(const CefInitializationTiming& timing);
   void TraceBrowserStartup(const char* stage, int32_t tab = -1,
                            const char* source = nullptr, double paint_ms = -1,

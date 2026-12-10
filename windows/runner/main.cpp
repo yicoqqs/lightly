@@ -78,6 +78,10 @@ int RunWinMain(HINSTANCE instance, LPWSTR, int, void* sandbox,
     }
   }
 
+  const auto video = std::find(command_line_arguments.begin(),
+                               command_line_arguments.end(), "--open-video");
+  const bool starts_with_video = video != command_line_arguments.end() &&
+                                 std::next(video) != command_line_arguments.end();
   HANDLE single_instance_mutex = ::CreateMutexW(nullptr, FALSE, kSingleInstanceMutex);
   if (single_instance_mutex != nullptr &&
       ::GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -86,10 +90,7 @@ int RunWinMain(HINSTANCE instance, LPWSTR, int, void* sandbox,
                     L"\u53e6\u4e00\u4e2a\u5b89\u88c5\u76ee\u5f55\u4e2d\u7684\u8f7b\u6b63\u5728\u8fd0\u884c\u3002\u8bf7\u5148\u9000\u51fa\u65e7\u7a97\u53e3\uff0c\u518d\u6253\u5f00\u5f53\u524d\u7248\u672c\u3002\u672a\u5b8c\u6210\u4efb\u52a1\u4f1a\u4fdd\u7559\u3002",
                     L"\u8f7b\u5df2\u6709\u8fd0\u884c\u5b9e\u4f8b", MB_OK | MB_ICONINFORMATION);
     } else {
-      const auto video = std::find(command_line_arguments.begin(),
-                                   command_line_arguments.end(), "--open-video");
-      const auto path = video != command_line_arguments.end() &&
-                                std::next(video) != command_line_arguments.end()
+      const auto path = starts_with_video
                             ? CefString(*std::next(video)).ToWString()
                             : std::wstring();
       FocusExistingWindow(path.empty() ? nullptr : path.c_str());
@@ -143,6 +144,9 @@ int RunWinMain(HINSTANCE instance, LPWSTR, int, void* sandbox,
   }
   std::vector<std::unique_ptr<FlutterWindow>> secondary_windows;
   FlutterWindow::download_window = window.GetHandle();
+  // Give the asynchronous creation of the first tab a head start while the
+  // first Flutter frame is being prepared. Video launches stay on demand.
+  if (!starts_with_video) window.PrepareInitialBrowserTab();
   bool primary_hidden = false;
 
   bool running = true;

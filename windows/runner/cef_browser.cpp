@@ -983,7 +983,8 @@ class BrowserClient final : public CefClient,
                 std::function<void(CefRefPtr<CefBrowser>, bool)> on_fullscreen = {},
                 BrowserOpenLink on_open_link = {},
                 std::function<void(int)> on_closed = {},
-                std::function<void(CefRefPtr<CefBrowser>)> on_document_changed = {},
+                std::function<void(CefRefPtr<CefBrowser>, const CefString&)>
+                    on_document_changed = {},
                 BrowserTranslationComparison on_translation_comparison = {})
       : filter_(std::move(filter)), redirect_popups_(redirect_popups),
         on_message_(std::move(on_message)), on_state_(std::move(on_state)),
@@ -1014,7 +1015,7 @@ class BrowserClient final : public CefClient,
                    TransitionType) override {
     if (frame->IsMain()) {
       CancelCertificateRequest();
-      if (on_document_changed_) on_document_changed_(browser);
+      if (on_document_changed_) on_document_changed_(browser, frame->GetURL());
       HideBrowserLoginSuggestions(browser);
       if (!failed_url_.empty() && filter_(frame->GetURL())) {
         failed_url_.clear();
@@ -1363,10 +1364,16 @@ class BrowserClient final : public CefClient,
       PublishState(browser);
     }
     // Leave the failed native page hidden until an HTTP response finishes.
-    if (!on_download_ || !user_gesture || is_redirect ||
-        request->GetMethod() != "GET") return false;
+    return user_gesture && !is_redirect && request->GetMethod() == "GET" &&
+           DownloadFileLink(url);
+  }
+
+  bool DownloadFileLink(const CefString& url) const {
+    if (!on_download_) return false;
     CefURLParts parts;
     if (!CefParseURL(url, parts)) return false;
+    const CefString scheme(&parts.scheme);
+    if (scheme != "http" && scheme != "https") return false;
     const auto path = CefString(&parts.path).ToString();
     auto name = path.substr(path.find_last_of('/') + 1);
     auto extension = name;
@@ -1418,6 +1425,7 @@ class BrowserClient final : public CefClient,
     }
     if (on_open_link_) {
       if (!user_gesture) return true;
+      if (filter_(target_url) && DownloadFileLink(target_url)) return true;
       if (lightly::NeedsWebPopupWindow(target_url, frame_name, disposition, features)) {
         if (!lightly::CanNavigateWebPopup(target_url)) return true;
         if (!web_popups_) web_popups_ = new lightly::WebPopupClient;
@@ -1636,7 +1644,8 @@ class BrowserClient final : public CefClient,
   const std::function<void(CefRefPtr<CefBrowser>, bool)> on_fullscreen_;
   const BrowserOpenLink on_open_link_;
   std::function<void(int)> on_closed_;
-  const std::function<void(CefRefPtr<CefBrowser>)> on_document_changed_;
+  const std::function<void(CefRefPtr<CefBrowser>, const CefString&)>
+      on_document_changed_;
   const BrowserTranslationComparison on_translation_comparison_;
   CefRefPtr<lightly::WebPopupClient> web_popups_;
   std::set<std::string> playing_frames_;
@@ -1766,7 +1775,7 @@ bool OpenCefTabAsync(
     std::function<void(CefRefPtr<CefBrowser>, bool)> on_fullscreen,
     BrowserOpenLink on_open_link,
     std::function<void(int)> on_closed,
-    std::function<void(CefRefPtr<CefBrowser>)> on_document_changed,
+    std::function<void(CefRefPtr<CefBrowser>, const CefString&)> on_document_changed,
     BrowserTranslationComparison on_translation_comparison) {
   if (!context || !IsWindow(parent)) return false;
   CefWindowInfo info;
