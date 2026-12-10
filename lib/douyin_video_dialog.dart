@@ -115,7 +115,7 @@ class _DouyinVideoDialogState extends State<DouyinVideoDialog> {
           !_signingIn && snapshot.connectionState == ConnectionState.done;
       final video = ready ? snapshot.data : null;
       final error = ready ? snapshot.error : null;
-      return VideoDownloadDialog(
+      return VideoDownloadDialog<VideoSelection>(
         site: '抖音',
         forCasting: widget.forCasting,
         selection: video == null

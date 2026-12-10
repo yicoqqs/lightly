@@ -200,6 +200,9 @@ class _DownloadAppState extends State<DownloadApp> {
             },
             onPlayRecordedDownload: (record, context) async =>
                 await _downloadsKey.currentState?._playRecordedDownload(record, context) ?? false,
+            onDouyinDownload: (video) async {
+              await _downloadsKey.currentState?._addDouyinDownload(video);
+            },
             onBrowserDownload: (url, name) async {
               final downloads = _downloadsKey.currentState;
               if (downloads == null) return;
@@ -220,14 +223,6 @@ class _DownloadAppState extends State<DownloadApp> {
                   ),
                   separator < 0 ? '' : metadata.substring(separator + 1),
                   dash: dash,
-                );
-                return;
-              }
-              if (DouyinLink.parse(url) case final link? when name.isEmpty) {
-                await downloads.downloadDouyin(
-                  link,
-                  directory: downloads.settings.directory,
-                  connections: downloads.settings.connections,
                 );
                 return;
               }
@@ -2048,6 +2043,18 @@ class _DownloadHomeState extends State<DownloadHome> {
       builder: (_) => DouyinVideoDialog(link: link),
     );
     if (!mounted || video == null) return;
+    await _addDouyinDownload(
+      video,
+      directory: directory,
+      connections: connections,
+    );
+  }
+
+  Future<void> _addDouyinDownload(
+    VideoSelection video, {
+    String? directory,
+    int? connections,
+  }) async {
     final download = DownloadTask(video.url.toString(), '抖音视频')
       ..filename = video.title
       ..downloadDirectory = directory

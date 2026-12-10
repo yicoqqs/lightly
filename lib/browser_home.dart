@@ -252,6 +252,7 @@ class BrowserHome extends StatefulWidget {
     super.key,
     required this.downloads,
     this.onBrowserDownload,
+    this.onDouyinDownload,
     this.onPlayRecordedDownload,
     this.onWindowClose,
     this.downloadEngine,
@@ -295,6 +296,7 @@ class BrowserHome extends StatefulWidget {
   final File? bookmarksFile;
   final Future<File?> Function(bool export)? chooseBookmarkHtmlFile;
   final Future<void> Function(String url, String name)? onBrowserDownload;
+  final Future<void> Function(VideoSelection video)? onDouyinDownload;
   final Future<bool> Function(VideoPlaybackRecord, BuildContext)? onPlayRecordedDownload;
   final Future<void> Function()? onWindowClose;
   final DownloadEngine? Function()? downloadEngine;
@@ -5596,13 +5598,34 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
           .then((_) async {
             for (final item in items) {
               if (!mounted) return;
-              _openDownloads(window: _detachedTabs[item['id']]);
+              final id = item['id'] as int? ?? _active;
+              final url = item['url'] as String;
+              final name = item['name'] as String;
+              final onDouyinDownload = widget.onDouyinDownload;
+              final douyin = name.isEmpty ? DouyinLink.parse(url) : null;
+              if (douyin != null && onDouyinDownload != null) {
+                if (!_tabs.any((tab) => tab.id == id)) continue;
+                if (!_isSelectedTab(id)) {
+                  _select(id);
+                  await WidgetsBinding.instance.endOfFrame;
+                  if (!mounted) return;
+                }
+                final video = await _showTabDialog<VideoSelection>(
+                  tabId: id,
+                  keepWebPageVisible: true,
+                  builder: (_) => DouyinVideoDialog(link: douyin),
+                );
+                if (!mounted) return;
+                if (video == null) continue;
+                _openDownloads(window: _detachedTabs[id]);
+                await WidgetsBinding.instance.endOfFrame;
+                if (mounted) await onDouyinDownload(video);
+                continue;
+              }
+              _openDownloads(window: _detachedTabs[id]);
               await WidgetsBinding.instance.endOfFrame;
               if (mounted) {
-                await widget.onBrowserDownload?.call(
-                  item['url'] as String,
-                  item['name'] as String,
-                );
+                await widget.onBrowserDownload?.call(url, name);
               }
             }
           })

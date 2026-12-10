@@ -4,7 +4,11 @@
     window.__clearDownloadPlayer();
     return;
   }
-  const douyin = location.hostname === 'www.douyin.com';
+  const douyinOrigin = 'https://www.douyin.com';
+  const douyin = location.origin === douyinOrigin;
+  // The feed player lives in the main document. Embedded previews can overlap it.
+  if (window !== window.top &&
+      Array.from(location.ancestorOrigins ?? []).includes(douyinOrigin)) return;
   const bilibili = location.hostname === 'www.bilibili.com';
   const youtubeWatch = () => location.origin === 'https://www.youtube.com' &&
       location.pathname === '/watch' &&
@@ -30,37 +34,37 @@
     });
     mediaRequests.observe({type: 'resource', buffered: true});
   }
-  const hasWork = () => {
-    if (!douyin) return location.pathname.startsWith('/video/');
-    const ids = new URLSearchParams(location.search).getAll('modal_id');
-    return /^\/video\/\d{8,30}\/?$/.test(location.pathname) ||
-        (/^\/jingxuan\/?$/.test(location.pathname) &&
-         ids.length === 1 && /^\d{8,30}$/.test(ids[0]));
+  const douyinId = url => {
+    const direct = /^\/video\/(\d{8,30})\/?$/.exec(url.pathname);
+    if (direct) return direct[1];
+    const ids = url.searchParams.getAll('modal_id');
+    return /^\/jingxuan\/?$/.test(url.pathname) && ids.length === 1 &&
+        /^\d{8,30}$/.test(ids[0]) ? ids[0] : null;
   };
+  const hasBilibiliWork = () => bilibili && location.pathname.startsWith('/video/');
   const isLivePage = () => douyin && /^\/live(?:\/|$)/.test(location.pathname);
+  const activeFeedCard = video => video.closest('[data-e2e="feed-active-video"]');
+  const activeFeedWorkId = video => {
+    const id = activeFeedCard(video)?.getAttribute('data-e2e-vid');
+    return id && /^\d{8,30}$/.test(id) ? id : null;
+  };
   const cardWorkId = video => {
-    const idOn = element => {
+    const activeId = activeFeedWorkId(video);
+    if (activeId) return activeId;
+    let playerFiber;
+    const cards = [];
+    for (let element = video; element && element !== document.body; element = element.parentElement) {
+      if (element !== video && element.querySelectorAll('video').length !== 1) break;
       for (const name of ['data-aweme-id', 'data-video-id', 'data-item-id']) {
         const id = element.getAttribute(name);
         if (id && /^\d{8,30}$/.test(id)) return id;
       }
-      return null;
-    };
-    const videoId = idOn(video);
-    if (videoId) return videoId;
-    // The recommendation player can receive the work as component props
-    // without rendering a permalink or a data attribute.
-    let playerFiber;
-    for (let element = video; element && element !== document.body;
-         element = element.parentElement) {
-      if (element.querySelectorAll('video').length > 1) break;
       const key = Object.getOwnPropertyNames(element)
           .find(name => name.startsWith('__reactFiber$'));
-      if (key) {
-        playerFiber = element[key];
-        break;
-      }
+      if (!playerFiber && key) playerFiber = element[key];
+      if (element !== video) cards.push(element);
     }
+    // Some recommendation cards expose the work only as player props.
     for (let fiber = playerFiber, depth = 0;
          fiber && depth < 24; fiber = fiber.return, ++depth) {
       const node = fiber.stateNode;
@@ -81,41 +85,41 @@
       if (ids.size === 1) return ids.values().next().value;
       if (ids.size > 1) break;
     }
-    for (let card = video.parentElement; card && card !== document.body;
-         card = card.parentElement) {
-      if (card.querySelectorAll('video').length !== 1) break;
-      const cardId = idOn(card);
-      if (cardId) return cardId;
+    for (const card of cards) {
       const ids = new Set();
       for (const link of card.querySelectorAll('a[href]')) {
-        const url = new URL(link.href, location.href);
-        if (url.origin !== location.origin) continue;
-        const match = /^\/video\/(\d{8,30})\/?$/.exec(url.pathname);
-        if (match) ids.add(match[1]);
-        if (/^\/jingxuan\/?$/.test(url.pathname)) {
-          const modalIds = url.searchParams.getAll('modal_id');
-          if (modalIds.length === 1 && /^\d{8,30}$/.test(modalIds[0])) {
-            ids.add(modalIds[0]);
-          }
-        }
+        try {
+          const url = new URL(link.href, location.href);
+          if (url.origin !== douyinOrigin) continue;
+          const id = douyinId(url);
+          if (id) ids.add(id);
+        } catch (_) {}
       }
       if (ids.size) return ids.size === 1 ? ids.values().next().value : null;
     }
     return null;
   };
-  const visibleVideo = (playingOnly = true) => {
+  const visibleVideo = (playingOnly = true, preferDouyinWork = false) => {
     let video;
-    let visibleArea = 0;
+    let bestScore = 0;
+    let bestWorkPriority = 0;
     const fullscreen = document.fullscreenElement;
     for (const candidate of document.querySelectorAll('video')) {
       if (fullscreen && !fullscreen.contains(candidate)) continue;
-      if (playingOnly ? candidate.readyState < 2 || candidate.paused || candidate.ended
-                      : !candidate.videoWidth) continue;
+      const playing = candidate.readyState >= 2 && !candidate.paused && !candidate.ended;
+      if (playingOnly ? !playing : !candidate.videoWidth) continue;
       const rect = candidate.getBoundingClientRect();
-      const area = Math.max(0, Math.min(rect.right, innerWidth) - Math.max(0, rect.left)) *
-          Math.max(0, Math.min(rect.bottom, innerHeight) - Math.max(0, rect.top));
-      if (area > visibleArea) {
-        visibleArea = area;
+      const width = Math.min(rect.right, innerWidth) - Math.max(0, rect.left);
+      const height = Math.min(rect.bottom, innerHeight) - Math.max(0, rect.top);
+      if (width <= 0 || height <= 0) continue;
+      if (preferDouyinWork && (width < 120 || height < 100 ||
+          getComputedStyle(candidate).visibility !== 'visible')) continue;
+      const score = width * height * (preferDouyinWork && playing ? 3 : 1);
+      const workPriority = preferDouyinWork
+          ? (activeFeedWorkId(candidate) ? 2 : Number(Boolean(cardWorkId(candidate)))) : 0;
+      if (workPriority > bestWorkPriority || (workPriority === bestWorkPriority && score > bestScore)) {
+        bestWorkPriority = workPriority;
+        bestScore = score;
         video = candidate;
       }
     }
@@ -266,17 +270,20 @@
   let currentVideo;
   let currentToolbar;
   let currentActions;
+  let currentDouyinFeed;
   let castPanelVideo;
   let castingVideo;
   let castingDevice;
   let detach = () => {};
   const attach = () => {
     const actionsEnabled = !videoInfoOnly && !isLivePage();
+    const douyinFeed = douyin && actionsEnabled && !douyinId(new URL(location.href));
     const fullscreen = document.fullscreenElement;
     const available = video => video?.isConnected && (!fullscreen || fullscreen.contains(video));
-    let video = actionsEnabled && available(castPanelVideo) ? castPanelVideo : visibleVideo();
+    let video = douyinFeed ? visibleVideo(false, true)
+        : actionsEnabled && available(castPanelVideo) ? castPanelVideo : visibleVideo();
     if (!video && actionsEnabled && available(castingVideo)) video = castingVideo;
-    if (!video && bilibili && hasWork()) {
+    if (!video && hasBilibiliWork()) {
       const container = document.querySelector('#bilibili-player, .bpx-player-container');
       const candidate = container?.querySelector('video, bwp-video');
       if (available(candidate)) video = candidate;
@@ -284,12 +291,14 @@
     video ||= visibleVideo(false);
     const player = video?.parentElement;
     if (player === currentPlayer && video === currentVideo &&
-        actionsEnabled === currentActions && (!video || currentToolbar?.isConnected)) return;
+        actionsEnabled === currentActions && douyinFeed === currentDouyinFeed &&
+        (!video || currentToolbar?.isConnected)) return;
     detach();
     detach = () => {};
     currentPlayer = player;
     currentVideo = video;
     currentActions = actionsEnabled;
+    currentDouyinFeed = douyinFeed;
     if (!video) return;
     const svgNamespace = 'http://www.w3.org/2000/svg';
     const iconButton = (label, shape) => {
@@ -325,22 +334,35 @@
       svg.append(contrast, path);
       icon.attachShadow({mode: 'open'}).append(svg);
       control.append(icon);
-      return [control, icon];
+      return control;
     };
     const toolbar = currentToolbar = document.createElement('div');
     toolbar.dataset.clearDownloadButton = '';
     toolbar.style.cssText = 'position:fixed;top:0;left:0;z-index:2147483647;' +
         'display:flex;gap:6px;width:max-content;align-items:center;pointer-events:none';
-    const [button, icon] = iconButton('\u4e0b\u8f7d\u5f53\u524d\u89c6\u9891',
+    const button = iconButton('\u4e0b\u8f7d\u5f53\u524d\u89c6\u9891',
         'M8.6 2.1H6.7Q2 2.1 2 6.8v10.3q0 4.7 4.7 4.7h10.6Q22 21.8 22 17.1V6.8q0-4.7-4.7-4.7h-1.9' +
         'M12 6.9V16m-3.75-3.65L12 16l3.75-3.65');
 
-    const [cast] = iconButton('\u6295\u5c4f',
+    const cast = iconButton('\u6295\u5c4f',
         'M4.25 2.75h15.5A2.25 2.25 0 0 1 22 5v11a2.25 2.25 0 0 1-2.25 2.25h-15.5A2.25 2.25 0 0 1 2 16V5a2.25 2.25 0 0 1 2.25-2.25z' +
         'M7.5 21.5h9M5.75 8.5h5.35M8.4 8.5v5.05M12.95 8.5l2.65 5.05 2.65-5.05');
     const infoLabel = '\u89c6\u9891\u4fe1\u606f';
-    const [info] = iconButton(infoLabel, 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 8v4.5m0 3.5v.1');
+    const info = iconButton(infoLabel, 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 8v4.5m0 3.5v.1');
     button.style.pointerEvents = cast.style.pointerEvents = info.style.pointerEvents = 'auto';
+    const downloadStatus = document.createElement('div');
+    downloadStatus.setAttribute('role', 'status');
+    downloadStatus.style.cssText = 'position:absolute;top:calc(100% + 8px);left:50%;' +
+        'transform:translateX(-50%);width:max-content;max-width:min(250px,var(--video-panel-width,250px));' +
+        'box-sizing:border-box;padding:8px 12px;border-radius:10px;pointer-events:none;' +
+        'background:#202124ec;color:white;font:13px/1.45 system-ui;writing-mode:horizontal-tb';
+    downloadStatus.hidden = true;
+    let messageTimer;
+    const clearMessage = () => {
+      clearTimeout(messageTimer);
+      downloadStatus.hidden = true;
+      downloadStatus.textContent = '';
+    };
     cast.setAttribute('aria-expanded', 'false');
     cast.setAttribute('aria-haspopup', 'dialog');
     const panel = document.createElement('div');
@@ -383,7 +405,7 @@
     actions.append(retry, remote);
     if (windows) actions.append(windows);
     panel.append(heading, status, devices, actions);
-    if (actionsEnabled) toolbar.append(button, cast, panel);
+    if (actionsEnabled) toolbar.append(button, cast, panel, downloadStatus);
 
     info.setAttribute('aria-expanded', 'false');
     info.setAttribute('aria-haspopup', 'dialog');
@@ -458,6 +480,7 @@
     info.addEventListener('click', event => {
       if (!event.isTrusted || !video.isConnected) return;
       event.stopPropagation();
+      clearMessage();
       if (infoOpen) {
         closeInfo();
         return;
@@ -544,6 +567,7 @@
     cast.addEventListener('click', event => {
       if (!event.isTrusted || !video.isConnected) return;
       event.stopPropagation();
+      clearMessage();
       if (panelOpen) {
         closePanel();
         return;
@@ -606,10 +630,8 @@
             deviceSelected = true;
             clearTimeout(discoveryTimer);
             const workId = douyin && !video.mediaKeys
-                ? (/^\/video\/(\d{8,30})\/?$/.exec(location.pathname)?.[1] ||
-                   (hasWork() ? new URLSearchParams(location.search).get('modal_id') : cardWorkId(video)))
-                : null;
-            const chooseQuality = Boolean(workId || (bilibili && hasWork() && !video.mediaKeys));
+                ? douyinId(new URL(location.href)) ?? cardWorkId(video) : null;
+            const chooseQuality = Boolean(workId || (hasBilibiliWork() && !video.mediaKeys));
             const youtube = youtubeWatch() && !video.mediaKeys;
             const url = chooseQuality || youtube ? null : castTarget();
             const direct = url && !/\.mpd$/i.test(new URL(url).pathname);
@@ -663,17 +685,13 @@
     });
     document.addEventListener('pointerdown', dismissOutside, true);
     document.addEventListener('keydown', dismissOnEscape, true);
-    let messageTimer;
     const showMessage = message => {
-      button.textContent = message;
-      button.style.backgroundColor = '#202124b3';
+      if (panelOpen) closePanel();
+      if (infoOpen) closeInfo();
       clearTimeout(messageTimer);
-      messageTimer = setTimeout(() => {
-        button.replaceChildren(icon);
-        button.style.backgroundColor = 'transparent';
-        updatePosition();
-      }, 2500);
-      updatePosition();
+      downloadStatus.hidden = false;
+      downloadStatus.textContent = message;
+      messageTimer = setTimeout(clearMessage, 2500);
     };
     button.addEventListener('click', event => {
       if (!event.isTrusted || !video.isConnected) return;
@@ -682,15 +700,19 @@
         download('/.clear-download/youtube-video');
         return;
       }
-      if (douyin || (bilibili && hasWork())) {
-        const id = douyin && !hasWork()
-            ? cardWorkId(visibleVideo() ?? video)
-            : null;
-        if (!id && !hasWork()) {
+      if (douyin) {
+        const pageId = douyinId(new URL(location.href));
+        const workId = pageId ?? cardWorkId(video);
+        if (workId) {
+          clearMessage();
+          download(pageId ? '/.clear-download/video' : '/.clear-download/video?id=' + workId);
+        } else {
           showMessage('\u8bf7\u4ece\u5206\u4eab\u83dc\u5355\u590d\u5236\u4f5c\u54c1\u94fe\u63a5');
-          return;
         }
-        download(id ? '/.clear-download/video?id=' + id : '/.clear-download/video');
+        return;
+      }
+      if (hasBilibiliWork()) {
+        download('/.clear-download/video');
         return;
       }
       const source = video.currentSrc || video.src;
@@ -717,8 +739,7 @@
       download('/.clear-download/direct-video?url=' + encodeURIComponent(url.href));
     });
 
-    const updatePosition = () => {
-      const bounds = video.getBoundingClientRect();
+    const placeToolbar = bounds => {
       const visibleTop = Math.max(bounds.top, 0);
       const visibleBottom = Math.min(bounds.bottom, innerHeight);
       const visibleLeft = Math.max(bounds.left, 0);
@@ -733,13 +754,51 @@
       toolbar.style.top = top + 'px';
       metrics.refresh();
     };
+    let controlsTimer;
+    let positionFrame;
+    let previousBounds;
+    let stableAt;
+    let positionDirty = true;
+    const stopFollowingPosition = () => {
+      if (positionFrame != null) cancelAnimationFrame(positionFrame);
+      positionFrame = undefined;
+      previousBounds = undefined;
+    };
+    const followFeedPosition = now => {
+      // The feed slides with CSS transforms, which do not trigger a resize or scroll event.
+      const bounds = (activeFeedCard(video) ?? video).getBoundingClientRect();
+      if (!previousBounds || ['top', 'bottom', 'left', 'right'].some(
+          side => Math.abs(bounds[side] - previousBounds[side]) >= 0.5)) {
+        previousBounds = bounds;
+        stableAt = now + 100;
+        positionDirty = true;
+        toolbar.style.visibility = 'hidden';
+      }
+      if (positionDirty && now >= stableAt) {
+        placeToolbar(bounds);
+        positionDirty = false;
+      }
+      positionFrame = controlsTimer != null || panelOpen || infoOpen
+          ? requestAnimationFrame(followFeedPosition) : undefined;
+    };
+    const updatePosition = () => {
+      if (douyinFeed && !document.fullscreenElement) {
+        positionDirty = true;
+        if (positionFrame == null) {
+          toolbar.style.visibility = 'hidden';
+          positionFrame = requestAnimationFrame(followFeedPosition);
+        }
+      } else {
+        stopFollowingPosition();
+        placeToolbar(video.getBoundingClientRect());
+      }
+    };
     const mountToolbar = () => {
       const fullscreen = document.fullscreenElement;
       const overlay = fullscreen !== video && fullscreen?.contains(video) ? fullscreen : document.body;
       if (toolbar.parentElement !== overlay) overlay.append(toolbar);
       updatePosition();
     };
-    let controlsTimer;
     const activityEvents = ['pointermove', 'pointerdown', 'keydown', 'wheel'];
     const showControls = () => {
       clearTimeout(controlsTimer);
@@ -747,10 +806,12 @@
       cast.style.visibility = '';
       info.style.visibility = '';
       controlsTimer = setTimeout(() => {
+        controlsTimer = undefined;
         button.style.visibility = 'hidden';
         cast.style.visibility = 'hidden';
         if (!infoOpen) info.style.visibility = 'hidden';
       }, 2500);
+      if (douyinFeed && positionFrame == null) updatePosition();
     };
     for (const type of activityEvents) {
       document.addEventListener(type, showControls, true);
@@ -758,12 +819,17 @@
     const resize = new ResizeObserver(updatePosition);
     resize.observe(player);
     resize.observe(video);
+    if (douyinFeed) {
+      const card = activeFeedCard(video);
+      if (card) resize.observe(card);
+    }
     window.addEventListener('scroll', updatePosition, true);
     window.addEventListener('resize', updatePosition);
     document.addEventListener('fullscreenchange', mountToolbar);
     detach = () => {
-      clearTimeout(messageTimer);
+      clearMessage();
       clearTimeout(controlsTimer);
+      stopFollowingPosition();
       metrics.stop();
       for (const type of activityEvents) {
         document.removeEventListener(type, showControls, true);
@@ -785,7 +851,9 @@
   window.__clearDownloadPlayer = attach;
   attach();
   const observer = new MutationObserver(attach);
-  observer.observe(document.documentElement, {childList:true, subtree:true});
+  observer.observe(document.documentElement, douyin
+      ? {childList:true, subtree:true, attributeFilter:['data-e2e', 'data-e2e-vid']}
+      : {childList:true, subtree:true});
   document.addEventListener('loadedmetadata', attach, true);
   document.addEventListener('loadeddata', attach, true);
   document.addEventListener('playing', attach, true);
