@@ -144,6 +144,8 @@ bool IsLocalVideoFile(const std::wstring& path) {
 
 constexpr wchar_t kBrowserSettingsKey[] = L"Software\\ClearDownload\\Browser";
 constexpr wchar_t kDevToolsDockValue[] = L"DevToolsDock";
+constexpr char kHttpsOnly[] = "https_only_mode_enabled";
+constexpr char kHttpsBalanced[] = "https_first_balanced_mode_enabled";
 
 class CacheClearedCallback final : public CefCompletionCallback {
  public:
@@ -1705,8 +1707,8 @@ bool FlutterWindow::CreateBrowserTab(int32_t id, std::string url) {
         if (failed && error_code == ERR_BLOCKED_BY_CLIENT &&
             tab->second.failed_url.starts_with("http://")) {
           const auto context = source->GetHost()->GetRequestContext();
-          const auto https_only = context ? context->GetPreference("https_only_mode_enabled") : nullptr;
-          const auto balanced = context ? context->GetPreference("https_first_balanced_mode_enabled") : nullptr;
+          const auto https_only = context ? context->GetPreference(kHttpsOnly) : nullptr;
+          const auto balanced = context ? context->GetPreference(kHttpsBalanced) : nullptr;
           tab->second.https_upgrade_failed =
               (https_only && https_only->GetBool()) || (balanced && balanced->GetBool());
         }
@@ -2656,7 +2658,6 @@ void FlutterWindow::ConfigureBrowserTabs() {
     if (method == "privacyPreferences" || method == "setPrivacyPreference" ||
         method == "setCookieException" || method == "removeCookieException") {
       constexpr char kCookieMode[] = "profile.cookie_controls_mode";
-      constexpr char kHttpsOnly[] = "https_only_mode_enabled";
       constexpr char kCookieExceptions[] = "profile.content_settings.exceptions.cookies";
       auto context = GetBrowserContext();
       if (!context) {
@@ -2674,6 +2675,7 @@ void FlutterWindow::ConfigureBrowserTabs() {
         EncodableMap state;
         auto cookie_mode = context->GetPreference(kCookieMode);
         auto https_only = context->GetPreference(kHttpsOnly);
+        auto https_balanced = context->GetPreference(kHttpsBalanced);
         if (cookie_mode && cookie_mode->GetType() == VTYPE_INT) {
           state.emplace(EncodableValue("blockThirdParty"), EncodableValue(cookie_mode->GetInt() == 1));
           state.emplace(EncodableValue("cookieWritable"), EncodableValue(context->CanSetPreference(kCookieMode)));
@@ -2681,6 +2683,10 @@ void FlutterWindow::ConfigureBrowserTabs() {
         if (https_only && https_only->GetType() == VTYPE_BOOL) {
           state.emplace(EncodableValue("httpsOnly"), EncodableValue(https_only->GetBool()));
           state.emplace(EncodableValue("httpsWritable"), EncodableValue(context->CanSetPreference(kHttpsOnly)));
+        }
+        if (https_balanced && https_balanced->GetType() == VTYPE_BOOL) {
+          state.emplace(EncodableValue("httpsBalanced"), EncodableValue(https_balanced->GetBool()));
+          state.emplace(EncodableValue("httpsBalancedWritable"), EncodableValue(context->CanSetPreference(kHttpsBalanced)));
         }
         if (exceptions) {
           CefDictionaryValue::KeyList keys;
@@ -2712,6 +2718,9 @@ void FlutterWindow::ConfigureBrowserTabs() {
             value->SetInt(*enabled ? 1 : 0);
           } else if (*key == "httpsOnly") {
             preference = kHttpsOnly;
+            value->SetBool(*enabled);
+          } else if (*key == "httpsBalanced") {
+            preference = kHttpsBalanced;
             value->SetBool(*enabled);
           }
         }

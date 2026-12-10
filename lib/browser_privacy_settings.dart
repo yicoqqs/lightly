@@ -89,6 +89,11 @@ class _BrowserPrivacySettingsDialogState
     final writable = widget.cookies ? 'cookieWritable' : 'httpsWritable';
     final enabled = _settings?[key] as bool?;
     final canEdit = !_working && _settings?[writable] == true;
+    final balanced = widget.cookies
+        ? null
+        : _settings?['httpsBalanced'] as bool?;
+    final canEditBalanced =
+        !_working && _settings?['httpsBalancedWritable'] == true;
     final canEditExceptions =
         !_working && _settings?['exceptionsWritable'] == true;
     final exceptions =
@@ -104,7 +109,7 @@ class _BrowserPrivacySettingsDialogState
           mainAxisSize: MainAxisSize.min,
           children: [
             if (_settings == null || _working) const LinearProgressIndicator(),
-            if (_settings != null && enabled == null)
+            if (_settings != null && enabled == null && balanced == null)
               const Text('当前浏览器内核未提供这项设置。'),
             if (enabled != null)
               SwitchListTile(
@@ -119,6 +124,19 @@ class _BrowserPrivacySettingsDialogState
                 onChanged: canEdit
                     ? (value) => _save('setPrivacyPreference', {
                         'key': key,
+                        'enabled': value,
+                      })
+                    : null,
+              ),
+            if (balanced != null)
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('HTTPS 优先（平衡模式）'),
+                subtitle: const Text('使用内核的平衡模式优先尝试 HTTPS'),
+                value: balanced,
+                onChanged: canEditBalanced
+                    ? (value) => _save('setPrivacyPreference', {
+                        'key': 'httpsBalanced',
                         'enabled': value,
                       })
                     : null,
