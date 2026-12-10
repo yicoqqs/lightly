@@ -107,6 +107,45 @@ void main() {
     expect(await session.transportState(), 'PAUSED_PLAYBACK');
   });
 
+  test('Douyin and Bilibili always relay web video to the TV', () async {
+    final tv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => tv.close(force: true));
+    final addresses = <String>[];
+    tv.listen((request) async {
+      final body = await utf8.decoder.bind(request).join();
+      final address = RegExp(r'<CurrentURI>([^<]+)').firstMatch(body)?.group(1);
+      if (address != null) addresses.add(address);
+      await request.response.close();
+    });
+    final device = parseDeviceDescription(
+      description,
+      'http://127.0.0.1:${tv.port}/description.xml',
+    )!;
+    final manager = CastManager.instance;
+    addTearDown(manager.stop);
+
+    for (final page in [
+      'https://www.douyin.com/?recommend=1',
+      'https://www.bilibili.com/',
+    ]) {
+      final session = await manager.start(
+        device: device,
+        media: 'https://video.example.test/movie.mp4',
+        page: page,
+        title: 'Web video',
+        webVideo: true,
+      );
+      expect(session.webMode, WebCastMode.original);
+      expect(session.canDirectCast, isFalse);
+      expect(Uri.parse(session.mediaUrl).host, '127.0.0.1');
+      await expectLater(session.setWebMode(WebCastMode.direct), throwsStateError);
+      await manager.stop(expected: session);
+    }
+
+    expect(addresses, hasLength(2));
+    expect(addresses.map((url) => Uri.parse(url).host), everyElement('127.0.0.1'));
+  });
+
   test('parses a MediaRenderer description', () {
     final device = parseDeviceDescription(
       description,

@@ -90,6 +90,13 @@ class DownloadApp extends StatefulWidget {
 
 class _DownloadAppState extends State<DownloadApp> {
   final _downloadsKey = GlobalKey<_DownloadHomeState>();
+  final _downloadTaskCount = ValueNotifier<int>(0);
+
+  @override
+  void dispose() {
+    _downloadTaskCount.dispose();
+    super.dispose();
+  }
 
   ThemeData _theme() {
     const brandRed = Color(0xffb92330);
@@ -198,7 +205,11 @@ class _DownloadAppState extends State<DownloadApp> {
             downloadEngine: () => _downloadsKey.currentState?.engine,
             downloads: widget.browserOnly
                 ? null
-                : DownloadHome(key: _downloadsKey),
+                : DownloadHome(
+                    key: _downloadsKey,
+                    downloadTaskCount: _downloadTaskCount,
+                  ),
+            downloadTaskCount: _downloadTaskCount,
             onWindowClose: () async {
               await _downloadsKey.currentState?.persistHistory();
             },
@@ -409,10 +420,12 @@ class DownloadHome extends StatefulWidget {
     this.downloadEngine,
     this.historyStore,
     this.settingsStore,
+    this.downloadTaskCount,
   });
   final DownloadEngine? downloadEngine;
   final TaskHistoryStore? historyStore;
   final DownloadSettingsStore? settingsStore;
+  final ValueNotifier<int>? downloadTaskCount;
   @override
   State<DownloadHome> createState() => _DownloadHomeState();
 }
@@ -2071,15 +2084,12 @@ class _DownloadHomeState extends State<DownloadHome> {
       (_) => DouyinVideoDialog(link: link),
       browser: browser,
     );
-    if (video == null || !await _openConfirmedDownload(browser)) return;
+    if (video == null || !mounted) return;
     final download = DownloadTask(video.url.toString(), '抖音视频')
       ..filename = video.title
       ..downloadDirectory = directory
       ..connections = connections;
-    setState(() {
-      tasks.add(download);
-      selected = 0;
-    });
+    setState(() => tasks.add(download));
     persistHistory();
     await submit(download);
   }
@@ -2099,7 +2109,7 @@ class _DownloadHomeState extends State<DownloadHome> {
       ),
       browser: browser,
     );
-    if (selection == null || !await _openConfirmedDownload(browser)) return;
+    if (selection == null || !mounted) return;
     final download = DownloadTask(selection.url.toString(), 'B 站视频')
       ..filename = selection.title
       ..bilibiliAudio = selection.audioUrl?.toString()
@@ -2107,10 +2117,7 @@ class _DownloadHomeState extends State<DownloadHome> {
           selection.audioBackups.map((url) => url.toString()).toList()
       ..downloadDirectory = directory
       ..connections = connections;
-    setState(() {
-      tasks.add(download);
-      selected = 0;
-    });
+    setState(() => tasks.add(download));
     persistHistory();
     await submit(download);
   }
@@ -2124,16 +2131,13 @@ class _DownloadHomeState extends State<DownloadHome> {
       (_) => YoutubeVideoDialog(url: url),
       browser: browser,
     );
-    if (selection == null || !await _openConfirmedDownload(browser)) return;
+    if (selection == null || !mounted) return;
     final task = DownloadTask(url.toString(), 'YouTube 视频')
       ..filename = selection.filename
       ..youtubeHeight = selection.height
       ..hlsPage = url.toString()
       ..downloadDirectory = directory ?? settings.directory;
-    setState(() {
-      tasks.add(task);
-      selected = 0;
-    });
+    setState(() => tasks.add(task));
     unawaited(_runStreamVideo(task));
   }
 
@@ -2156,7 +2160,7 @@ class _DownloadHomeState extends State<DownloadHome> {
       browser: browser,
       barrierDismissible: false,
     );
-    if (selection == null || !await _openConfirmedDownload(browser)) return;
+    if (selection == null || !mounted) return;
     enqueueStreamVideo(
       selection,
       dash: dash,
@@ -2177,10 +2181,7 @@ class _DownloadHomeState extends State<DownloadHome> {
           ..hlsPage = selection.page.toString()
           ..downloadDirectory = directory ?? settings.directory
           ..connections = dash ? null : connections ?? settings.connections;
-    setState(() {
-      tasks.add(task);
-      selected = 0;
-    });
+    setState(() => tasks.add(task));
     unawaited(_runStreamVideo(task));
   }
 
@@ -2771,7 +2772,6 @@ class _DownloadHomeState extends State<DownloadHome> {
           continue;
         }
         if (path.endsWith('.mpd')) {
-          if (!await _openConfirmedDownload(browser)) return;
           enqueueStreamVideo(
             (
               playlist: source,
@@ -2810,13 +2810,7 @@ class _DownloadHomeState extends State<DownloadHome> {
       }
       final share = CloudShare.parse(task.source);
       if (share != null && share.platform == CloudPlatform.xunlei) {
-        await showXunleiShare(
-          context,
-          share,
-          present: browser == null
-              ? null
-              : (builder) => _showDownloadDialog<bool>(builder, browser: browser),
-        );
+        await openXunleiShare(context, share);
         continue;
       }
       if (share != null && share.platform.hasNativeSharePreview) {
@@ -2885,11 +2879,7 @@ class _DownloadHomeState extends State<DownloadHome> {
         if (!mounted) return;
         if (task.magnetSelection == null) continue;
       }
-      if (!await _openConfirmedDownload(browser)) return;
-      setState(() {
-        tasks.add(task);
-        selected = 0;
-      });
+      setState(() => tasks.add(task));
       persistHistory();
       await submit(task);
     }
@@ -3895,6 +3885,15 @@ class _DownloadHomeState extends State<DownloadHome> {
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
+      if (widget.downloadTaskCount case final counter?) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || widget.downloadTaskCount != counter) return;
+          counter.value = tasks.where((task) => switch (task.state) {
+            '正在提交' || 'waiting' || 'active' || 'paused' || '连接中断' => true,
+            _ => false,
+          }).length;
+        });
+      }
       final wide = constraints.maxWidth >= 760;
       final theme = Theme.of(context);
       final colors = theme.colorScheme;

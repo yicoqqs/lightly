@@ -590,7 +590,15 @@ Uri? _webMediaUri(String media) {
       : null;
 }
 
-String? _directMediaUrl(String media) {
+String? _directMediaUrl(String media, String page) {
+  final pageHost = Uri.tryParse(page)?.host.toLowerCase() ?? '';
+  const relayOnlySites = ['bilibili.com', 'douyin.com', 'iesdouyin.com'];
+  // These sources can require the browser headers supplied by the relay.
+  if (relayOnlySites.any(
+    (site) => pageHost == site || pageHost.endsWith('.$site'),
+  )) {
+    return null;
+  }
   final uri = _webMediaUri(media);
   if (uri == null ||
       uri.host == 'localhost' ||
@@ -606,6 +614,7 @@ class CastSession extends ChangeNotifier {
     this._controller,
     this._server, {
     required String media,
+    required String page,
     required String title,
     required Duration? position,
     required bool webVideo,
@@ -618,7 +627,7 @@ class CastSession extends ChangeNotifier {
        _title = title,
        _lastPosition = position,
        _webMode = webVideo ? WebCastMode.original : null,
-       _directUrl = webVideo ? _directMediaUrl(media) : null,
+       _directUrl = webVideo ? _directMediaUrl(media, page) : null,
        _disposeMedia = disposeMedia,
        _resumePosition = resumePosition,
        _savePosition = savePosition {
@@ -1089,6 +1098,7 @@ class CastManager {
       controller,
       server,
       media: media,
+      page: page,
       title: title,
       position: position,
       disposeMedia: disposeMedia,

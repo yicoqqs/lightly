@@ -20,6 +20,11 @@ const _douyin = 'https://www.douyin.com/video/7712774295797107995';
 const _douyinMedia = 'https://v3-web.douyinvod.com/selected.mp4';
 const _bilibili = 'https://www.bilibili.com/video/BV1xx411c7mD';
 
+Finder _downloadBadge() => find.descendant(
+  of: find.byTooltip('打开下载标签页'),
+  matching: find.byType(Badge),
+);
+
 class _BrowserEngine extends FakeDownloadEngine {
   @override
   Future<({String cookie, String nickname})?> bilibiliSession() async => null;
@@ -56,9 +61,11 @@ _openBrowser(
     ..save(DownloadSettings(directory: directory.path, connections: 8));
   final history = TaskHistoryStore.memory();
   final engine = _BrowserEngine();
+  final downloadTaskCount = ValueNotifier<int>(0);
   final downloadsKey = GlobalKey<State<DownloadHome>>();
   final pending = <Map<String, Object>>[];
   addTearDown(() => directory.deleteSync(recursive: true));
+  addTearDown(downloadTaskCount.dispose);
   addTearDown(() => messenger.setMockMethodCallHandler(_browser, null));
   messenger.setMockMethodCallHandler(_browser, (call) async {
     if (call.method == 'captureBookmarkBackground') return background;
@@ -73,11 +80,13 @@ _openBrowser(
     MaterialApp(
       home: BrowserHome(
         bookmarksFile: File('${directory.path}/bookmarks.json'),
+        downloadTaskCount: downloadTaskCount,
         downloads: DownloadHome(
           key: downloadsKey,
           downloadEngine: engine,
           historyStore: history,
           settingsStore: settings,
+          downloadTaskCount: downloadTaskCount,
         ),
         onBrowserDownload: (url, name, flow) async {
           final dynamic downloads = downloadsKey.currentState!;
@@ -162,7 +171,9 @@ void main() {
     await tester.tap(find.text('下载视频'));
     await tester.pumpAndSettle();
     expect(resolved, [_douyin, _douyin]);
-    expect(find.byType(DownloadHome), findsOneWidget);
+    expect(find.byType(DownloadHome), findsNothing);
+    expect(browser.address.text, _page);
+    expect(find.descendant(of: _downloadBadge(), matching: find.text('1')), findsOneWidget);
     expect(browser.engine.submittedUrl, _douyinMedia);
   }, skip: !Platform.isWindows);
 
@@ -197,7 +208,7 @@ void main() {
       expect(browser.history.load(), isEmpty);
     }, skip: !Platform.isWindows);
     if (name.isNotEmpty) {
-      testWidgets('$title opens Downloads after confirmation', (tester) async {
+      testWidgets('$title queues the download without leaving the web tab', (tester) async {
         final browser = await _openBrowser(tester);
         await browser.request(url, name);
         const filename = '已选择的清晰度.mp4';
@@ -222,7 +233,8 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 350));
         await tester.pump();
-        expect(find.byType(DownloadHome), findsOneWidget);
+        expect(find.byType(DownloadHome), findsNothing);
+        expect(browser.address.text, _page);
         expect(browser.history.load().single['source'], url);
         expect(browser.history.load().single['filename'], filename);
       }, skip: !Platform.isWindows);
@@ -250,7 +262,7 @@ void main() {
     expect(browser.address.text, _bilibili);
   }, skip: !Platform.isWindows);
 
-  testWidgets('Confirmed Bilibili selection opens Downloads once', (
+  testWidgets('Confirmed Bilibili selection updates the download badge', (
     tester,
   ) async {
     final browser = await _openBrowser(tester);
@@ -265,11 +277,13 @@ void main() {
       title: '选中的 B 站作品',
     ));
     await tester.pumpAndSettle();
-    expect(find.byType(DownloadHome), findsOneWidget);
+    expect(find.byType(DownloadHome), findsNothing);
+    expect(browser.address.text, _page);
+    expect(find.descendant(of: _downloadBadge(), matching: find.text('1')), findsOneWidget);
     expect(browser.engine.submittedHttpUrls, [media.toString()]);
   }, skip: !Platform.isWindows);
 
-  testWidgets('Direct web download opens Downloads only after confirmation', (
+  testWidgets('Direct web download updates the badge and keeps the web tab', (
     tester,
   ) async {
     final browser = await _openBrowser(tester);
@@ -286,7 +300,19 @@ void main() {
     await browser.request(url, 'clip.mp4');
     await tester.tap(find.text('立即下载'));
     await tester.pumpAndSettle();
-    expect(find.byType(DownloadHome), findsOneWidget);
+    expect(find.byType(DownloadHome), findsNothing);
+    expect(browser.address.text, _page);
+    expect(find.descendant(of: _downloadBadge(), matching: find.text('1')), findsOneWidget);
     expect(browser.engine.submittedHttpUrls, [url]);
+
+    browser.engine.currentStatus = 'complete';
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(_downloadBadge(), findsNothing);
+    expect(browser.address.text, _page);
+
+    await tester.tap(find.byTooltip('打开下载标签页'));
+    await tester.pumpAndSettle();
+    expect(find.byType(DownloadHome), findsOneWidget);
   }, skip: !Platform.isWindows);
 }

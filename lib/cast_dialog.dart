@@ -477,29 +477,30 @@ class _CastRemotePageState extends State<CastRemotePage> {
                   const SizedBox(height: 8),
                   _videoFormat(session, theme.textTheme.bodySmall),
                   if (session.webMode case final mode?) ...[
-                    const SizedBox(height: 16),
-                    Center(
-                      child: SegmentedButton<WebCastMode>(
-                        segments: [
-                          const ButtonSegment(
-                            value: WebCastMode.original,
-                            label: Text('原画'),
-                          ),
-                          ButtonSegment(
-                            value: WebCastMode.direct,
-                            enabled: session.canDirectCast,
-                            label: const Text('直连'),
-                          ),
-                        ],
-                        selected: {mode},
-                        onSelectionChanged: busy
-                            ? null
-                            : (selected) => _run(
-                                () => session.setWebMode(selected.single),
-                                error: '电视未能切换投屏模式，请重试',
-                              ),
+                    if (session.canDirectCast) ...[
+                      const SizedBox(height: 16),
+                      Center(
+                        child: SegmentedButton<WebCastMode>(
+                          segments: const [
+                            ButtonSegment(
+                              value: WebCastMode.original,
+                              label: Text('原画'),
+                            ),
+                            ButtonSegment(
+                              value: WebCastMode.direct,
+                              label: Text('直连'),
+                            ),
+                          ],
+                          selected: {mode},
+                          onSelectionChanged: busy
+                              ? null
+                              : (selected) => _run(
+                                  () => session.setWebMode(selected.single),
+                                  error: '电视未能切换投屏模式，请重试',
+                                ),
+                        ),
                       ),
-                    ),
+                    ],
                     const SizedBox(height: 8),
                     Text(
                       switch (mode) {

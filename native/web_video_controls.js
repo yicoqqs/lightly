@@ -280,8 +280,9 @@
     const douyinFeed = douyin && actionsEnabled && !douyinId(new URL(location.href));
     const fullscreen = document.fullscreenElement;
     const available = video => video?.isConnected && (!fullscreen || fullscreen.contains(video));
-    let video = douyinFeed ? visibleVideo(false, true)
-        : actionsEnabled && available(castPanelVideo) ? castPanelVideo : visibleVideo();
+    // Keep an open cast search attached to its player when feed previews change.
+    let video = actionsEnabled && available(castPanelVideo) ? castPanelVideo
+        : douyinFeed ? visibleVideo(false, true) : visibleVideo();
     if (!video && actionsEnabled && available(castingVideo)) video = castingVideo;
     if (!video && hasBilibiliWork()) {
       const container = document.querySelector('#bilibili-player, .bpx-player-container');

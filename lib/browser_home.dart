@@ -5,7 +5,7 @@ import 'dart:math' show Random;
 import 'dart:typed_data' show BytesBuilder, Endian;
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show listEquals, setEquals;
+import 'package:flutter/foundation.dart' show ValueListenable, listEquals, setEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
@@ -265,6 +265,7 @@ class BrowserHome extends StatefulWidget {
   const BrowserHome({
     super.key,
     required this.downloads,
+    this.downloadTaskCount,
     this.onBrowserDownload,
     this.onPlayRecordedDownload,
     this.onWindowClose,
@@ -306,6 +307,7 @@ class BrowserHome extends StatefulWidget {
   }
 
   final Widget? downloads;
+  final ValueListenable<int>? downloadTaskCount;
   final File? bookmarksFile;
   final Future<File?> Function(bool export)? chooseBookmarkHtmlFile;
   final Future<void> Function(String url, String name, BrowserDownloadFlow flow)?
@@ -8467,6 +8469,21 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   Widget _tool(BrowserCommand command, VoidCallback? action) =>
       BrowserActionButton(command: command, onPressed: action, compact: true);
 
+  Widget _downloadsButton(_DetachedBrowserWindow? window) {
+    void open() => _openDownloads(window: window);
+    final count = widget.downloadTaskCount;
+    if (count == null) return _tool(BrowserCommand.downloads, open);
+    return ValueListenableBuilder<int>(
+      valueListenable: count,
+      builder: (context, count, _) => BrowserActionButton(
+        command: BrowserCommand.downloads,
+        onPressed: open,
+        compact: true,
+        badgeCount: count,
+      ),
+    );
+  }
+
   Future<void> _runBrowserTool(
     String method, {
     Map<String, int> parameters = const {},
@@ -9052,10 +9069,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                 ),
               ),
               const SizedBox(width: 8),
-              _tool(
-                BrowserCommand.downloads,
-                () => _openDownloads(window: window),
-              ),
+              _downloadsButton(window),
               _quickTransferButton(),
               if (_showsVideoPlaybackRecords)
                 IconButton(

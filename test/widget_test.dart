@@ -160,7 +160,7 @@ void main() {
     await tester.pumpAndSettle();
   }, skip: !Platform.isWindows);
 
-  testWidgets('opens a pasted Xunlei share with its extraction code', (
+  testWidgets('opens a pasted Xunlei share with its extraction code directly', (
     tester,
   ) async {
     final engine = FakeDownloadEngine();
@@ -194,9 +194,7 @@ void main() {
     await tester.pump();
     await tester.tap(find.text('预览迅雷分享'));
     await tester.pumpAndSettle();
-    expect(calls, isEmpty);
-    await tester.tap(find.text('打开分享页'));
-    await tester.pumpAndSettle();
+    expect(find.text('打开分享页'), findsNothing);
     expect(calls.single.method, 'openXunleiShare');
     expect(calls.single.arguments, {'id': 'example_1', 'passcode': 'a1b2'});
     expect(engine.submittedHttpUrls, isEmpty);

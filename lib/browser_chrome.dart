@@ -92,25 +92,30 @@ class BrowserActionButton extends StatelessWidget {
     required this.onPressed,
     this.compact = false,
     this.selected,
+    this.badgeCount = 0,
   });
 
   final BrowserCommand command;
   final VoidCallback? onPressed;
   final bool compact;
   final bool? selected;
+  final int badgeCount;
 
   @override
-  Widget build(BuildContext context) => IconButton(
-    tooltip: command.label,
-    visualDensity: compact ? VisualDensity.compact : VisualDensity.standard,
-    color: BrowserChrome.ink,
-    isSelected: selected,
-    style: selected == true
-        ? IconButton.styleFrom(backgroundColor: const Color(0xffd4c6ef))
-        : null,
-    icon: Icon(command.icon, size: compact ? 18 : 24),
-    onPressed: onPressed,
-  );
+  Widget build(BuildContext context) {
+    final icon = Icon(command.icon, size: compact ? 18 : 24);
+    return IconButton(
+      tooltip: command.label,
+      visualDensity: compact ? VisualDensity.compact : VisualDensity.standard,
+      color: BrowserChrome.ink,
+      isSelected: selected,
+      style: selected == true
+          ? IconButton.styleFrom(backgroundColor: const Color(0xffd4c6ef))
+          : null,
+      icon: badgeCount > 0 ? Badge.count(count: badgeCount, child: icon) : icon,
+      onPressed: onPressed,
+    );
+  }
 }
 
 class BrowserMenuButton extends StatelessWidget {
