@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import 'bookmark_store.dart';
 import 'browser_list_search.dart';
+import 'native_dialog.dart';
 
 typedef VideoPlaybackRecord = ({
   String id,
@@ -138,7 +139,7 @@ class _VideoPlaybackRecordsDialogState extends State<VideoPlaybackRecordsDialog>
   }
 
   Future<void> _confirmClear(BuildContext context) async {
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showAppDialog<bool>(
       context: context,
       useRootNavigator: false,
       builder: (dialogContext) => AlertDialog(

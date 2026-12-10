@@ -36,6 +36,7 @@ import 'transfer_format.dart';
 import 'video_download_dialog.dart';
 import 'video_playlist.dart';
 import 'video_playback_records.dart';
+import 'native_dialog.dart';
 
 bool get _isDesktop => Platform.isWindows || _isUnixDesktop;
 bool get _isUnixDesktop => Platform.isLinux || Platform.isMacOS;
@@ -186,6 +187,9 @@ class _DownloadAppState extends State<DownloadApp> {
     title: '轻',
     debugShowCheckedModeBanner: false,
     theme: _theme(),
+    builder: Platform.isWindows
+        ? (_, child) => WindowsDialogHost(child: child!)
+        : null,
     home: _isDesktop
         ? BrowserHome(
             privateBrowser: widget.privateBrowser,
@@ -200,42 +204,8 @@ class _DownloadAppState extends State<DownloadApp> {
             },
             onPlayRecordedDownload: (record, context) async =>
                 await _downloadsKey.currentState?._playRecordedDownload(record, context) ?? false,
-            onDouyinDownload: (video) async {
-              await _downloadsKey.currentState?._addDouyinDownload(video);
-            },
-            onBrowserDownload: (url, name) async {
-              final downloads = _downloadsKey.currentState;
-              if (downloads == null) return;
-              if (name == youtubeDownloadAction) {
-                final video = youtubeVideoUrl(url);
-                if (video != null) await downloads.downloadYoutube(video);
-                return;
-              }
-              final dash = name.startsWith(dashDownloadPrefix);
-              if (dash || name.startsWith(hlsDownloadPrefix)) {
-                final prefix = dash ? dashDownloadPrefix : hlsDownloadPrefix;
-                final metadata = name.substring(prefix.length);
-                final separator = metadata.indexOf('\n');
-                await downloads.promptStreamVideo(
-                  Uri.parse(url),
-                  Uri.parse(
-                    separator < 0 ? metadata : metadata.substring(0, separator),
-                  ),
-                  separator < 0 ? '' : metadata.substring(separator + 1),
-                  dash: dash,
-                );
-                return;
-              }
-              if (BilibiliLink.parse(url) case final link? when name.isEmpty) {
-                await downloads.downloadBilibili(
-                  link,
-                  directory: downloads.settings.directory,
-                  connections: downloads.settings.connections,
-                  useBrowserSession: true,
-                );
-                return;
-              }
-              if (downloads.mounted) await downloads.newBrowserTask(url, name);
+            onBrowserDownload: (url, name, flow) async {
+              await _downloadsKey.currentState?.downloadFromBrowser(url, name, flow);
             },
           )
         : const DownloadHome(),
@@ -536,7 +506,7 @@ class _DownloadHomeState extends State<DownloadHome> {
     final historyForFile = completed ? _historyForCompletedVideo : null;
     final manager = CastManager.instance;
     var connecting = false;
-    final session = await showDialog<CastSession>(
+    final session = await showAppDialog<CastSession>(
       context: context,
       useRootNavigator: false,
       barrierDismissible: false,
@@ -642,7 +612,7 @@ class _DownloadHomeState extends State<DownloadHome> {
         'recentRequests': data['recentRequests'],
       });
       if (!mounted) return;
-      await showDialog<void>(
+      await showAppDialog<void>(
         context: context,
         useRootNavigator: false,
         builder: (dialogContext) => AlertDialog(
@@ -802,7 +772,7 @@ class _DownloadHomeState extends State<DownloadHome> {
   }) async {
     var deleteFiles = withFiles;
     final folderName = folderPath?.split('/').last;
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showAppDialog<bool>(
       context: context,
       useRootNavigator: false,
       builder: (dialogContext) => StatefulBuilder(
@@ -1912,7 +1882,7 @@ class _DownloadHomeState extends State<DownloadHome> {
   Future<String?> confirmDownloadDirectory() async {
     final directoryController = TextEditingController(text: settings.directory);
     String? directoryError;
-    return showDialog<String>(
+    return showAppDialog<String>(
       context: context,
       useRootNavigator: false,
       builder: (dialogContext) => StatefulBuilder(
@@ -2032,29 +2002,76 @@ class _DownloadHomeState extends State<DownloadHome> {
     }
   }
 
+  Future<void> downloadFromBrowser(
+    String url,
+    String name,
+    BrowserDownloadFlow browser,
+  ) async {
+    if (name == youtubeDownloadAction) {
+      final video = youtubeVideoUrl(url);
+      if (video != null) await downloadYoutube(video, browser: browser);
+      return;
+    }
+    final dash = name.startsWith(dashDownloadPrefix);
+    if (dash || name.startsWith(hlsDownloadPrefix)) {
+      final prefix = dash ? dashDownloadPrefix : hlsDownloadPrefix;
+      final metadata = name.substring(prefix.length);
+      final separator = metadata.indexOf('\n');
+      await promptStreamVideo(
+        Uri.parse(url),
+        Uri.parse(separator < 0 ? metadata : metadata.substring(0, separator)),
+        separator < 0 ? '' : metadata.substring(separator + 1),
+        dash: dash,
+        browser: browser,
+      );
+      return;
+    }
+    if (name.isEmpty) {
+      if (DouyinLink.parse(url) case final link?) {
+        await downloadDouyin(link, browser: browser);
+        return;
+      }
+      if (BilibiliLink.parse(url) case final link?) {
+        await downloadBilibili(link, useBrowserSession: true, browser: browser);
+        return;
+      }
+    }
+    await newTask(url: url, suggestedName: name, browser: browser);
+  }
+
+  Future<T?> _showDownloadDialog<T>(
+    WidgetBuilder builder, {
+    BrowserDownloadFlow? browser,
+    bool barrierDismissible = true,
+  }) =>
+      browser?.showDialog<T>(builder, barrierDismissible: barrierDismissible) ??
+      showAppDialog<T>(
+        context: context,
+        useRootNavigator: false,
+        barrierDismissible: barrierDismissible,
+        builder: builder,
+      );
+
+  Future<bool> _openConfirmedDownload(BrowserDownloadFlow? browser) async {
+    if (!mounted) return false;
+    if (browser != null) {
+      if (!await browser.openDownloads() || !mounted) return false;
+      selectPage(0);
+    }
+    return true;
+  }
+
   Future<void> downloadDouyin(
     DouyinLink link, {
     String? directory,
     int? connections,
+    BrowserDownloadFlow? browser,
   }) async {
-    final video = await showDialog<VideoSelection>(
-      context: context,
-      useRootNavigator: false,
-      builder: (_) => DouyinVideoDialog(link: link),
+    final video = await _showDownloadDialog<VideoSelection>(
+      (_) => DouyinVideoDialog(link: link),
+      browser: browser,
     );
-    if (!mounted || video == null) return;
-    await _addDouyinDownload(
-      video,
-      directory: directory,
-      connections: connections,
-    );
-  }
-
-  Future<void> _addDouyinDownload(
-    VideoSelection video, {
-    String? directory,
-    int? connections,
-  }) async {
+    if (video == null || !await _openConfirmedDownload(browser)) return;
     final download = DownloadTask(video.url.toString(), '抖音视频')
       ..filename = video.title
       ..downloadDirectory = directory
@@ -2072,17 +2089,17 @@ class _DownloadHomeState extends State<DownloadHome> {
     String? directory,
     int? connections,
     bool useBrowserSession = false,
+    BrowserDownloadFlow? browser,
   }) async {
-    final selection = await showDialog<VideoSelection>(
-      context: context,
-      useRootNavigator: false,
-      builder: (_) => BilibiliVideoDialog(
+    final selection = await _showDownloadDialog<VideoSelection>(
+      (_) => BilibiliVideoDialog(
         link: link,
         engine: engine,
         useBrowserSession: useBrowserSession,
       ),
+      browser: browser,
     );
-    if (!mounted || selection == null) return;
+    if (selection == null || !await _openConfirmedDownload(browser)) return;
     final download = DownloadTask(selection.url.toString(), 'B 站视频')
       ..filename = selection.title
       ..bilibiliAudio = selection.audioUrl?.toString()
@@ -2098,13 +2115,16 @@ class _DownloadHomeState extends State<DownloadHome> {
     await submit(download);
   }
 
-  Future<void> downloadYoutube(Uri url, {String? directory}) async {
-    final selection = await showDialog<YoutubeSelection>(
-      context: context,
-      useRootNavigator: false,
-      builder: (_) => YoutubeVideoDialog(url: url),
+  Future<void> downloadYoutube(
+    Uri url, {
+    String? directory,
+    BrowserDownloadFlow? browser,
+  }) async {
+    final selection = await _showDownloadDialog<YoutubeSelection>(
+      (_) => YoutubeVideoDialog(url: url),
+      browser: browser,
     );
-    if (selection == null || !mounted) return;
+    if (selection == null || !await _openConfirmedDownload(browser)) return;
     final task = DownloadTask(url.toString(), 'YouTube 视频')
       ..filename = selection.filename
       ..youtubeHeight = selection.height
@@ -2124,19 +2144,19 @@ class _DownloadHomeState extends State<DownloadHome> {
     required bool dash,
     String? directory,
     int? connections,
+    BrowserDownloadFlow? browser,
   }) async {
-    final selection = await showDialog<HlsSelection>(
-      context: context,
-      useRootNavigator: false,
-      barrierDismissible: false,
-      builder: (_) => HlsVideoDialog(
+    final selection = await _showDownloadDialog<HlsSelection>(
+      (_) => HlsVideoDialog(
         playlist: playlist,
         page: page,
         title: title,
         dash: dash,
       ),
+      browser: browser,
+      barrierDismissible: false,
     );
-    if (selection == null || !mounted) return;
+    if (selection == null || !await _openConfirmedDownload(browser)) return;
     enqueueStreamVideo(
       selection,
       dash: dash,
@@ -2318,12 +2338,11 @@ class _DownloadHomeState extends State<DownloadHome> {
     }
   }
 
-  Future<void> newBrowserTask(String url, String? filename) {
-    selectPage(0);
-    return newTask(url: url, suggestedName: filename);
-  }
-
-  Future<void> newTask({String? url, String? suggestedName}) async {
+  Future<void> newTask({
+    String? url,
+    String? suggestedName,
+    BrowserDownloadFlow? browser,
+  }) async {
     final controller = TextEditingController(text: url);
     final directoryController = TextEditingController(text: settings.directory);
     var connections = settings.connections;
@@ -2336,10 +2355,8 @@ class _DownloadHomeState extends State<DownloadHome> {
     );
     String? error;
     String? directoryError;
-    final result = await showDialog<List<DownloadTask>>(
-      context: context,
-      useRootNavigator: false,
-      builder: (context) => StatefulBuilder(
+    final result = await _showDownloadDialog<List<DownloadTask>>(
+      (context) => StatefulBuilder(
         builder: (context, update) => Dialog(
           backgroundColor: colors.surface,
           surfaceTintColor: Colors.transparent,
@@ -2721,13 +2738,18 @@ class _DownloadHomeState extends State<DownloadHome> {
           ),
         ),
       ),
+      browser: browser,
     );
     if (result == null) return;
     for (final task in result) {
       if (!mounted) return;
       if (youtubeVideoUrl(task.source) case final video?
           when Platform.isWindows || Platform.isMacOS) {
-        await downloadYoutube(video, directory: task.downloadDirectory);
+        await downloadYoutube(
+          video,
+          directory: task.downloadDirectory,
+          browser: browser,
+        );
         continue;
       }
       final source = Uri.tryParse(task.source);
@@ -2744,10 +2766,12 @@ class _DownloadHomeState extends State<DownloadHome> {
             dash: false,
             directory: task.downloadDirectory,
             connections: task.connections,
+            browser: browser,
           );
           continue;
         }
         if (path.endsWith('.mpd')) {
+          if (!await _openConfirmedDownload(browser)) return;
           enqueueStreamVideo(
             (
               playlist: source,
@@ -2769,6 +2793,7 @@ class _DownloadHomeState extends State<DownloadHome> {
           link,
           directory: task.downloadDirectory,
           connections: task.connections,
+          browser: browser,
         );
         continue;
       }
@@ -2778,28 +2803,35 @@ class _DownloadHomeState extends State<DownloadHome> {
           douyin,
           directory: task.downloadDirectory,
           connections: task.connections,
+          browser: browser,
         );
         if (!mounted) return;
         continue;
       }
       final share = CloudShare.parse(task.source);
       if (share != null && share.platform == CloudPlatform.xunlei) {
-        await showXunleiShare(context, share);
+        await showXunleiShare(
+          context,
+          share,
+          present: browser == null
+              ? null
+              : (builder) => _showDownloadDialog<bool>(builder, browser: browser),
+        );
         continue;
       }
       if (share != null && share.platform.hasNativeSharePreview) {
         final client = NativeCloudShareClient(engine, share);
-        final selection = await showDialog<QuarkSelection>(
-          context: context,
-          useRootNavigator: false,
-          builder: (_) => QuarkShareDialog(
+        final selection = await _showDownloadDialog<QuarkSelection>(
+          (_) => QuarkShareDialog(
             share: share,
             client: client,
           ),
+          browser: browser,
         );
         client.close();
         if (!mounted) return;
         if (selection != null) {
+          if (!await _openConfirmedDownload(browser)) return;
           await enqueueCloudFiles(
             selection,
             platform: share.platform,
@@ -2823,10 +2855,8 @@ class _DownloadHomeState extends State<DownloadHome> {
           }
         }
         if (!mounted) return;
-        final selection = await showDialog<QuarkSelection>(
-          context: context,
-          useRootNavigator: false,
-          builder: (_) => QuarkShareDialog(
+        final selection = await _showDownloadDialog<QuarkSelection>(
+          (_) => QuarkShareDialog(
             share: share,
             cookie: cookie,
             resolveLink: (Platform.isWindows || Platform.isMacOS)
@@ -2837,8 +2867,10 @@ class _DownloadHomeState extends State<DownloadHome> {
                   )
                 : null,
           ),
+          browser: browser,
         );
         if (selection == null) continue;
+        if (!await _openConfirmedDownload(browser)) return;
         await enqueueCloudFiles(
           selection,
           shareSource: Uri.https('pan.quark.cn', '/s/${share.id}').toString(),
@@ -2849,10 +2881,11 @@ class _DownloadHomeState extends State<DownloadHome> {
       }
       if (Uri.tryParse(task.source)?.scheme == 'magnet' &&
           _isDesktop) {
-        task.magnetSelection = await selectMagnetFiles(task.source);
+        task.magnetSelection = await selectMagnetFiles(task.source, browser: browser);
         if (!mounted) return;
         if (task.magnetSelection == null) continue;
       }
+      if (!await _openConfirmedDownload(browser)) return;
       setState(() {
         tasks.add(task);
         selected = 0;
@@ -2863,11 +2896,13 @@ class _DownloadHomeState extends State<DownloadHome> {
   }
 
   Future<({String torrent, List<int> indices})?> selectMagnetFiles(
-    String source,
-  ) => selectBtFiles(
+    String source, {
+    BrowserDownloadFlow? browser,
+  }) => selectBtFiles(
     engine.resolveMagnet(source),
     title: '选择磁力链接中的文件',
     loading: '正在向节点获取文件列表…',
+    browser: browser,
   );
 
   Future<void> enqueueCloudFiles(
@@ -2908,13 +2943,12 @@ class _DownloadHomeState extends State<DownloadHome> {
     Future<Map<String, dynamic>> preview, {
     required String title,
     required String loading,
+    BrowserDownloadFlow? browser,
   }) {
     if (!mounted) return Future.value();
-    return showDialog<BtFileSelection>(
-      context: context,
-      useRootNavigator: false,
-      builder: (_) =>
-          BtFileDialog(preview: preview, title: title, loading: loading),
+    return _showDownloadDialog<BtFileSelection>(
+      (_) => BtFileDialog(preview: preview, title: title, loading: loading),
+      browser: browser,
     );
   }
 
@@ -2940,7 +2974,7 @@ class _DownloadHomeState extends State<DownloadHome> {
       return;
     }
     if (task.isLegacyEd2k) {
-      final confirmed = await showDialog<bool>(
+      final confirmed = await showAppDialog<bool>(
         context: context,
         useRootNavigator: false,
         builder: (context) => AlertDialog(

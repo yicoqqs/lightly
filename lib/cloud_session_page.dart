@@ -5,6 +5,7 @@ import 'quark_login_platform.dart';
 import 'quark_session_sync.dart';
 import 'quark_share.dart';
 import 'uc_session_card.dart';
+import 'native_dialog.dart';
 
 class CloudSessionPage extends StatefulWidget {
   const CloudSessionPage({super.key, required this.quark});
@@ -64,7 +65,7 @@ class _CloudSessionPageState extends State<CloudSessionPage> {
 
   Future<void> _clear() async {
     if (_operation != null) return;
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showAppDialog<bool>(
       context: context,
       useRootNavigator: false,
       builder: (context) => AlertDialog(

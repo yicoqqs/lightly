@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'cast_video_format.dart';
 import 'dlna_cast.dart';
 import 'video_playlist.dart';
+import 'native_dialog.dart';
 
 class CastDevicePicker extends StatefulWidget {
   const CastDevicePicker({
@@ -151,7 +152,7 @@ Future<void> _showCastDevicePicker(
   CastSession session,
 ) async {
   var connecting = false;
-  await showDialog<void>(
+  await showAppDialog<void>(
     context: context,
     useRootNavigator: false,
     barrierDismissible: false,
@@ -329,6 +330,19 @@ class _CastRemotePageState extends State<CastRemotePage> {
   Future<void> _showPlaylist() async {
     final session = widget.session;
     await _run(session.refreshPlaylist);
+    if (!mounted || !session.active || session.playlist == null) return;
+    final native = await openWindowsDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      builder: (_) => Dialog(
+        constraints: const BoxConstraints(maxWidth: 560),
+        child: _CastPlaylistSheet(session: session),
+      ),
+    );
+    if (native != null) {
+      await native.result;
+      return;
+    }
     if (!mounted || !session.active || session.playlist == null) return;
     await showModalBottomSheet<void>(
       context: context,

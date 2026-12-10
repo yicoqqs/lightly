@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'bookmark_store.dart';
 import 'browser_list_search.dart';
 import 'desktop_paths.dart';
+import 'native_dialog.dart';
 
 typedef BrowserVisit = ({String url, String title, DateTime time});
 
@@ -467,7 +468,7 @@ class _BrowserHistoryPageState extends State<BrowserHistoryPage> {
               PopupMenuItem(value: 0, child: Text('全部历史')),
             ],
             onSelected: (hours) async {
-              final confirmed = await showDialog<bool>(
+              final confirmed = await showAppDialog<bool>(
                 context: context,
                 useRootNavigator: false,
                 builder: (dialogContext) => AlertDialog(

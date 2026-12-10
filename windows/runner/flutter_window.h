@@ -55,6 +55,14 @@ class FlutterWindow : public Win32Window {
  private:
   std::vector<std::tuple<int32_t, std::string, std::string>> pending_downloads_;
   void ConfigureBrowserTabs();
+  void ConfigureDialogWindows();
+  void CloseDialogWindow(int64_t view);
+  void CloseOwnedDialogs(HWND owner);
+  void LayoutOwnedDialogs(HWND owner);
+  bool ActivateOwnedDialog(HWND owner);
+  class DialogWindow;
+  std::map<int64_t, std::unique_ptr<DialogWindow>> dialog_windows_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> dialog_channel_;
   bool CreateBrowserTab(int32_t id, std::string url);
   std::pair<FlutterWindow*, double> TabDropTarget(double x, double y, HWND view);
   void ClearTabDragTarget();

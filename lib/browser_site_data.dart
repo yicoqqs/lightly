@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'browser_permission_overview.dart';
+import 'native_dialog.dart';
 
 Uri? siteDataOrigin(String input) {
   final value = input.trim();
@@ -226,7 +227,7 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
   Future<void> _clear(Uri origin) async {
     var storage = true;
     var cookies = true;
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showAppDialog<bool>(
       context: context,
       useRootNavigator: false,
       builder: (context) => StatefulBuilder(
@@ -430,7 +431,7 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
             child: TextButton.icon(
               icon: const Icon(Icons.shield_outlined),
               label: const Text('网站权限总览'),
-              onPressed: () => showDialog<void>(
+              onPressed: () => showAppDialog<void>(
                 context: context,
                 useRootNavigator: false,
                 builder: (_) => BrowserPermissionOverview(

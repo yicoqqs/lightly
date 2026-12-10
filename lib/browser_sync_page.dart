@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'browser_sync.dart';
+import 'native_dialog.dart';
 
 String formatSyncTime(DateTime time) {
   final local = time.toLocal();
@@ -94,7 +95,7 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
   }
 
   Future<void> _resolve(bool local) async {
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showAppDialog<bool>(
       context: context,
       useRootNavigator: false,
       builder: (context) => AlertDialog(
@@ -121,7 +122,7 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
 
   Future<void> _applySelections() async {
     final selections = Map<String, String>.of(_selections);
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showAppDialog<bool>(
       context: context,
       useRootNavigator: false,
       builder: (context) => AlertDialog(
@@ -147,7 +148,7 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
   }
 
   Future<void> _disconnect() async {
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showAppDialog<bool>(
       context: context,
       useRootNavigator: false,
       builder: (context) => AlertDialog(
@@ -187,7 +188,7 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
   }
 
   Future<void> _restoreFromCloud() async {
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showAppDialog<bool>(
       context: context,
       useRootNavigator: false,
       builder: (context) => AlertDialog(

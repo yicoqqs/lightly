@@ -44,6 +44,7 @@ import 'browser_site_data.dart';
 import 'browser_sync.dart';
 import 'quark_session_sync.dart';
 import 'browser_profile_reset.dart';
+import 'native_dialog.dart';
 
 typedef _BookmarkRow = ({String? url, String? folder});
 
@@ -247,12 +248,24 @@ class _BookmarkMenuPanelProbeState extends State<_BookmarkMenuPanelProbe> {
 
 enum _VideoControls { speed, subtitles, audio, cast, info, playlist }
 
+class BrowserDownloadFlow {
+  const BrowserDownloadFlow({
+    required this.showDialog,
+    required this.openDownloads,
+  });
+
+  final Future<T?> Function<T>(
+    WidgetBuilder builder, {
+    required bool barrierDismissible,
+  }) showDialog;
+  final Future<bool> Function() openDownloads;
+}
+
 class BrowserHome extends StatefulWidget {
   const BrowserHome({
     super.key,
     required this.downloads,
     this.onBrowserDownload,
-    this.onDouyinDownload,
     this.onPlayRecordedDownload,
     this.onWindowClose,
     this.downloadEngine,
@@ -295,8 +308,8 @@ class BrowserHome extends StatefulWidget {
   final Widget? downloads;
   final File? bookmarksFile;
   final Future<File?> Function(bool export)? chooseBookmarkHtmlFile;
-  final Future<void> Function(String url, String name)? onBrowserDownload;
-  final Future<void> Function(VideoSelection video)? onDouyinDownload;
+  final Future<void> Function(String url, String name, BrowserDownloadFlow flow)?
+      onBrowserDownload;
   final Future<bool> Function(VideoPlaybackRecord, BuildContext)? onPlayRecordedDownload;
   final Future<void> Function()? onWindowClose;
   final DownloadEngine? Function()? downloadEngine;
@@ -5594,46 +5607,13 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         {'id': _active},
       );
       if (!mounted || items == null || items.isEmpty) return;
-      _downloadDialogs = _downloadDialogs
-          .then((_) async {
-            for (final item in items) {
-              if (!mounted) return;
-              final id = item['id'] as int? ?? _active;
-              final url = item['url'] as String;
-              final name = item['name'] as String;
-              final onDouyinDownload = widget.onDouyinDownload;
-              final douyin = name.isEmpty ? DouyinLink.parse(url) : null;
-              if (douyin != null && onDouyinDownload != null) {
-                if (!_tabs.any((tab) => tab.id == id)) continue;
-                if (!_isSelectedTab(id)) {
-                  _select(id);
-                  await WidgetsBinding.instance.endOfFrame;
-                  if (!mounted) return;
-                }
-                final video = await _showTabDialog<VideoSelection>(
-                  tabId: id,
-                  keepWebPageVisible: true,
-                  builder: (_) => DouyinVideoDialog(link: douyin),
-                );
-                if (!mounted) return;
-                if (video == null) continue;
-                _openDownloads(window: _detachedTabs[id]);
-                await WidgetsBinding.instance.endOfFrame;
-                if (mounted) await onDouyinDownload(video);
-                continue;
-              }
-              _openDownloads(window: _detachedTabs[id]);
-              await WidgetsBinding.instance.endOfFrame;
-              if (mounted) {
-                await widget.onBrowserDownload?.call(url, name);
-              }
-            }
-          })
-          .catchError((Object error, StackTrace stack) {
-            FlutterError.reportError(
-              FlutterErrorDetails(exception: error, stack: stack),
-            );
-          });
+      for (final item in items) {
+        unawaited(_queueBrowserDownload(
+          item['id'] as int? ?? _active,
+          item['url'] as String,
+          item['name'] as String,
+        ));
+      }
     } on MissingPluginException {
       // Older runners do not expose the download queue.
     } on PlatformException {
@@ -5641,6 +5621,50 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     } finally {
       _readingDownloads = false;
     }
+  }
+
+  Future<void> _queueBrowserDownload(int id, String url, String name) {
+    return _downloadDialogs = _downloadDialogs
+        .then((_) => _confirmBrowserDownload(id, url, name))
+        .catchError((Object error, StackTrace stack) {
+          FlutterError.reportError(
+            FlutterErrorDetails(exception: error, stack: stack),
+          );
+        });
+  }
+
+  Future<void> _confirmBrowserDownload(int id, String url, String name) async {
+    if (!mounted || _tabNavigators[id]?.currentState == null) return;
+    final handleDownload = widget.onBrowserDownload;
+    if (handleDownload == null || widget.downloads == null) return;
+    if (!_isSelectedTab(id)) _select(id);
+    if (!_downloadsMounted) setState(() => _downloadsMounted = true);
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted || _tabNavigators[id]?.currentState == null) return;
+
+    var downloadsOpened = false;
+    await handleDownload(
+      url,
+      name,
+      BrowserDownloadFlow(
+        showDialog: <T>(WidgetBuilder builder, {required bool barrierDismissible}) =>
+            _showTabDialog<T>(
+              tabId: downloadsOpened ? _downloads : id,
+              keepWebPageVisible: !downloadsOpened,
+              barrierDismissible: barrierDismissible,
+              builder: builder,
+            ),
+        openDownloads: () async {
+          if (!mounted) return false;
+          if (!downloadsOpened) {
+            downloadsOpened = true;
+            _openDownloads(window: _detachedTabs[id]);
+            await WidgetsBinding.instance.endOfFrame;
+          }
+          return mounted;
+        },
+      ),
+    );
   }
 
   void _applyTabState(Map<Object?, Object?> data) {
@@ -6437,11 +6461,21 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     int? tabId,
     bool hideNativePage = true,
     bool keepWebPageVisible = false,
+    bool barrierDismissible = true,
     required WidgetBuilder builder,
   }) async {
     final id = tabId ?? _active;
     final navigator = _tabNavigators[id]?.currentState;
     if (navigator == null || !navigator.mounted) return null;
+    if (Platform.isWindows) {
+      final native = await openWindowsDialog<T>(
+        context: navigator.context,
+        builder: builder,
+        barrierDismissible: barrierDismissible,
+      );
+      if (native != null) return native.result;
+      if (!mounted || !navigator.mounted) return null;
+    }
     final hidePage = id >= 0 && hideNativePage;
     final capturePage = hidePage && keepWebPageVisible &&
         (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
@@ -6470,6 +6504,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       }
       final route = DialogRoute<T>(
         context: navigator.context,
+        barrierDismissible: barrierDismissible,
         builder: hidePage
             ? (context) => MouseRegion(
                 cursor: SystemMouseCursors.basic,
@@ -8374,14 +8409,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         return;
       }
       setState(() => tab.pendingUrl = null);
-      _openDownloads(window: _detachedTabs[tab.id]);
-      await WidgetsBinding.instance.endOfFrame;
-      if (mounted) {
-        await widget.onBrowserDownload?.call(
-          uri.toString(),
-          uri.pathSegments.last,
-        );
-      }
+      await _queueBrowserDownload(tab.id, uri.toString(), uri.pathSegments.last);
       return;
     }
     if (!mounted || !_tabs.contains(tab) || tab.navigation != navigation) {

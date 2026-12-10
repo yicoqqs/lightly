@@ -16,7 +16,8 @@ class TabScreenshotObserver : public CefDevToolsMessageObserver {
   using Callback = std::function<void(std::string)>;
 
   static CefRefPtr<CefRegistration> Capture(CefRefPtr<CefBrowserHost> host,
-                                            int quality, Callback callback) {
+                                            int quality, Callback callback,
+                                            bool from_surface = true) {
     CefRefPtr<TabScreenshotObserver> observer =
         new TabScreenshotObserver(std::move(callback));
     auto registration = host->AddDevToolsMessageObserver(observer);
@@ -24,7 +25,7 @@ class TabScreenshotObserver : public CefDevToolsMessageObserver {
     auto params = CefDictionaryValue::Create();
     params->SetString("format", "jpeg");
     params->SetInt("quality", quality);
-    params->SetBool("fromSurface", true);
+    params->SetBool("fromSurface", from_surface);
     observer->message_id_ =
         host->ExecuteDevToolsMethod(0, "Page.captureScreenshot", params);
     return observer->message_id_ != 0 ? registration : nullptr;

@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'browser_password_csv.dart';
+import 'native_dialog.dart';
 
 typedef BrowserLogin = ({String id, String site, String username});
 
@@ -127,7 +128,7 @@ class _BrowserPasswordsPageState extends State<BrowserPasswordsPage> {
   }
 
   Future<void> _openEditor([BrowserLogin? login]) async {
-    final saved = await showDialog<bool>(
+    final saved = await showAppDialog<bool>(
       context: context,
       useRootNavigator: false,
       builder: (_) =>
@@ -137,7 +138,7 @@ class _BrowserPasswordsPageState extends State<BrowserPasswordsPage> {
   }
 
   Future<void> _showImportOptions() async {
-    final choice = await showDialog<String>(
+    final choice = await showAppDialog<String>(
       context: context,
       useRootNavigator: false,
       builder: (context) => AlertDialog(
@@ -261,7 +262,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   }
 
   Future<void> _delete(BrowserLogin login) async {
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showAppDialog<bool>(
       context: context,
       useRootNavigator: false,
       builder: (context) => AlertDialog(
