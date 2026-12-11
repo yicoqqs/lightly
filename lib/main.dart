@@ -511,10 +511,6 @@ class _DownloadHomeState extends State<DownloadHome> {
     String media, {
     required bool completed,
   }) async {
-    if (completed && !File(media).existsSync()) {
-      _showTaskMessage('找不到下载的视频');
-      return;
-    }
     if (!mounted || !tasks.contains(task)) return;
     final history = _videoHistory(task);
     final historyForFile = completed ? _historyForCompletedVideo : null;
@@ -1568,6 +1564,10 @@ class _DownloadHomeState extends State<DownloadHome> {
                 ? _completedVideoFile(task).absolute.path
                 : task.outputPath!)
           : (await engine.previewUri(task.gid!)).toString();
+      if (completed && !await File(media).exists()) {
+        if (canContinue()) _showTaskMessage('找不到下载的视频');
+        return;
+      }
       if (!mounted || !canContinue()) return;
       if (castDirectly) {
         await _castTaskVideo(task, media, completed: completed);
@@ -3269,6 +3269,7 @@ class _DownloadHomeState extends State<DownloadHome> {
         task.kind == '种子文件' ||
         task.gid?.startsWith('bt-') == true;
     final complete = task.state == 'complete';
+    final playable = showsTaskPlayback(task);
     return Material(
       color: colors.surfaceContainerLow,
       borderRadius: BorderRadius.circular(8),
@@ -3276,7 +3277,7 @@ class _DownloadHomeState extends State<DownloadHome> {
         borderRadius: BorderRadius.circular(8),
         hoverColor: colors.primaryContainer,
         onDoubleTap: complete
-            ? () => openTaskFolder(task)
+            ? () => playable ? playTask(task) : openTaskFolder(task)
             : canToggleTask(task) && task.state != 'error'
             ? () => toggleTask(task)
             : null,
@@ -3368,7 +3369,7 @@ class _DownloadHomeState extends State<DownloadHome> {
                 ),
               ),
               const SizedBox(width: 6),
-              if (showsTaskPlayback(task))
+              if (playable)
                 IconButton(
                   visualDensity: VisualDensity.compact,
                   tooltip: _startingPlayback.contains(task)

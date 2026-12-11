@@ -47,6 +47,17 @@ void main() {
   DownloadSettingsStore testSettings() => DownloadSettingsStore.memory()
     ..save(DownloadSettings(directory: downloadDirectory.path, connections: 8));
 
+  Future<void> pumpUntil(WidgetTester tester, bool Function() ready) async {
+    final timeout = Stopwatch()..start();
+    do {
+      await tester.pumpAndSettle();
+      if (ready()) return;
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+    } while (timeout.elapsed < const Duration(seconds: 2));
+  }
+
   Future<void> verifyTaskSelection(WidgetTester tester, int taskCount) async {
     if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
       expect(find.text('批量操作'), findsNothing);
@@ -990,13 +1001,73 @@ void main() {
     await tester.pumpAndSettle();
     await openTaskMenu('找不到的视频.mp4');
     expect(menuActions().take(3), ['play', 'cast', 'folder']);
-    await tester.tap(find.text('投屏到电视'));
-    await tester.pumpAndSettle();
-    expect(find.text('找不到下载的视频'), findsOneWidget);
+    await tester.runAsync(() => tester.tap(find.text('投屏到电视')));
+    final missingVideo = find.text('找不到下载的视频');
+    await pumpUntil(tester, () => missingVideo.evaluate().isNotEmpty);
+    expect(missingVideo, findsOneWidget);
 
     await openTaskMenu('report.zip');
     expect(find.text('投屏到电视'), findsNothing);
+    await tester.pump(const Duration(seconds: 7));
   }, skip: !(Platform.isWindows || Platform.isMacOS));
+
+  testWidgets('double-click plays completed videos and reveals other files', (
+    tester,
+  ) async {
+    final archive = File.fromUri(downloadDirectory.uri.resolve('double-click.zip'))
+      ..writeAsStringSync('archive fixture');
+    addTearDown(archive.deleteSync);
+    final history = TaskHistoryStore.memory()
+      ..save([
+        {
+          'filename': 'missing.mp4',
+          'outputPath': 'missing.mp4',
+          'state': 'complete',
+        },
+        {
+          'filename': 'double-click.zip',
+          'outputPath': archive.path,
+          'state': 'complete',
+        },
+      ]);
+    const explorer = MethodChannel('clear_download/explorer');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    String? revealedPath;
+    messenger.setMockMethodCallHandler(explorer, (call) async {
+      expect(call.method, 'select');
+      revealedPath = call.arguments as String;
+      return true;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(explorer, null));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DownloadHome(
+          downloadEngine: FakeDownloadEngine(),
+          historyStore: history,
+          settingsStore: testSettings(),
+        ),
+      ),
+    );
+    await tester.tap(find.text('已完成').first);
+    await tester.pumpAndSettle();
+
+    Future<void> doubleClick(String name) async {
+      final row = find.text(name);
+      await tester.tap(row, kind: PointerDeviceKind.mouse);
+      await tester.pump(kDoubleTapMinTime);
+      await tester.runAsync(() => tester.tap(row, kind: PointerDeviceKind.mouse));
+    }
+
+    await doubleClick('missing.mp4');
+    final missingVideo = find.text('找不到下载的视频');
+    await pumpUntil(tester, () => missingVideo.evaluate().isNotEmpty);
+    expect(missingVideo, findsOneWidget);
+    expect(revealedPath, isNull);
+
+    await doubleClick('double-click.zip');
+    await pumpUntil(tester, () => revealedPath != null);
+    expect(revealedPath, archive.absolute.path.replaceAll('/', r'\'));
+  }, skip: !Platform.isWindows);
 
   testWidgets('completed task remains in history after reopening', (
     tester,
