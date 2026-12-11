@@ -23,6 +23,7 @@ import 'windows_video_player.dart';
 import 'douyin_video.dart';
 import 'douyin_video_dialog.dart';
 import 'ed2k_engine.dart';
+import 'floating_download_dialog.dart';
 import 'github_download.dart';
 import 'hls_video_dialog.dart';
 import 'linux_video_player.dart' show linuxMpvPlaybackOptions;
@@ -526,8 +527,9 @@ class _DownloadHomeState extends State<DownloadHome> {
       builder: (dialogContext) => StatefulBuilder(
         builder: (dialogContext, update) => PopScope(
           canPop: !connecting,
-          child: AlertDialog(
+          child: WindowAlertDialog(
             title: const Text('投屏到电视'),
+            canClose: !connecting,
             content: SizedBox(
               width: 360,
               height: 280,
@@ -628,7 +630,7 @@ class _DownloadHomeState extends State<DownloadHome> {
       await showAppDialog<void>(
         context: context,
         useRootNavigator: false,
-        builder: (dialogContext) => AlertDialog(
+        builder: (dialogContext) => WindowAlertDialog(
           title: const Text('HTTP 下载诊断（当前快照）'),
           content: SizedBox(
             width: 760,
@@ -789,24 +791,18 @@ class _DownloadHomeState extends State<DownloadHome> {
       context: context,
       useRootNavigator: false,
       builder: (dialogContext) => StatefulBuilder(
-        builder: (context, updateDialog) => AlertDialog(
-          title: Row(
-            children: [
-              Expanded(
-                child: Text(
-                  folderName != null
-                      ? '删除“$folderName”中的 ${targets.length} 个任务？'
-                      : targets.length == 1
-                      ? '确定要删除吗？'
-                      : '删除这 ${targets.length} 个任务？',
-                ),
-              ),
-              IconButton(
-                tooltip: '关闭',
-                onPressed: () => Navigator.pop(dialogContext, false),
-                icon: const Icon(Icons.close, size: 18),
-              ),
-            ],
+        builder: (context, updateDialog) => WindowAlertDialog(
+          title: Text(
+            folderName != null
+                ? '删除“$folderName”中的 ${targets.length} 个任务？'
+                : targets.length == 1
+                ? '确定要删除吗？'
+                : '删除这 ${targets.length} 个任务？',
+          ),
+          legacyCloseButton: IconButton(
+            tooltip: '关闭',
+            onPressed: () => Navigator.pop(dialogContext, false),
+            icon: const Icon(Icons.close, size: 18),
           ),
           content: CheckboxListTile(
             contentPadding: EdgeInsets.zero,
@@ -1899,7 +1895,7 @@ class _DownloadHomeState extends State<DownloadHome> {
       context: context,
       useRootNavigator: false,
       builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, update) => AlertDialog(
+        builder: (dialogContext, update) => WindowAlertDialog(
           scrollable: true,
           title: const Text('确认下载目录'),
           content: SizedBox(
@@ -2056,12 +2052,18 @@ class _DownloadHomeState extends State<DownloadHome> {
     WidgetBuilder builder, {
     BrowserDownloadFlow? browser,
     bool barrierDismissible = true,
+    bool keepPageLive = false,
   }) =>
-      browser?.showDialog<T>(builder, barrierDismissible: barrierDismissible) ??
-      showAppDialog<T>(
+      browser?.showDialog<T>(
+        builder,
+        barrierDismissible: barrierDismissible,
+        keepPageLive: keepPageLive,
+      ) ??
+      showDialog<T>(
         context: context,
         useRootNavigator: false,
         barrierDismissible: barrierDismissible,
+        barrierColor: const Color(0x38251C22),
         builder: builder,
       );
 
@@ -2081,8 +2083,9 @@ class _DownloadHomeState extends State<DownloadHome> {
     BrowserDownloadFlow? browser,
   }) async {
     final video = await _showDownloadDialog<VideoSelection>(
-      (_) => DouyinVideoDialog(link: link),
+      (_) => FloatingDialogPresentation(child: DouyinVideoDialog(link: link)),
       browser: browser,
+      keepPageLive: true,
     );
     if (video == null || !mounted) return;
     final download = DownloadTask(video.url.toString(), '抖音视频')
@@ -2102,12 +2105,15 @@ class _DownloadHomeState extends State<DownloadHome> {
     BrowserDownloadFlow? browser,
   }) async {
     final selection = await _showDownloadDialog<VideoSelection>(
-      (_) => BilibiliVideoDialog(
-        link: link,
-        engine: engine,
-        useBrowserSession: useBrowserSession,
+      (_) => FloatingDialogPresentation(
+        child: BilibiliVideoDialog(
+          link: link,
+          engine: engine,
+          useBrowserSession: useBrowserSession,
+        ),
       ),
       browser: browser,
+      keepPageLive: true,
     );
     if (selection == null || !mounted) return;
     final download = DownloadTask(selection.url.toString(), 'B 站视频')
@@ -2151,14 +2157,17 @@ class _DownloadHomeState extends State<DownloadHome> {
     BrowserDownloadFlow? browser,
   }) async {
     final selection = await _showDownloadDialog<HlsSelection>(
-      (_) => HlsVideoDialog(
-        playlist: playlist,
-        page: page,
-        title: title,
-        dash: dash,
+      (_) => FloatingDialogPresentation(
+        child: HlsVideoDialog(
+          playlist: playlist,
+          page: page,
+          title: title,
+          dash: dash,
+        ),
       ),
       browser: browser,
       barrierDismissible: false,
+      keepPageLive: true,
     );
     if (selection == null || !mounted) return;
     enqueueStreamVideo(
@@ -2358,14 +2367,35 @@ class _DownloadHomeState extends State<DownloadHome> {
     String? directoryError;
     final result = await _showDownloadDialog<List<DownloadTask>>(
       (context) => StatefulBuilder(
-        builder: (context, update) => Dialog(
-          backgroundColor: colors.surface,
-          surfaceTintColor: Colors.transparent,
-          insetPadding: const EdgeInsets.symmetric(
-            horizontal: 16,
-            vertical: 24,
+        builder: (context, update) => FloatingDownloadDialog(
+          title: '添加下载链接',
+          subtitle: suggestedName?.isNotEmpty == true ? suggestedName : null,
+          width: 600,
+          action: TextButton(
+            onPressed: () async {
+              try {
+                final data = await Clipboard.getData(Clipboard.kTextPlain);
+                if (!context.mounted) return;
+                final pasted = data?.text?.trim() ?? '';
+                if (pasted.isEmpty) {
+                  update(() => error = '剪贴板没有文本');
+                  return;
+                }
+                final current = controller.text.trimRight();
+                final text = current.isEmpty ? pasted : '$current\n$pasted';
+                controller.value = TextEditingValue(
+                  text: text,
+                  selection: TextSelection.collapsed(offset: text.length),
+                );
+                update(() => error = null);
+              } on PlatformException {
+                if (context.mounted) {
+                  update(() => error = '无法读取剪贴板');
+                }
+              }
+            },
+            child: const Text('粘贴'),
           ),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
           child: SingleChildScrollView(
             padding: const EdgeInsets.all(20),
             child: SizedBox(
@@ -2390,67 +2420,6 @@ class _DownloadHomeState extends State<DownloadHome> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    if (suggestedName != null && suggestedName.isNotEmpty)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 12),
-                        child: Text(
-                          suggestedName,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            '添加下载链接',
-                            style: TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.w500,
-                              color: textColor,
-                            ),
-                          ),
-                        ),
-                        TextButton(
-                          onPressed: () async {
-                            try {
-                              final data = await Clipboard.getData(
-                                Clipboard.kTextPlain,
-                              );
-                              if (!context.mounted) return;
-                              final pasted = data?.text?.trim() ?? '';
-                              if (pasted.isEmpty) {
-                                update(() => error = '剪贴板没有文本');
-                                return;
-                              }
-                              final current = controller.text.trimRight();
-                              final text = current.isEmpty
-                                  ? pasted
-                                  : '$current\n$pasted';
-                              controller.value = TextEditingValue(
-                                text: text,
-                                selection: TextSelection.collapsed(
-                                  offset: text.length,
-                                ),
-                              );
-                              update(() => error = null);
-                            } on PlatformException {
-                              if (context.mounted) {
-                                update(() => error = '无法读取剪贴板');
-                              }
-                            }
-                          },
-                          child: const Text('粘贴'),
-                        ),
-                        IconButton(
-                          tooltip: '关闭',
-                          visualDensity: VisualDensity.compact,
-                          onPressed: () => Navigator.pop(context),
-                          icon: Icon(Icons.close, size: 18, color: muted),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
                     TextField(
                       controller: controller,
                       autofocus: true,
@@ -2975,7 +2944,7 @@ class _DownloadHomeState extends State<DownloadHome> {
       final confirmed = await showAppDialog<bool>(
         context: context,
         useRootNavigator: false,
-        builder: (context) => AlertDialog(
+        builder: (context) => WindowAlertDialog(
           title: const Text('用 aMule 重新下载？'),
           content: const Text('Gopeed 的续传进度无法转移，任务将从头下载。'),
           actions: [

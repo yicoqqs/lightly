@@ -199,10 +199,10 @@ int RunWinMain(HINSTANCE instance, LPWSTR, int, void* sandbox,
         ShowWindow(window.GetHandle(), SW_HIDE);
         continue;
       }
-      if (window.DismissBookmarkMenuForInput(msg) ||
+      if (window.DismissBrowserPopupForInput(msg) ||
           std::any_of(secondary_windows.begin(), secondary_windows.end(),
                       [&](const auto& secondary) {
-                        return secondary->DismissBookmarkMenuForInput(msg);
+                        return secondary->DismissBrowserPopupForInput(msg);
                       })) continue;
       ::TranslateMessage(&msg);
       ::DispatchMessage(&msg);

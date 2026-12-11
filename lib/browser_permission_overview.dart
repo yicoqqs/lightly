@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'floating_dialog.dart';
+
 class BrowserPermissionOverview extends StatefulWidget {
   const BrowserPermissionOverview({
     super.key,
@@ -92,7 +94,7 @@ class _BrowserPermissionOverviewState extends State<BrowserPermissionOverview> {
           (a, b) => (a['pattern'] as String).compareTo(b['pattern'] as String),
         );
 
-    return AlertDialog(
+    return WindowAlertDialog(
       title: const Text('网站权限总览'),
       content: SizedBox(
         width: 540,

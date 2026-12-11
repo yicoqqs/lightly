@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:ui' show FlutterView, PlatformDispatcher, Scene, SemanticsUpdate;
 
 import 'package:clear_download/bilibili_video_dialog.dart';
 import 'package:clear_download/browser_home.dart';
@@ -20,6 +21,16 @@ const _page = 'https://www.douyin.com/?recommend=1';
 const _douyin = 'https://www.douyin.com/video/7712774295797107995';
 const _douyinMedia = 'https://v3-web.douyinvod.com/selected.mp4';
 const _bilibili = 'https://www.bilibili.com/video/BV1xx411c7mD';
+const _hlsVideoRequest = (
+  'https://media.example.test/video.m3u8',
+  '${hlsDownloadPrefix}https://example.test/video\n清晰度',
+  'HLS 视频下载',
+);
+const _dashVideoRequest = (
+  'https://media.example.test/video.mpd',
+  '${dashDownloadPrefix}https://example.test/video\n清晰度',
+  'DASH 视频下载',
+);
 
 Future<void> _browserEvent(
   WidgetTester tester,
@@ -35,6 +46,45 @@ Finder _downloadBadge() => find.descendant(
   of: find.byTooltip('打开下载标签页'),
   matching: find.byType(Badge),
 );
+
+class _DialogTestBinding extends AutomatedTestWidgetsFlutterBinding {
+  @override
+  late final _DialogTestDispatcher platformDispatcher = _DialogTestDispatcher(
+    super.platformDispatcher,
+  );
+}
+
+class _DialogTestDispatcher extends TestPlatformDispatcher {
+  _DialogTestDispatcher(PlatformDispatcher platformDispatcher)
+    : super(platformDispatcher: platformDispatcher);
+
+  TestFlutterView? dialogView;
+
+  @override
+  Iterable<TestFlutterView> get views => [...super.views, ?dialogView];
+
+  @override
+  FlutterView? view({required int id}) =>
+      dialogView?.viewId == id ? dialogView : super.view(id: id);
+}
+
+class _DialogTestView extends TestFlutterView {
+  _DialogTestView(WidgetTester tester)
+    : super(
+        view: tester.view,
+        platformDispatcher: tester.platformDispatcher,
+        display: tester.view.display as TestDisplay,
+      );
+
+  @override
+  int get viewId => 42;
+
+  @override
+  void render(Scene scene, {Size? size}) {}
+
+  @override
+  void updateSemantics(SemanticsUpdate update) => update.dispose();
+}
 
 class _BrowserEngine extends FakeDownloadEngine {
   @override
@@ -65,6 +115,8 @@ _openBrowser(
   String page = _page,
   String? background,
   List<MethodCall>? nativeDialogs,
+  List<MethodCall>? browserCalls,
+  TestFlutterView? dialogView,
 }) async {
   final messenger = tester.binding.defaultBinaryMessenger;
   final directory = Directory.systemTemp.createTempSync(
@@ -84,11 +136,16 @@ _openBrowser(
     const channel = MethodChannel('clear_download/dialog_window');
     messenger.setMockMethodCallHandler(channel, (call) async {
       nativeDialogs.add(call);
-      return null;
+      return switch (call.method) {
+        'create' => dialogView?.viewId,
+        'layout' => dialogView != null,
+        _ => null,
+      };
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
   }
   messenger.setMockMethodCallHandler(_browser, (call) async {
+    browserCalls?.add(call);
     if (call.method == 'captureBookmarkBackground') return background;
     if (call.method == 'takeDownloads') {
       final items = pending.toList();
@@ -171,6 +228,7 @@ _openBrowser(
 }
 
 void main() {
+  final dispatcher = _DialogTestBinding().platformDispatcher;
   testWidgets('Douyin confirms the selected quality on the web tab', (
     tester,
   ) async {
@@ -184,11 +242,22 @@ void main() {
           '{"url":"https://v3-web.douyinvod.com/other.mp4","width":1080,"height":1920},'
           '{"url":"$_douyinMedia","width":720,"height":1280}]}';
     });
-    final browser = await _openBrowser(tester);
+    final nativeDialogs = <MethodCall>[];
+    final browser = await _openBrowser(tester, nativeDialogs: nativeDialogs);
     await browser.request(_douyin, '');
-    expect(find.text('抖音视频解析'), findsOneWidget);
-    await tester.tap(find.text('取消'));
+    final title = find.text('抖音视频解析');
+    expect(title, findsOneWidget);
+    expect(find.byType(FloatingDialogFrame), findsOneWidget);
+    final before = tester.getTopLeft(title);
+    await tester.drag(title, const Offset(80, 40));
     await tester.pumpAndSettle();
+    expect(tester.getTopLeft(title).dx, greaterThan(before.dx));
+    expect(tester.getTopLeft(title).dy, greaterThan(before.dy));
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    expect(title, findsNothing);
+    expect(nativeDialogs.single.method, 'create');
+    expect(nativeDialogs.single.arguments, containsPair('tab', 0));
     expect(find.byType(DownloadHome), findsNothing);
     expect(browser.address.text, _page);
     expect(browser.history.load(), isEmpty);
@@ -218,16 +287,8 @@ void main() {
       youtubeDownloadAction,
       'YouTube 视频下载',
     ),
-    (
-      'https://media.example.test/video.m3u8',
-      '${hlsDownloadPrefix}https://example.test/video\n清晰度',
-      'HLS 视频下载',
-    ),
-    (
-      'https://media.example.test/video.mpd',
-      '${dashDownloadPrefix}https://example.test/video\n清晰度',
-      'DASH 视频下载',
-    ),
+    _hlsVideoRequest,
+    _dashVideoRequest,
   ]) {
     testWidgets('$title stays on the web tab when canceled', (tester) async {
       final browser = await _openBrowser(tester);
@@ -277,26 +338,84 @@ void main() {
     }
   }
 
-  testWidgets('Bilibili keeps its page visible behind download confirmation', (
+  testWidgets('Bilibili uses the tab dialog and falls back when unavailable', (
     tester,
   ) async {
     const snapshot =
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMwntkBAAJXAVWh+1pDAAAAAElFTkSuQmCC';
+    final nativeDialogs = <MethodCall>[];
     final browser = await _openBrowser(
       tester,
       page: _bilibili,
       background: snapshot,
+      nativeDialogs: nativeDialogs,
     );
     await browser.request(_bilibili, '');
     final pageImage = find.byKey(const ValueKey('dialog-page-background-0'));
-    expect(find.text('B 站视频解析'), findsOneWidget);
+    final title = find.text('B 站视频解析').hitTestable();
+    expect(title, findsOneWidget);
+    expect(find.byType(FloatingDialogFrame), findsOneWidget);
     expect(pageImage, findsOneWidget);
-    await tester.tap(find.text('取消'));
+    expect(nativeDialogs.single.method, 'create');
+    expect(nativeDialogs.single.arguments, containsPair('tab', 0));
+
+    await tester.tap(find.byTooltip('新建标签页'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
+    expect(title, findsNothing);
+    await tester.tap(find.text('视频播放页'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(title, findsOneWidget);
+    await tester.tap(find.byTooltip('关闭').hitTestable());
+    await tester.pumpAndSettle();
+    expect(title, findsNothing);
     expect(pageImage, findsNothing);
     expect(browser.address.text, _bilibili);
   }, skip: !Platform.isWindows);
+
+  for (final (url, name, title) in [
+    (_bilibili, '', 'B 站视频解析'),
+    _hlsVideoRequest,
+    _dashVideoRequest,
+  ]) {
+    testWidgets('$title leaves the native page visible when hosted', (
+      tester,
+    ) async {
+      final view = _DialogTestView(tester);
+      dispatcher.dialogView = view;
+      addTearDown(() => dispatcher.dialogView = null);
+      final nativeDialogs = <MethodCall>[];
+      final browserCalls = <MethodCall>[];
+      final browser = await _openBrowser(
+        tester,
+        page: name.isEmpty ? url : 'https://example.test/video',
+        nativeDialogs: nativeDialogs,
+        browserCalls: browserCalls,
+        dialogView: view,
+      );
+      browserCalls.clear();
+      await browser.request(url, name);
+      final heading = find.text(title);
+      expect(heading, findsOneWidget);
+      expect(View.of(tester.element(heading)).viewId, view.viewId);
+      expect(find.byType(FloatingDialogFrame), findsOneWidget);
+      expect(nativeDialogs.first.arguments, containsPair('tab', 0));
+      expect(nativeDialogs.map((call) => call.method), contains('layout'));
+      expect(
+        browserCalls.where(
+          (call) =>
+              call.method == 'captureBookmarkBackground' ||
+              (call.method == 'select' && (call.arguments as Map)['id'] == -2),
+        ),
+        isEmpty,
+      );
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pumpAndSettle();
+      expect(heading, findsNothing);
+      expect(nativeDialogs.last.method, 'close');
+    }, skip: !Platform.isWindows);
+  }
 
   testWidgets('Confirmed Bilibili selection updates the download badge', (
     tester,
@@ -437,5 +556,60 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey(2)), findsOneWidget);
     expect(browser.address.text, pageUrl);
+  }, skip: !Platform.isWindows);
+
+  testWidgets('New download floats and stays inside the Downloads tab', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 760));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final nativeDialogs = <MethodCall>[];
+    await _openBrowser(tester, nativeDialogs: nativeDialogs);
+    final downloadsButton = find.byTooltip('打开下载标签页');
+    await tester.tap(downloadsButton);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('新建下载'));
+    await tester.pumpAndSettle();
+
+    final dialog = find.byType(Dialog);
+    final heading = find.descendant(of: dialog, matching: find.text('添加下载链接'));
+    final panel = find.descendant(
+      of: dialog,
+      matching: find.byWidgetPredicate(
+        (widget) => widget is Material && widget.type == MaterialType.card,
+      ),
+    );
+    expect(tester.widget<Dialog>(dialog).elevation, greaterThan(0));
+    expect(nativeDialogs, isEmpty);
+    final urlInput = find
+        .descendant(of: dialog, matching: find.byType(TextField))
+        .first;
+    const url = 'https://example.test/file.zip';
+    await tester.enterText(urlInput, url);
+    final initialPosition = tester.getTopLeft(panel);
+    await tester.drag(heading, const Offset(120, 65));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(panel).dx, greaterThan(initialPosition.dx));
+    expect(tester.getTopLeft(panel).dy, greaterThan(initialPosition.dy));
+
+    await tester.drag(heading, const Offset(1500, 1200));
+    await tester.pumpAndSettle();
+    final moved = tester.getRect(panel);
+    final tab = tester.getRect(find.byKey(const ValueKey('tab-content--1')));
+    expect(moved.right, lessThan(tab.right));
+    expect(moved.bottom, lessThan(tab.bottom));
+
+    await tester.tap(find.text('视频播放页'));
+    await tester.pumpAndSettle();
+    expect(heading.hitTestable(), findsNothing);
+    await tester.tap(downloadsButton);
+    await tester.pumpAndSettle();
+    expect(heading.hitTestable(), findsOneWidget);
+    expect(find.text(url).hitTestable(), findsOneWidget);
+    expect(tester.getRect(panel), moved);
+    await tester.tap(find.byTooltip('关闭').hitTestable());
+    await tester.pumpAndSettle();
+    expect(dialog, findsNothing);
+    expect(find.byType(DownloadHome), findsOneWidget);
   }, skip: !Platform.isWindows);
 }

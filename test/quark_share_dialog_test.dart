@@ -153,7 +153,10 @@ void main() {
     final code = find.widgetWithText(TextField, '提取码');
     final extract = find.widgetWithText(FilledButton, '提取');
     expect(find.text('需要提取码'), findsOneWidget);
-    expect(tester.getRect(extract).left, greaterThan(tester.getRect(code).right));
+    expect(
+      tester.getRect(extract).left,
+      greaterThan(tester.getRect(code).right),
+    );
     await tester.enterText(code, 'abcd');
     await tester.tap(extract);
     await tester.pumpAndSettle();
@@ -236,6 +239,12 @@ void main() {
       );
       await tester.tap(find.text('打开预览'));
       await tester.pumpAndSettle();
+      final heading = find.text('夸克分享预览');
+      final initialPosition = tester.getTopLeft(heading);
+      await tester.drag(heading, const Offset(-48, -20));
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(heading).dx, lessThan(initialPosition.dx));
+      expect(find.byTooltip('关闭预览').hitTestable(), findsOneWidget);
       await tester.tap(find.byTooltip('下载整个文件夹'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('资料'));

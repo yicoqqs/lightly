@@ -257,6 +257,7 @@ class BrowserDownloadFlow {
   final Future<T?> Function<T>(
     WidgetBuilder builder, {
     required bool barrierDismissible,
+    required bool keepPageLive,
   }) showDialog;
   final Future<bool> Function() openDownloads;
 }
@@ -1068,17 +1069,14 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             }
           }
 
-          return AlertDialog(
-            title: Row(
-              children: [
-                Expanded(child: Text(existing == null ? '已添加书签' : '编辑书签')),
-                IconButton(
-                  tooltip: '关闭书签弹窗',
-                  visualDensity: VisualDensity.compact,
-                  icon: const Icon(Icons.close, size: 20),
-                  onPressed: () => Navigator.pop(dialogContext),
-                ),
-              ],
+          return WindowAlertDialog(
+            title: Text(existing == null ? '已添加书签' : '编辑书签'),
+            closeTooltip: '关闭书签弹窗',
+            legacyCloseButton: IconButton(
+              tooltip: '关闭书签弹窗',
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(Icons.close, size: 20),
+              onPressed: () => Navigator.pop(dialogContext),
             ),
             constraints: const BoxConstraints.tightFor(width: 500),
             scrollable: true,
@@ -2328,7 +2326,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
   Future<void> _deleteBookmarkSelection(List<_BookmarkRow> rows) async {
     final confirmed = await _showTabDialog<bool>(
-      builder: (dialogContext) => AlertDialog(
+      builder: (dialogContext) => WindowAlertDialog(
         title: Text('删除所选的 ${rows.length} 个项目？'),
         content: const Text('所选文件夹及其子文件夹中的书签也会删除。'),
         actions: [
@@ -2524,7 +2522,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, refresh) {
           final uri = Uri.tryParse(url.trim());
-          return AlertDialog(
+          return WindowAlertDialog(
             title: const Text('新建书签'),
             content: Column(
               mainAxisSize: MainAxisSize.min,
@@ -2646,7 +2644,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             }
           }
 
-          return AlertDialog(
+          return WindowAlertDialog(
             title: Text(oldFolder == null ? '新建文件夹' : '重命名文件夹'),
             content: TextFormField(
               initialValue: name,
@@ -2690,7 +2688,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     var deleteBookmarks = false;
     final confirmed = await _showTabDialog<bool>(
       builder: (dialogContext) => StatefulBuilder(
-        builder: (_, refresh) => AlertDialog(
+        builder: (_, refresh) => WindowAlertDialog(
           title: Text('删除「$folder」？'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
@@ -5671,10 +5669,15 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       url,
       name,
       BrowserDownloadFlow(
-        showDialog: <T>(WidgetBuilder builder, {required bool barrierDismissible}) =>
+        showDialog: <T>(
+          WidgetBuilder builder, {
+          required bool barrierDismissible,
+          required bool keepPageLive,
+        }) =>
             _showTabDialog<T>(
               tabId: downloadsOpened ? _downloads : id,
               keepWebPageVisible: !downloadsOpened,
+              keepPageLive: keepPageLive && !downloadsOpened,
               useNativeWindow: false,
               barrierDismissible: barrierDismissible,
               builder: builder,
@@ -6492,6 +6495,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     int? tabId,
     bool hideNativePage = true,
     bool keepWebPageVisible = false,
+    bool keepPageLive = false,
     bool useNativeWindow = true,
     bool barrierDismissible = true,
     required WidgetBuilder builder,
@@ -6499,11 +6503,13 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     final id = tabId ?? _active;
     final navigator = _tabNavigators[id]?.currentState;
     if (navigator == null || !navigator.mounted) return null;
-    if (Platform.isWindows && useNativeWindow) {
+    final liveTab = keepPageLive && id >= 0 ? id : null;
+    if (Platform.isWindows && (useNativeWindow || liveTab != null)) {
       final native = await openWindowsDialog<T>(
         context: navigator.context,
         builder: builder,
         barrierDismissible: barrierDismissible,
+        tabId: liveTab,
       );
       if (native != null) return native.result;
       if (!mounted || !navigator.mounted) return null;
@@ -8000,7 +8006,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       final save = await _showTabDialog<bool>(
         tabId: id,
         keepWebPageVisible: true,
-        builder: (context) => AlertDialog(
+        builder: (context) => WindowAlertDialog(
           title: const Text('保存此站点的密码？'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
@@ -8064,7 +8070,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       final action = await _showTabDialog<String>(
         tabId: _settingsTab,
         builder: (dialogContext) => StatefulBuilder(
-          builder: (context, update) => AlertDialog(
+          builder: (context, update) => WindowAlertDialog(
             title: const Text('删除浏览数据'),
             content: SizedBox(
               width: 420,
@@ -8250,9 +8256,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       case BrowserPrivacyPage.privacyGuide:
         final next = await _showTabDialog<BrowserPrivacyPage>(
           tabId: _settingsTab,
-          builder: (dialogContext) => SimpleDialog(
-            title: const Text('隐私保护指南'),
-            children: [
+          builder: (dialogContext) {
+            const title = Text('隐私保护指南');
+            final options = [
               for (final (label, description, destination) in const [
                 ('清理浏览数据', '按需删除历史、Cookie 和网页缓存', BrowserPrivacyPage.clearBrowsingData),
                 ('检查跨站 Cookie', '查看拦截状态和网站例外', BrowserPrivacyPage.thirdPartyCookies),
@@ -8263,8 +8269,23 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                   onPressed: () => Navigator.pop(dialogContext, destination),
                   child: ListTile(title: Text(label), subtitle: Text(description)),
                 ),
-            ],
-          ),
+            ];
+            if (!FloatingDialogPresentation.enabled(dialogContext)) {
+              return SimpleDialog(title: title, children: options);
+            }
+            return FloatingDialogFrame(
+              title: title,
+              constraints: const BoxConstraints.tightFor(width: 420),
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: options,
+                ),
+              ),
+            );
+          },
         );
         if (mounted && next != null) await _openPrivacyPage(next);
     }

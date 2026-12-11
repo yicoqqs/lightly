@@ -231,7 +231,7 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
       context: context,
       useRootNavigator: false,
       builder: (context) => StatefulBuilder(
-        builder: (context, update) => AlertDialog(
+        builder: (context, update) => WindowAlertDialog(
           scrollable: true,
           title: const Text('清除这个网站的数据？'),
           content: SizedBox(
@@ -603,7 +603,7 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
   @override
   Widget build(BuildContext context) {
     final selected = _selected;
-    return AlertDialog(
+    return WindowAlertDialog(
       title: Row(
         children: [
           if (selected != null && widget.currentOrigin == null)

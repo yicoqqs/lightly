@@ -8,6 +8,7 @@ import 'package:cryptography/cryptography.dart';
 import 'package:flutter/material.dart';
 
 import 'desktop_paths.dart';
+import 'floating_dialog.dart';
 import 'video_download_dialog.dart';
 import 'windows_media_proxy.dart';
 
@@ -1397,7 +1398,7 @@ class _HlsVideoDialogState extends State<HlsVideoDialog> {
     builder: (context, snapshot) {
       final variants = snapshot.data;
       final failure = snapshot.error;
-      return AlertDialog(
+      return WindowAlertDialog(
         scrollable: true,
         icon: const Icon(Icons.video_file_outlined),
         title: Text(widget.dash ? 'DASH 视频下载' : 'HLS 视频下载'),

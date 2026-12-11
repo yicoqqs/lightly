@@ -159,8 +159,9 @@ Future<void> _showCastDevicePicker(
     builder: (context) => StatefulBuilder(
       builder: (context, update) => PopScope(
         canPop: !connecting,
-        child: AlertDialog(
+        child: WindowAlertDialog(
           title: const Text('切换投屏设备'),
+          canClose: !connecting,
           content: SizedBox(
             width: 360,
             height: 280,
@@ -334,9 +335,11 @@ class _CastRemotePageState extends State<CastRemotePage> {
     final native = await openWindowsDialog<void>(
       context: context,
       barrierDismissible: true,
-      builder: (_) => Dialog(
-        constraints: const BoxConstraints(maxWidth: 560),
-        child: _CastPlaylistSheet(session: session),
+      builder: (_) => FloatingDialogFrame(
+        title: const Text('播放列表'),
+        constraints: const BoxConstraints.tightFor(width: 560),
+        closeTooltip: '关闭播放列表',
+        child: _CastPlaylistSheet(session: session, showHeader: false),
       ),
     );
     if (native != null) {
@@ -656,9 +659,10 @@ class _CastRemotePageState extends State<CastRemotePage> {
 }
 
 class _CastPlaylistSheet extends StatefulWidget {
-  const _CastPlaylistSheet({required this.session});
+  const _CastPlaylistSheet({required this.session, this.showHeader = true});
 
   final CastSession session;
+  final bool showHeader;
 
   @override
   State<_CastPlaylistSheet> createState() => _CastPlaylistSheetState();
@@ -700,23 +704,29 @@ class _CastPlaylistSheetState extends State<_CastPlaylistSheet> {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Padding(
-                  padding: const EdgeInsets.only(left: 20, right: 12),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Text('播放列表', style: theme.textTheme.titleLarge),
-                      ),
-                      IconButton(
-                        tooltip: '关闭播放列表',
-                        onPressed: () => Navigator.pop(context),
-                        icon: const Icon(Icons.close),
-                      ),
-                    ],
+                if (widget.showHeader)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 20, right: 12),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text('播放列表', style: theme.textTheme.titleLarge),
+                        ),
+                        IconButton(
+                          tooltip: '关闭播放列表',
+                          onPressed: () => Navigator.pop(context),
+                          icon: const Icon(Icons.close),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  padding: EdgeInsets.fromLTRB(
+                    16,
+                    widget.showHeader ? 0 : 12,
+                    16,
+                    8,
+                  ),
                   child: SegmentedButton<VideoPlaylistMode>(
                     showSelectedIcon: false,
                     segments: const [

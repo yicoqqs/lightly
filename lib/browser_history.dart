@@ -471,7 +471,7 @@ class _BrowserHistoryPageState extends State<BrowserHistoryPage> {
               final confirmed = await showAppDialog<bool>(
                 context: context,
                 useRootNavigator: false,
-                builder: (dialogContext) => AlertDialog(
+                builder: (dialogContext) => WindowAlertDialog(
                   title: const Text('清除浏览历史？'),
                   content: Text(
                     hours == 0

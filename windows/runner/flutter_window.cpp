@@ -658,42 +658,79 @@ class FlutterWindow::TabDragPreview {
 
 class FlutterWindow::DialogWindow final : public Win32Window {
  public:
-  DialogWindow(FlutterWindow& owner, HWND parent, FlutterDesktopEngineRef engine)
-      : owner_(owner), parent_(parent), engine_(engine) {}
+  DialogWindow(FlutterWindow& owner, HWND parent, FlutterDesktopEngineRef engine,
+               std::optional<int32_t> tab, bool dismiss_on_page_input)
+      : owner_(owner), parent_(parent), engine_(engine), tab_(tab),
+        dismiss_on_page_input_(dismiss_on_page_input) {}
   ~DialogWindow() override { Destroy(); }
 
   int64_t view_id() const {
     return FlutterDesktopViewControllerGetViewId(controller_);
   }
   HWND parent() const { return parent_; }
+  std::optional<int32_t> tab() const { return tab_; }
+  bool modal() const { return !tab_; }
+  bool dismiss_on_page_input() const { return dismiss_on_page_input_; }
 
   void Activate() {
     SetActiveWindow(GetHandle());
     if (controller_) SetFocus(view_handle());
   }
 
+  void RequestClose() {
+    if (controller_ && owner_.dialog_channel_) {
+      owner_.dialog_channel_->InvokeMethod(
+          "closeRequested", std::make_unique<flutter::EncodableValue>(view_id()));
+    }
+  }
+
+  void PresentWithTab(HWND parent, bool visible) {
+    const auto bounds = owner_.DialogClientArea(parent, tab_);
+    visible = visible && !IsRectEmpty(&bounds);
+    if (!visible || parent != parent_) {
+      if (shadow_) ShowWindow(shadow_, SW_HIDE);
+      if (IsWindowVisible(GetHandle())) ShowWindow(GetHandle(), SW_HIDE);
+    }
+    if (parent != parent_) {
+      parent_ = parent;
+      SetWindowLongPtrW(GetHandle(), GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(parent_));
+      if (shadow_) {
+        SetWindowLongPtrW(shadow_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(parent_));
+      }
+    }
+    if (!visible || !ready_) return;
+    Layout();
+    // Leave focus on the page until the user interacts with the dialog.
+    if (!IsWindowVisible(GetHandle())) ShowWindow(GetHandle(), SW_SHOWNOACTIVATE);
+    UpdateCardShadow();
+  }
+
   void Layout() {
     const HWND window = GetHandle();
-    RECT bounds{};
-    if (!window || !GetClientRect(parent_, &bounds) || IsIconic(parent_)) return;
+    if (!window || IsIconic(parent_)) return;
+    auto bounds = owner_.DialogClientArea(parent_, tab_);
+    if (IsRectEmpty(&bounds)) return;
     MapWindowPoints(parent_, nullptr, reinterpret_cast<POINT*>(&bounds), 2);
     RECT current{};
     if (GetWindowRect(window, &current) && !EqualRect(&bounds, &current)) {
       SetWindowPos(window, nullptr, bounds.left, bounds.top,
                    bounds.right - bounds.left, bounds.bottom - bounds.top,
                    SWP_NOZORDER | SWP_NOACTIVATE);
+      PositionShadow();
     }
   }
 
-  bool ShowRegions(const flutter::EncodableList& regions) {
+  bool ShowRegions(const flutter::EncodableList& regions, int64_t shadow_index) {
     const HWND window = GetHandle();
     if (!window || !IsWindow(parent_) || regions.empty() || regions.size() > 16) {
       return false;
     }
     HRGN clip = CreateRectRgn(0, 0, 0, 0);
     if (!clip) return false;
-    for (const auto& region : regions) {
-      const auto* fields = std::get_if<flutter::EncodableList>(&region);
+    RECT shadow_rect{};
+    int shadow_radius = 0;
+    for (size_t index = 0; index < regions.size(); ++index) {
+      const auto* fields = std::get_if<flutter::EncodableList>(&regions[index]);
       if (!fields || fields->size() != 5) continue;
       int32_t rect[5]{};
       bool valid = true;
@@ -713,6 +750,10 @@ class FlutterWindow::DialogWindow final : public Win32Window {
       if (part) {
         CombineRgn(clip, clip, part, RGN_OR);
         DeleteObject(part);
+        if (static_cast<int64_t>(index) == shadow_index) {
+          shadow_rect = {rect[0], rect[1], rect[2], rect[3]};
+          shadow_radius = diameter / 2;
+        }
       }
     }
     RECT bounds{};
@@ -720,12 +761,20 @@ class FlutterWindow::DialogWindow final : public Win32Window {
       DeleteObject(clip);
       return false;
     }
+    card_bounds_ = shadow_rect;
+    card_radius_ = shadow_radius;
+    ready_ = true;
+    if (!modal()) {
+      owner_.SyncTabDialog(*this);
+      return true;
+    }
     if (!IsWindowVisible(window)) {
       disabled_parent_ = IsWindowEnabled(parent_) != FALSE;
       if (disabled_parent_) EnableWindow(parent_, FALSE);
       ShowWindow(window, SW_SHOW);
       Activate();
     }
+    UpdateCardShadow();
     return true;
   }
 
@@ -749,6 +798,9 @@ class FlutterWindow::DialogWindow final : public Win32Window {
   }
 
   void OnDestroy() override {
+    if (const HWND shadow = std::exchange(shadow_, nullptr)) {
+      DestroyWindow(shadow);
+    }
     const auto controller = std::exchange(controller_, nullptr);
     if (!controller) return;
     const auto id = FlutterDesktopViewControllerGetViewId(controller);
@@ -769,10 +821,7 @@ class FlutterWindow::DialogWindow final : public Win32Window {
     if (message == WM_ACTIVATE && LOWORD(wparam) != WA_INACTIVE &&
         owner_.ActivateOwnedDialog(window)) return 0;
     if (message == WM_CLOSE) {
-      if (controller_ && owner_.dialog_channel_) {
-        owner_.dialog_channel_->InvokeMethod(
-            "closeRequested", std::make_unique<flutter::EncodableValue>(view_id()));
-      }
+      RequestClose();
       return 0;
     }
     if (controller_ && message != WM_DESTROY) {
@@ -786,6 +835,98 @@ class FlutterWindow::DialogWindow final : public Win32Window {
   }
 
  private:
+  void UpdateCardShadow() {
+    if (IsRectEmpty(&card_bounds_)) {
+      if (shadow_) ShowWindow(shadow_, SW_HIDE);
+    } else {
+      UpdateShadow(card_bounds_, card_radius_);
+    }
+  }
+
+  void PositionShadow() {
+    if (!shadow_ || shadow_size_.cx == 0 || !IsWindowVisible(shadow_)) return;
+    POINT origin{shadow_rect_.left - shadow_padding_,
+                 shadow_rect_.top - shadow_padding_};
+    ClientToScreen(GetHandle(), &origin);
+    SetWindowPos(shadow_, GetHandle(), origin.x, origin.y, 0, 0,
+                 SWP_NOSIZE | SWP_NOACTIVATE);
+  }
+
+  void UpdateShadow(const RECT& rect, int radius) {
+    // The Flutter view is clipped to the dialog and its menus. A layered
+    // sibling lets the shadow extend over the owner without taking input.
+    if (!shadow_) {
+      shadow_ = CreateWindowExW(
+          WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+          L"STATIC", nullptr, WS_POPUP, 0, 0, 0, 0, parent_, nullptr,
+          GetModuleHandleW(nullptr), nullptr);
+      if (!shadow_) return;
+    }
+    shadow_rect_ = rect;
+    const int padding = MulDiv(24, GetDpiForWindow(GetHandle()), 96);
+    const SIZE size{rect.right - rect.left + padding * 2,
+                    rect.bottom - rect.top + padding * 2};
+    if (shadow_size_.cx != size.cx || shadow_size_.cy != size.cy ||
+        shadow_padding_ != padding || shadow_radius_ != radius) {
+      if (!RenderShadow(size, padding, radius)) {
+        ShowWindow(shadow_, SW_HIDE);
+        return;
+      }
+      shadow_size_ = size;
+      shadow_padding_ = padding;
+      shadow_radius_ = radius;
+    }
+    POINT origin{rect.left - padding, rect.top - padding};
+    ClientToScreen(GetHandle(), &origin);
+    SetWindowPos(shadow_, GetHandle(), origin.x, origin.y, 0, 0,
+                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  }
+
+  bool RenderShadow(SIZE size, int padding, int radius) {
+    if (padding <= 0) return false;
+    const HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) return false;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = size.cx;
+    info.bmiHeader.biHeight = -size.cy;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    const HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS,
+                                            &bits, nullptr, 0);
+    bool rendered = false;
+    if (bitmap && bits) {
+      const HGDIOBJ previous = SelectObject(dc, bitmap);
+      auto* pixel = static_cast<uint32_t*>(bits);
+      const double half_width = size.cx / 2.0;
+      const double half_height = size.cy / 2.0;
+      const double spread = padding * 0.75;
+      for (int y = 0; y < size.cy; ++y) {
+        const double dy = std::abs(y + 0.5 - half_height - padding / 4.0) -
+                          (half_height - padding - radius);
+        for (int x = 0; x < size.cx; ++x) {
+          const double dx = std::abs(x + 0.5 - half_width) -
+                            (half_width - padding - radius);
+          const double distance =
+              std::hypot(std::max(dx, 0.0), std::max(dy, 0.0)) +
+              std::min(std::max(dx, dy), 0.0) - radius;
+          const double fade = std::clamp(1.0 - distance / spread, 0.0, 1.0);
+          *pixel++ = static_cast<uint32_t>(72 * fade * fade) << 24;
+        }
+      }
+      POINT source{};
+      BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+      rendered = UpdateLayeredWindow(shadow_, nullptr, nullptr, &size, dc,
+                                     &source, 0, &blend, ULW_ALPHA) != FALSE;
+      SelectObject(dc, previous);
+    }
+    if (bitmap) DeleteObject(bitmap);
+    DeleteDC(dc);
+    return rendered;
+  }
+
   HWND view_handle() const {
     return FlutterDesktopViewGetHWND(FlutterDesktopViewControllerGetView(controller_));
   }
@@ -793,8 +934,18 @@ class FlutterWindow::DialogWindow final : public Win32Window {
   FlutterWindow& owner_;
   HWND parent_;
   FlutterDesktopEngineRef engine_;
+  const std::optional<int32_t> tab_;
+  const bool dismiss_on_page_input_;
   FlutterDesktopViewControllerRef controller_ = nullptr;
   bool disabled_parent_ = false;
+  bool ready_ = false;
+  RECT card_bounds_{};
+  int card_radius_ = 0;
+  HWND shadow_ = nullptr;
+  RECT shadow_rect_{};
+  SIZE shadow_size_{};
+  int shadow_padding_ = 0;
+  int shadow_radius_ = 0;
 };
 
 class FlutterWindow::DetachedBrowserWindow final : public Win32Window {
@@ -984,11 +1135,22 @@ void FlutterWindow::ClearTabPreviewRegion() {
   if (splitter && IsWindow(splitter)) SetWindowRgn(splitter, nullptr, TRUE);
 }
 
-bool FlutterWindow::DismissBookmarkMenuForInput(const MSG& message) {
+bool FlutterWindow::DismissBrowserPopupForInput(const MSG& message) {
   if (browser_channel_ &&
       (message.message == WM_LBUTTONDOWN || message.message == WM_RBUTTONDOWN ||
        message.message == WM_MBUTTONDOWN ||
        (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE))) {
+    for (const auto& [view, dialog] : dialog_windows_) {
+      if (!dialog->tab() || !dialog->dismiss_on_page_input() ||
+          !IsWindowVisible(dialog->GetHandle())) continue;
+      const auto tab = browser_tabs_.find(*dialog->tab());
+      if (tab == browser_tabs_.end()) continue;
+      const auto pane = tab->second.browser->GetHost()->GetWindowHandle();
+      if (pane && (message.hwnd == pane || IsChild(pane, message.hwnd))) {
+        dialog->RequestClose();
+        return true;
+      }
+    }
     for (const auto& [view, window] : detached_windows_) {
       if (!window->menu_pane ||
           (message.hwnd != window->menu_pane && !IsChild(window->menu_pane, message.hwnd))) continue;
@@ -1517,6 +1679,7 @@ int FlutterWindow::BrowserContentTop() {
 }
 
 void FlutterWindow::LayoutBrowserTab() {
+  SyncTabDialogs(active_browser_tab_);
   const auto active = browser_tabs_.find(active_browser_tab_);
   if (active == browser_tabs_.end() || !active->second.has_navigation ||
       !GetHandle()) return;
@@ -2079,6 +2242,7 @@ bool FlutterWindow::AssignDetachedTab(int32_t id, int64_t view) {
 }
 
 void FlutterWindow::LayoutDetachedTab(int32_t id) {
+  SyncTabDialogs(id);
   auto* detached = WindowForTab(id);
   const auto browser = browser_tabs_.find(id);
   if (!detached || browser == browser_tabs_.end()) return;
@@ -2176,6 +2340,7 @@ bool FlutterWindow::MoveBrowserTab(int32_t id, FlutterWindow& target, double x,
     pdf.key() = target_id;
     target.dropped_pdf_paths_.insert(std::move(pdf));
   }
+  CloseTabDialogs(id);
   if (id == active_browser_tab_) active_browser_tab_ = -2;
   if (detached && detached->active_tab == id) detached->active_tab = -2;
   detached_tabs_.erase(id);
@@ -2264,17 +2429,31 @@ void FlutterWindow::ConfigureDialogWindows() {
       const auto* engine_value = field("engine");
       const auto engine_id = engine_value ? engine_value->TryGetLongValue() : std::nullopt;
       const auto engine = engine_id ? FlutterDesktopEngineForId(*engine_id) : nullptr;
+      std::optional<int32_t> tab;
+      if (const auto* tab_value = field("tab")) {
+        const auto tab_id = tab_value->TryGetLongValue();
+        if (!tab_id || *tab_id < 0 || *tab_id > INT32_MAX ||
+            !browser_tabs_.contains(static_cast<int32_t>(*tab_id))) {
+          result->Success();
+          return;
+        }
+        tab = static_cast<int32_t>(*tab_id);
+      }
       if (!parent || !IsWindow(parent) || !engine) {
         result->Success();
         return;
       }
       // A second modal request for the same owner belongs above the current one.
-      for (const auto& [id, dialog] : dialog_windows_) {
-        if (dialog->parent() == parent && dialog->GetHandle()) {
-          parent = dialog->GetHandle();
+      if (!tab) {
+        for (const auto& [id, dialog] : dialog_windows_) {
+          if (dialog->modal() && dialog->parent() == parent && dialog->GetHandle()) {
+            parent = dialog->GetHandle();
+          }
         }
       }
-      auto dialog = std::make_unique<DialogWindow>(*this, parent, engine);
+      const auto* dismiss = field("dismissOnPageInput");
+      auto dialog = std::make_unique<DialogWindow>(
+          *this, parent, engine, tab, dismiss && *dismiss == EncodableValue(true));
       if (!dialog->Create(L"\u8F7B", {0, 0}, {320, 200})) {
         result->Success();
         return;
@@ -2289,8 +2468,10 @@ void FlutterWindow::ConfigureDialogWindows() {
       const auto id = value ? value->TryGetLongValue().value_or(-1) : -1;
       const auto dialog = dialog_windows_.find(id);
       const auto* bounds = std::get_if<EncodableList>(field("bounds"));
+      const auto* shadow = field("shadow");
       const bool shown = dialog != dialog_windows_.end() && bounds &&
-                         dialog->second->ShowRegions(*bounds);
+          dialog->second->ShowRegions(
+              *bounds, shadow ? shadow->TryGetLongValue().value_or(-1) : -1);
       result->Success(EncodableValue(shown));
       return;
     }
@@ -2303,6 +2484,45 @@ void FlutterWindow::ConfigureDialogWindows() {
     }
     result->NotImplemented();
   });
+}
+
+RECT FlutterWindow::DialogClientArea(HWND parent, std::optional<int32_t> tab) {
+  RECT area{};
+  if (!GetClientRect(parent, &area) || !tab) return area;
+  auto* detached = WindowForTab(*tab);
+  const UINT dpi = GetDpiForWindow(parent);
+  if (detached && parent == detached->GetHandle()) {
+    if (!detached->fullscreen) {
+      area.top = MulDiv(detached->browser_top, dpi, 96);
+      area.right -= MulDiv(detached->browser_right, dpi, 96);
+    }
+  } else if (!browser_fullscreen_) {
+    area.top = BrowserContentTop();
+    area.right -= MulDiv(quick_transfer_right_, dpi, 96);
+  }
+  return area;
+}
+
+void FlutterWindow::SyncTabDialog(DialogWindow& dialog) {
+  const auto id = *dialog.tab();
+  auto* detached = WindowForTab(id);
+  const HWND parent = detached ? detached->GetHandle() : GetHandle();
+  const bool show = IsPresentedTab(id) && IsWindowVisible(parent) && !IsIconic(parent);
+  dialog.PresentWithTab(parent, show);
+}
+
+void FlutterWindow::SyncTabDialogs(int32_t tab) {
+  for (const auto& [id, dialog] : dialog_windows_) {
+    if (dialog->tab() == tab) SyncTabDialog(*dialog);
+  }
+}
+
+void FlutterWindow::CloseTabDialogs(int32_t tab) {
+  std::vector<int64_t> views;
+  for (const auto& [id, dialog] : dialog_windows_) {
+    if (dialog->tab() == tab) views.push_back(id);
+  }
+  for (const auto view : views) CloseDialogWindow(view);
 }
 
 void FlutterWindow::CloseDialogWindow(int64_t view) {
@@ -2328,14 +2548,17 @@ void FlutterWindow::CloseOwnedDialogs(HWND owner) {
 
 void FlutterWindow::LayoutOwnedDialogs(HWND owner) {
   for (const auto& [id, dialog] : dialog_windows_) {
-    if (dialog->parent() == owner) dialog->Layout();
+    if (dialog->parent() != owner) continue;
+    if (dialog->modal()) dialog->Layout();
+    else SyncTabDialog(*dialog);
   }
 }
 
 bool FlutterWindow::ActivateOwnedDialog(HWND owner) {
   DialogWindow* active = nullptr;
   for (const auto& [id, dialog] : dialog_windows_) {
-    if (dialog->parent() == owner && IsWindowVisible(dialog->GetHandle())) {
+    if (dialog->modal() && dialog->parent() == owner &&
+        IsWindowVisible(dialog->GetHandle())) {
       active = dialog.get();
       owner = active->GetHandle();
     }
@@ -3415,7 +3638,8 @@ void FlutterWindow::ConfigureBrowserTabs() {
       const auto* source = source_entry == args->end() ? nullptr :
           std::get_if<std::string>(&source_entry->second);
       const bool showing_tab_dialog = id == -2 && source && *source == "tab_dialog";
-      const auto previous = browser_tabs_.find(active_browser_tab_);
+      const auto previous_id = active_browser_tab_;
+      const auto previous = browser_tabs_.find(previous_id);
       if (previous != browser_tabs_.end() && active_browser_tab_ != id) {
         if (browser_fullscreen_) {
           previous->second.browser->GetHost()->ExitFullscreen(true);
@@ -3426,9 +3650,11 @@ void FlutterWindow::ConfigureBrowserTabs() {
         ParkBrowserPane(pane);
       }
       active_browser_tab_ = id;
+      if (previous_id != id) SyncTabDialogs(previous_id);
       LayoutBrowserTab();
       if (showing_tab_dialog) lightly::RestoreFlutterCursor(GetHandle());
     } else if (method == "close") {
+      CloseTabDialogs(id);
       dropped_pdf_paths_.erase(id);
       pending_browser_tabs_.erase(id);
       if (const auto queued = queued_navigations_.find(id);

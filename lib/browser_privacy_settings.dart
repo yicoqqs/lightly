@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'browser_site_data.dart';
+import 'floating_dialog.dart';
 
 class BrowserPrivacySettingsDialog extends StatefulWidget {
   const BrowserPrivacySettingsDialog({
@@ -99,7 +100,7 @@ class _BrowserPrivacySettingsDialogState
     final exceptions =
         (_settings?['cookieExceptions'] as List?)?.whereType<String>().toList()
           ?..sort();
-    return AlertDialog(
+    return WindowAlertDialog(
       scrollable: true,
       title: Text(widget.cookies ? '第三方 Cookie' : '安全'),
       content: SizedBox(

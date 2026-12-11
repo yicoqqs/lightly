@@ -38,7 +38,7 @@ class FlutterWindow : public Win32Window {
   explicit FlutterWindow(const flutter::DartProject& project,
                          bool start_maximized = false, bool private_window = false);
   virtual ~FlutterWindow();
-  bool DismissBookmarkMenuForInput(const MSG& message);
+  bool DismissBrowserPopupForInput(const MSG& message);
   bool HasDetachedTabs() const { return !detached_windows_.empty(); }
   void PrepareInitialBrowserTab();
   void TraceCefInitializationResources(const CefInitializationTiming& timing);
@@ -62,6 +62,10 @@ class FlutterWindow : public Win32Window {
   void LayoutOwnedDialogs(HWND owner);
   bool ActivateOwnedDialog(HWND owner);
   class DialogWindow;
+  RECT DialogClientArea(HWND parent, std::optional<int32_t> tab);
+  void SyncTabDialog(DialogWindow& dialog);
+  void SyncTabDialogs(int32_t tab);
+  void CloseTabDialogs(int32_t tab);
   std::map<int64_t, std::unique_ptr<DialogWindow>> dialog_windows_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> dialog_channel_;
   bool CreateBrowserTab(int32_t id, std::string url);

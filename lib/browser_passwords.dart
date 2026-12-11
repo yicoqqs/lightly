@@ -141,7 +141,7 @@ class _BrowserPasswordsPageState extends State<BrowserPasswordsPage> {
     final choice = await showAppDialog<String>(
       context: context,
       useRootNavigator: false,
-      builder: (context) => AlertDialog(
+      builder: (context) => WindowAlertDialog(
         title: const Text('导入旧密码'),
         content: const Text(
           '选择以前导出的密码 CSV 文件。'
@@ -265,7 +265,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     final confirmed = await showAppDialog<bool>(
       context: context,
       useRootNavigator: false,
-      builder: (context) => AlertDialog(
+      builder: (context) => WindowAlertDialog(
         title: const Text('删除已保存的密码？'),
         content: Text('${login.site}\n${login.username}'),
         actions: [
@@ -651,7 +651,8 @@ class _LoginDialogState extends State<_LoginDialog> {
     final canEdit = !_loading && !_readFailed && !_saving;
     return PopScope(
       canPop: !_saving,
-      child: AlertDialog(
+      child: WindowAlertDialog(
+        canClose: !_saving,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
         titlePadding: const EdgeInsets.fromLTRB(24, 24, 24, 20),
         contentPadding: const EdgeInsets.fromLTRB(24, 0, 24, 8),

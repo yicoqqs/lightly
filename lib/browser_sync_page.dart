@@ -98,7 +98,7 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
     final confirmed = await showAppDialog<bool>(
       context: context,
       useRootNavigator: false,
-      builder: (context) => AlertDialog(
+      builder: (context) => WindowAlertDialog(
         title: const Text('处理同步冲突'),
         content: Text(
           local
@@ -125,7 +125,7 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
     final confirmed = await showAppDialog<bool>(
       context: context,
       useRootNavigator: false,
-      builder: (context) => AlertDialog(
+      builder: (context) => WindowAlertDialog(
         title: const Text('确认处理冲突'),
         content: Text(
           '按你的选择处理 ${selections.length} 项冲突，然后合并并同步其他修改。密码和会话内容始终保持隐藏。',
@@ -151,7 +151,7 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
     final confirmed = await showAppDialog<bool>(
       context: context,
       useRootNavigator: false,
-      builder: (context) => AlertDialog(
+      builder: (context) => WindowAlertDialog(
         title: const Text('断开同步并清除本机数据？'),
         content: const Text(
           '将删除本机所有书签、浏览历史、网站登录密码和夸克登录会话，并将浏览器及下载设置恢复默认。\n\n同时删除全部本地同步信息，包括 Key、同步密码、设备标识、同步记录和待同步数据。\n\n此操作不可恢复。云端数据和已下载的文件不会删除。',
@@ -191,7 +191,7 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
     final confirmed = await showAppDialog<bool>(
       context: context,
       useRootNavigator: false,
-      builder: (context) => AlertDialog(
+      builder: (context) => WindowAlertDialog(
         title: const Text('以云端数据为准？'),
         content: const Text(
           '将按已保存的同步配置读取云端版本，恢复本机的书签、保存的密码、可同步的设置和网盘会话。'

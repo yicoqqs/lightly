@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'cloud_share.dart';
 import 'file_icon.dart';
 import 'file_preview_list.dart';
+import 'floating_download_dialog.dart';
 import 'quark_share.dart';
 import 'transfer_format.dart';
 
@@ -204,47 +205,19 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
     final breadcrumb = [root, ..._path.map((entry) => entry.name)].join(' / ');
     final busy = _loading || _expanding;
 
-    return Dialog(
-      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      clipBehavior: Clip.antiAlias,
+    return FloatingDownloadDialog(
+      title: heading,
+      subtitle: title?.isNotEmpty == true ? title : null,
+      leading: fileIconTile(colors, 'cloud', highlighted: true),
+      closeTooltip: '关闭预览',
+      width: 640,
       child: SizedBox(
-        width: 640,
-        height: 540,
+        height: 486,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 10, 10, 8),
-              child: Row(
-                children: [
-                  fileIconTile(colors, 'cloud', highlighted: true),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        if (title != null && title.isNotEmpty)
-                          Text(heading, style: theme.textTheme.labelMedium),
-                        Text(
-                          title?.isNotEmpty == true ? title! : heading,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.titleMedium,
-                        ),
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: '关闭预览',
-                    onPressed: () => Navigator.pop(context),
-                    icon: const Icon(Icons.close),
-                  ),
-                ],
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
               child: !_loaded
                   ? Row(
                       children: [

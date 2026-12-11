@@ -7,6 +7,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
+import 'floating_dialog.dart';
+
+export 'floating_dialog.dart'
+    show FloatingDialogFrame, FloatingDialogPresentation, WindowAlertDialog;
+
 const _channel = MethodChannel('clear_download/dialog_window');
 
 Future<T?> showAppDialog<T>({
@@ -34,11 +39,12 @@ Future<WindowsDialogResult<T>?> openWindowsDialog<T>({
   required BuildContext context,
   required WidgetBuilder builder,
   required bool barrierDismissible,
+  int? tabId,
 }) async {
   if (!Platform.isWindows) return null;
   final host = context.findAncestorStateOfType<_WindowsDialogHostState>();
   if (host == null) return null;
-  return host.open<T>(context, builder, barrierDismissible);
+  return host.open<T>(context, builder, barrierDismissible, tabId: tabId);
 }
 
 class WindowsDialogResult<T> {
@@ -81,8 +87,9 @@ class _WindowsDialogHostState extends State<WindowsDialogHost> {
   Future<WindowsDialogResult<T>?> open<T>(
     BuildContext source,
     WidgetBuilder builder,
-    bool barrierDismissible,
-  ) async {
+    bool barrierDismissible, {
+    int? tabId,
+  }) async {
     final themes = InheritedTheme.capture(from: source, to: context);
     final direction = Directionality.of(source);
     final int? id;
@@ -90,6 +97,10 @@ class _WindowsDialogHostState extends State<WindowsDialogHost> {
       id = await _channel.invokeMethod<int>('create', {
         'owner': View.of(source).viewId,
         'engine': WidgetsBinding.instance.platformDispatcher.engineId,
+        if (tabId != null) ...{
+          'tab': tabId,
+          'dismissOnPageInput': barrierDismissible,
+        },
       });
     } on PlatformException {
       return null;
@@ -219,6 +230,7 @@ typedef _WindowRect = (int, int, int, int, int);
 
 class _DialogContentState<T> extends State<_DialogContent<T>> {
   List<_WindowRect> _lastBounds = const [];
+  int? _lastShadow;
 
   @override
   void initState() {
@@ -237,7 +249,8 @@ class _DialogContentState<T> extends State<_DialogContent<T>> {
         barrierColor: Colors.transparent,
         barrierDismissible: dialog.barrierDismissible,
         animationStyle: AnimationStyle.noAnimation,
-        builder: dialog.builder,
+        builder: (_) =>
+            FloatingDialogPresentation(child: Builder(builder: dialog.builder)),
       ),
     );
     if (mounted) await widget.onClosed(result);
@@ -255,6 +268,7 @@ class _DialogContentState<T> extends State<_DialogContent<T>> {
     final view = widget.dialog.view;
     final scale = view.devicePixelRatio;
     final bounds = <_WindowRect>[];
+    int? shadow;
 
     // Clip the host window to the dialog and any menus opened in its Navigator.
     // The full viewport gives menus room to open beyond the dialog's edges.
@@ -274,6 +288,10 @@ class _DialogContentState<T> extends State<_DialogContent<T>> {
             final radius = shape is RoundedRectangleBorder
                 ? shape.borderRadius.resolve(widget.dialog.direction).topLeft.x
                 : 0.0;
+            if (element.findAncestorWidgetOfExactType<FloatingDialogFrame>() !=
+                null) {
+              shadow = bounds.length;
+            }
             bounds.add((
               (rect.left * scale).floor(),
               (rect.top * scale).floor(),
@@ -289,18 +307,23 @@ class _DialogContentState<T> extends State<_DialogContent<T>> {
     }
 
     widget.dialog.navigator.currentContext?.visitChildElements(visit);
-    if (bounds.isEmpty || listEquals(_lastBounds, bounds)) return;
+    if (bounds.isEmpty ||
+        (listEquals(_lastBounds, bounds) && _lastShadow == shadow)) {
+      return;
+    }
     _lastBounds = bounds;
-    unawaited(_showBounds(bounds));
+    _lastShadow = shadow;
+    unawaited(_showBounds(bounds, shadow));
   }
 
-  Future<void> _showBounds(List<_WindowRect> bounds) async {
+  Future<void> _showBounds(List<_WindowRect> bounds, int? shadow) async {
     final visible = widget.dialog.visible;
     var shown = false;
     try {
       shown =
           await _channel.invokeMethod<bool>('layout', {
             'id': widget.dialog.view.viewId,
+            if (shadow != null) 'shadow': shadow,
             'bounds': [
               for (final (left, top, right, bottom, radius) in bounds)
                 [left, top, right, bottom, radius],

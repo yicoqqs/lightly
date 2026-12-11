@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'floating_dialog.dart';
 import 'page_translation_values.dart';
 
 class PageTranslationException implements Exception {
@@ -374,7 +375,7 @@ class PageTranslationComparisonDialog extends StatelessWidget {
     final heading = theme.textTheme.titleSmall;
     final mismatches = PageTranslationValues(comparison.original)
         .unmatched(comparison.translation);
-    return AlertDialog(
+    return WindowAlertDialog(
       title: const Text('段落对照'),
       scrollable: true,
       content: SizedBox(

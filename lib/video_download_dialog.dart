@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'floating_dialog.dart';
+
 typedef VideoSelection = ({
   Uri url,
   Uri? audioUrl,
@@ -22,7 +24,7 @@ class VideoDownloadDialog<T> extends StatelessWidget {
   final bool forCasting;
 
   @override
-  Widget build(BuildContext context) => AlertDialog(
+  Widget build(BuildContext context) => WindowAlertDialog(
     scrollable: true,
     icon: const Icon(Icons.video_file_outlined),
     title: Text('$site视频解析'),

@@ -142,7 +142,7 @@ class _VideoPlaybackRecordsDialogState extends State<VideoPlaybackRecordsDialog>
     final confirmed = await showAppDialog<bool>(
       context: context,
       useRootNavigator: false,
-      builder: (dialogContext) => AlertDialog(
+      builder: (dialogContext) => WindowAlertDialog(
         title: const Text('清空播放记录？'),
         actions: [
           TextButton(
@@ -176,7 +176,7 @@ class _VideoPlaybackRecordsDialogState extends State<VideoPlaybackRecordsDialog>
       final matches = records
           .where((record) => matchesBrowserSearch(_terms, record.title, ''))
           .toList();
-      return AlertDialog(
+      return WindowAlertDialog(
         title: const Text('播放记录'),
         content: SizedBox(
           width: 460,
