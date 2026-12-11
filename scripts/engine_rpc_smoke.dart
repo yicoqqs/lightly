@@ -69,7 +69,7 @@ Future<void> main() async {
     if (status['retryCount'] != 0 || status['rangeSupported'] != true) {
       throw StateError('HTTP 诊断信息异常');
     }
-    for (final count in [16, 32, 8]) {
+    for (final count in [16, 32, 8, if (Platform.isWindows) 2048]) {
       await engine.changeConnections(gid, count);
       final changed = await engine.status(gid);
       if (changed['configuredConnections'] != count) {
@@ -101,8 +101,12 @@ Future<void> main() async {
     final singleGid = await engine.add(
       'http://127.0.0.1:${server.port}/single.bin',
       directory: directory,
-      connections: 4,
+      connections: Platform.isWindows ? 2048 : 4,
     );
+    if (Platform.isWindows &&
+        (await engine.status(singleGid))['configuredConnections'] != 2048) {
+      throw StateError('新建任务未保留 2048 个连接的配置');
+    }
     for (var attempt = 0; attempt < 300; attempt++) {
       final single = await engine.status(singleGid);
       if (single['status'] == 'complete') break;

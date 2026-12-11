@@ -7,6 +7,7 @@ import 'package:cryptography/cryptography.dart';
 
 import 'amule_engine.dart';
 import 'desktop_paths.dart';
+import 'download_settings.dart';
 import 'ed2k_engine.dart';
 import 'quark_share.dart';
 
@@ -253,7 +254,7 @@ class DownloadEngine {
   }) async {
     final options = <String, String>{
       if (directory != null) 'dir': directory,
-      'split': '${connections.clamp(1, 32)}',
+      'split': '${connections.clamp(1, DownloadSettings.maxTaskConnections)}',
       if (sha256 != null && sha256.isNotEmpty) 'sha256': sha256,
       if (filename != null && filename.isNotEmpty) 'out': filename,
     };
@@ -274,7 +275,7 @@ class DownloadEngine {
             [source],
             {
               'dir': directory,
-              'split': '${connections.clamp(1, 32)}',
+              'split': '${connections.clamp(1, DownloadSettings.maxTaskConnections)}',
               'douyinTitle': title,
             },
           ])
@@ -292,7 +293,7 @@ class DownloadEngine {
             [source],
             {
               'dir': directory,
-              'split': '${connections.clamp(1, 32)}',
+              'split': '${connections.clamp(1, DownloadSettings.maxTaskConnections)}',
               'bilibiliTitle': title,
               if (audio != null) 'bilibiliAudio': audio,
               if (audioBackups.isNotEmpty) 'bilibiliAudioBackups': audioBackups,
@@ -329,7 +330,10 @@ class DownloadEngine {
   }) async =>
       await call(session == null ? 'addQuarkCloudFile' : 'addQuarkShareFile', [
             [source],
-            {'dir': directory, 'split': '${connections.clamp(1, 32)}'},
+            {
+              'dir': directory,
+              'split': '${connections.clamp(1, DownloadSettings.maxTaskConnections)}',
+            },
             _quarkFileInfo(session, file),
           ])
           as String;
@@ -343,7 +347,10 @@ class DownloadEngine {
   }) async =>
       await call('addCloudShareFile', [
             [source],
-            {'dir': directory, 'split': '${connections.clamp(1, 32)}'},
+            {
+              'dir': directory,
+              'split': '${connections.clamp(1, DownloadSettings.maxTaskConnections)}',
+            },
             _cloudShareFile(file, passcode),
           ])
           as String;

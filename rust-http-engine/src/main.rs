@@ -28,6 +28,8 @@ mod linux_credentials;
 #[cfg(target_os = "macos")]
 mod macos_credentials;
 
+const MAX_HTTP_CONNECTIONS: usize = if cfg!(windows) { 2048 } else { 32 };
+
 fn valid_hash(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
@@ -554,6 +556,13 @@ enum SegmentOutcome {
     Yielded,
 }
 
+fn download_read_buffer_size(connections: usize) -> usize {
+    const MAX_BUFFER_PER_CONNECTION: usize = 512 * 1024;
+    const BUFFER_BUDGET_PER_TASK: usize = 128 * 1024 * 1024;
+    (BUFFER_BUDGET_PER_TASK / connections.clamp(1, MAX_HTTP_CONNECTIONS))
+        .min(MAX_BUFFER_PER_CONNECTION)
+}
+
 fn download_segment_once(
     task: Shared,
     index: usize,
@@ -562,7 +571,7 @@ fn download_segment_once(
     quark_download: Option<&quark::Download>,
     douyin_cdn: Option<&reqwest::Url>,
 ) -> Result<SegmentOutcome, String> {
-    let (source, part_path, segment, ranged, total, validator, io_lock, http_limit) = {
+    let (source, part_path, segment, ranged, total, validator, io_lock, http_limit, buffer_size) = {
         let t = task.lock().map_err(|e| e.to_string())?;
         (
             t.source.clone(),
@@ -573,6 +582,7 @@ fn download_segment_once(
             t.validator.clone(),
             t.io_lock.clone(),
             t.http_limit.clone(),
+            download_read_buffer_size(if t.range_supported { t.connections } else { 1 }),
         )
     };
     if total > 0 && segment.done >= segment.end - segment.start + 1 {
@@ -635,7 +645,7 @@ fn download_segment_once(
         .map_err(|e| e.to_string())?;
     file.seek(SeekFrom::Start(segment.start + segment.done))
         .map_err(|e| e.to_string())?;
-    let mut buffer = vec![0_u8; 512 * 1024];
+    let mut buffer = vec![0_u8; buffer_size];
     loop {
         {
             let t = task.lock().map_err(|e| e.to_string())?;
@@ -1179,7 +1189,11 @@ fn run_inner(
             })
             .collect::<VecDeque<_>>();
         let count = if t.range_supported && !pending.is_empty() {
-            t.connections.min(worker_limit)
+            let remaining = t.total.saturating_sub(t.completed);
+            let useful_workers = remaining
+                .div_ceil(MIN_TAIL_BLOCK)
+                .max(pending.len() as u64);
+            (t.connections.clamp(1, worker_limit) as u64).min(useful_workers) as usize
         } else {
             1
         };
@@ -1194,7 +1208,7 @@ fn run_inner(
         let state_dir = state_dir.to_path_buf();
         let quark_download = quark_download.clone();
         let douyin_cdn = douyin_cdn.clone();
-        workers.push(thread::spawn(move || loop {
+        let worker = thread::Builder::new().spawn(move || loop {
             let index = {
                 let mut pending = queue.lock().map_err(|e| e.to_string())?;
                 let mut t = shared.lock().map_err(|e| e.to_string())?;
@@ -1253,7 +1267,12 @@ fn run_inner(
             if t.status != "active" || t.generation != generation {
                 return Ok(());
             }
-        }));
+        });
+        match worker {
+            Ok(worker) => workers.push(worker),
+            Err(error) if workers.is_empty() => return Err(format!("无法创建下载线程：{error}")),
+            Err(_) => break,
+        }
     }
     let mut failure = None;
     for worker in workers {
@@ -1662,7 +1681,7 @@ fn rpc(
                 .and_then(Value::as_str)
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(8)
-                .clamp(1, 32);
+                .clamp(1, MAX_HTTP_CONNECTIONS);
             let expected_sha256 = options
                 .get("sha256")
                 .and_then(Value::as_str)
@@ -1857,8 +1876,8 @@ fn rpc(
             let count = params
                 .get(1)
                 .and_then(Value::as_u64)
-                .filter(|n| (1..=32).contains(n))
-                .ok_or("连接数必须为 1 到 32")? as usize;
+                .filter(|n| (1..=MAX_HTTP_CONNECTIONS as u64).contains(n))
+                .ok_or_else(|| format!("连接数必须为 1 到 {MAX_HTTP_CONNECTIONS}"))? as usize;
             let shared = tasks.get(gid).ok_or("任务不存在")?.clone();
             let mut t = shared.lock().map_err(|e| e.to_string())?;
             if !["active", "waiting", "paused", "error"].contains(&t.status.as_str()) {
@@ -1960,13 +1979,14 @@ fn http_worker_limit() -> usize {
     }
     // Reserve descriptors for the RPC server, probes, and task state. Budget for
     // a socket, a file, and a spare descriptor per worker with all slots in use.
-    (limit.rlim_cur.saturating_sub(64) / (MAX_DOWNLOAD_TASKS as u64 * 3)).clamp(1, 32)
+    (limit.rlim_cur.saturating_sub(64) / (MAX_DOWNLOAD_TASKS as u64 * 3))
+        .clamp(1, MAX_HTTP_CONNECTIONS as u64)
         as usize
 }
 
 #[cfg(not(target_os = "macos"))]
 fn http_worker_limit() -> usize {
-    32
+    MAX_HTTP_CONNECTIONS
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

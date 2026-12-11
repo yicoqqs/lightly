@@ -882,6 +882,51 @@ void main() {
     expect(copied, url);
   });
 
+  testWidgets('an existing HTTP task can set 2048 connections independently', (
+    tester,
+  ) async {
+    final engine = FakeDownloadEngine()..currentStatus = 'active';
+    final settings = testSettings();
+    final defaultConnections = settings.load().connections;
+    final history = TaskHistoryStore.memory()
+      ..save([
+        {
+          'source': 'https://example.com/sample.zip',
+          'kind': 'HTTP 文件',
+          'gid': 'http-connection-test',
+          'state': 'active',
+          'connections': 8,
+        },
+      ]);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DownloadHome(
+          downloadEngine: engine,
+          historyStore: history,
+          settingsStore: settings,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.text('sample.zip'),
+      kind: PointerDeviceKind.mouse,
+      buttons: kSecondaryMouseButton,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('调整连接数'));
+    await tester.pumpAndSettle();
+    final maximum = find.widgetWithText(CheckedPopupMenuItem<int>, '2048 个连接');
+    await tester.ensureVisible(maximum);
+    await tester.pump();
+    await tester.tap(maximum.hitTestable());
+    await tester.pumpAndSettle();
+
+    expect(engine.taskConnections, {'http-connection-test': 2048});
+    expect(history.load().single['connections'], 2048);
+    expect(settings.load().connections, defaultConnections);
+  }, skip: !Platform.isWindows);
+
   testWidgets('puts TV casting below playback in video task menus', (
     tester,
   ) async {
@@ -1600,6 +1645,12 @@ class FakeDownloadEngine extends DownloadEngine {
   final submittedHttpUrls = <String>[];
   String? submittedDirectory;
   int? submittedConnections;
+  final taskConnections = <String, int>{};
+
+  @override
+  Future<void> changeConnections(String gid, int count) async {
+    taskConnections[gid] = count;
+  }
   String? resolvedMagnet;
   List<int>? submittedFileIndices;
   bool pauseCalled = false;

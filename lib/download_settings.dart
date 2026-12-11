@@ -30,6 +30,24 @@ enum CompletedSort {
 typedef CompletedView = ({CompletedSort sort, bool byFolder});
 
 class DownloadSettings {
+  static const _maxWindowsTaskConnections = 2048;
+  static final maxTaskConnections = Platform.isWindows
+      ? _maxWindowsTaskConnections
+      : 32;
+  static const taskConnectionPresets = [
+    1,
+    4,
+    8,
+    16,
+    32,
+    64,
+    128,
+    256,
+    512,
+    1024,
+    _maxWindowsTaskConnections,
+  ];
+
   static const maxTaskLimit = 50;
 
   const DownloadSettings({

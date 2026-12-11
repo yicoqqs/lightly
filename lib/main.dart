@@ -3234,13 +3234,17 @@ class _DownloadHomeState extends State<DownloadHome> {
         final count = await showMenu<int>(
           context: context,
           position: position,
+          color: Theme.of(context).colorScheme.surface,
+          surfaceTintColor: Colors.transparent,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
           items: [
-            for (final count in [1, 4, 8, 16, 32])
-              CheckedPopupMenuItem(
-                value: count,
-                checked: task.connections == count,
-                child: Text('$count 个连接'),
-              ),
+            for (final count in DownloadSettings.taskConnectionPresets)
+              if (count <= DownloadSettings.maxTaskConnections)
+                CheckedPopupMenuItem(
+                  value: count,
+                  checked: task.connections == count,
+                  child: Text('$count 个连接'),
+                ),
           ],
         );
         if (count != null &&
