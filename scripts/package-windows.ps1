@@ -15,9 +15,9 @@ $rustBinary = if ($UseLocalBuild) {
     Join-Path $projectRoot 'rust-http-engine/target/release/clear_http_engine.exe'
 }
 $package = Join-Path (Join-Path $projectRoot 'dist') $StageName
-foreach ($file in 'lightly.exe', 'lightly.dll', 'lightly_cleanup.exe', 'flutter_windows.dll', 'data/app.so', 'data/icudtl.dat', 'libcef.dll', 'icudtl.dat', 'resources.pak', 'locales/en-US.pak', 'CEF-LICENSE.txt', 'CEF-CREDITS.html') {
+foreach ($file in 'lightly.exe', 'lightly.dll', 'lightly_cleanup.exe', 'clear_video_player.dll', 'libmpv-2.dll', 'flutter_windows.dll', 'data/app.so', 'data/icudtl.dat', 'libcef.dll', 'icudtl.dat', 'resources.pak', 'locales/en-US.pak', 'CEF-LICENSE.txt', 'CEF-CREDITS.html') {
     if (!(Test-Path -LiteralPath (Join-Path $release $file))) {
-        throw "Missing Windows CEF build output: $file"
+        throw "Missing Windows build output: $file"
     }
 }
 if (!$UseLocalBuild -and !(Test-Path $cargo)) { throw 'Rust 工具链缺失，请先安装 Rust' }

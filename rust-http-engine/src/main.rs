@@ -209,7 +209,7 @@ struct Task {
     #[serde(skip, default = "new_io_lock")]
     io_lock: Arc<RwLock<()>>,
     #[serde(skip)]
-    preview_offset: Option<(u64, Instant)>,
+    preview_request: Option<preview::RangeRequest>,
     #[serde(skip)]
     http_limit: Arc<Mutex<HttpLimit>>,
 }
@@ -1162,6 +1162,7 @@ fn run_inner(
         t.range_supported = prepared.range_supported;
         t.validator = prepared.validator;
         t.segments = prepared.segments;
+        t.preview_request = None;
         if t.range_supported {
             rebuild_range_gaps(&mut t.segments);
         }
@@ -1797,7 +1798,7 @@ fn rpc(
                 diagnostics: HashMap::new(),
                 recent_requests: VecDeque::new(),
                 io_lock: new_io_lock(),
-                preview_offset: None,
+                preview_request: None,
                 http_limit: http_limit.clone(),
             };
             save(&task, state_dir)?;
@@ -1849,11 +1850,12 @@ fn rpc(
         }
         "previewReady" => {
             let gid = params.first().and_then(Value::as_str).ok_or("缺少任务 ID")?;
-            let task = tasks.get(gid).ok_or("任务不存在")?.lock()
+            let mut task = tasks.get(gid).ok_or("任务不存在")?.lock()
                 .map_err(|e| e.to_string())?;
             if !preview::supported(&task) {
                 return Err("请等待下载开始并取得文件大小，分轨视频需要下载完成后播放".into());
             }
+            preview::prioritize_mp4_index(&mut task);
             Ok(json!(true))
         }
         "tellStatus" => {
