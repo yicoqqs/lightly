@@ -9,6 +9,10 @@ import 'desktop_paths.dart';
 enum CastTranscodeResolution { compatible, source }
 
 class CastTranscode {
+  static const encodedFrameRate = 30;
+  static const compatibleWidth = 1280;
+  static const compatibleHeight = 720;
+
   const CastTranscode({
     required this.start,
     required this.rate,
@@ -24,6 +28,12 @@ class CastTranscode {
   final bool copyVideo;
   final bool copyAudio;
   final Duration? sourceDuration;
+
+  int? get videoFrameRate => copyVideo ? null : encodedFrameRate;
+  int? get maxVideoWidth =>
+      !copyVideo && resolution == CastTranscodeResolution.compatible
+      ? compatibleWidth
+      : null;
 
   Duration sourceTime(Duration streamTime) => start + Duration(
     microseconds: (streamTime.inMicroseconds * rate).round(),
@@ -88,7 +98,8 @@ class _CastEncoder {
     }
     final rate = settings.rate;
     final compatible = settings.resolution == CastTranscodeResolution.compatible;
-    final filter = 'setpts=PTS/$rate,fps=30';
+    final filter = 'setpts=PTS/$rate,fps=${CastTranscode.encodedFrameRate}';
+    final maxWidth = settings.maxVideoWidth;
     return Process.start(ffmpegExecutable, [
       '-hide_banner', '-loglevel', 'error', '-nostdin',
       '-ss', _seconds(start ?? settings.start),
@@ -97,8 +108,9 @@ class _CastEncoder {
       '-map', '0:V:0', '-map', audioStream == null ? '0:a:0?' : '0:$audioStream',
       if (settings.copyVideo) ...['-c:v', 'copy'] else ...[
         '-vf',
-        compatible
-            ? "$filter,scale=w='min(1280,iw)':h='min(720,ih)'"
+        maxWidth != null
+            ? "$filter,scale=w='min($maxWidth,iw)'"
+                ":h='min(${CastTranscode.compatibleHeight},ih)'"
                 ':force_original_aspect_ratio=decrease:force_divisible_by=2'
             : filter,
         '-c:v', 'libx264', '-preset', compatible ? 'veryfast' : 'superfast',
@@ -134,6 +146,7 @@ class _CastEncoder {
   }
 
   List<int> get firstChunk => _chunks.current;
+  Future<int> get exitCode => _process.exitCode;
 
   Stream<List<int>> remainingOutput() async* {
     while (await _chunks.moveNext()) {
@@ -192,6 +205,8 @@ class CastServer {
   _CastEncoder? _preparedEncoder;
   File? _indexedFile;
   int _timeSeekRequests = 0;
+  int _transcodeRequests = 0;
+  bool _transcodeReachedEnd = false;
   CastTimeSeek? _remoteSeek;
   bool _closed = false;
   final HttpClient _client = HttpClient()
@@ -329,6 +344,7 @@ class CastServer {
   bool get copiesAudio => transcode?.copyAudio == true;
 
   CastTimeSeek? get remoteSeek => _remoteSeek;
+  bool get transcodeReachedEnd => _transcodeReachedEnd;
 
   Duration? get resourceDuration {
     final settings = transcode;
@@ -759,6 +775,8 @@ class CastServer {
       return;
     }
     final seekRequest = offset == null ? null : ++_timeSeekRequests;
+    final transcodeRequest = ++_transcodeRequests;
+    _transcodeReachedEnd = false;
     var encoder = _preparedEncoder;
     _preparedEncoder = null;
     if (encoder != null && (sourceStart != settings.start || limit != null)) {
@@ -780,6 +798,12 @@ class CastServer {
       if (!_transcodeStarted.isCompleted) _transcodeStarted.complete();
       await response.addStream(encoder.remainingOutput());
       await response.close();
+      if (limit == null &&
+          await encoder.exitCode == 0 &&
+          !_closed &&
+          transcodeRequest == _transcodeRequests) {
+        _transcodeReachedEnd = true;
+      }
     } finally {
       _releaseEncoder(encoder);
     }

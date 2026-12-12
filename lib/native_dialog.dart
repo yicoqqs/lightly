@@ -17,21 +17,29 @@ const _channel = MethodChannel('clear_download/dialog_window');
 Future<T?> showAppDialog<T>({
   required BuildContext context,
   required WidgetBuilder builder,
-  bool useRootNavigator = true,
+  bool useRootNavigator = false,
   bool barrierDismissible = true,
+  bool useNativeWindow = false,
 }) async {
-  final native = await openWindowsDialog<T>(
-    context: context,
-    builder: builder,
-    barrierDismissible: barrierDismissible,
-  );
-  if (native != null) return native.result;
+  if (useNativeWindow) {
+    final native = await openWindowsDialog<T>(
+      context: context,
+      builder: builder,
+      barrierDismissible: barrierDismissible,
+    );
+    if (native != null) return native.result;
+  }
   if (!context.mounted) return null;
+  final floating = !useNativeWindow &&
+      (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
   return showDialog<T>(
     context: context,
-    builder: builder,
+    builder: floating
+        ? (_) => FloatingDialogPresentation(child: Builder(builder: builder))
+        : builder,
     useRootNavigator: useRootNavigator,
     barrierDismissible: barrierDismissible,
+    barrierColor: floating ? const Color(0x38251C22) : null,
   );
 }
 

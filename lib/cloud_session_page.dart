@@ -68,6 +68,7 @@ class _CloudSessionPageState extends State<CloudSessionPage> {
     final confirmed = await showAppDialog<bool>(
       context: context,
       useRootNavigator: false,
+      useNativeWindow: true,
       builder: (context) => AlertDialog(
         title: const Text('清除夸克登录会话？'),
         content: const Text('清除后，夸克分享会以游客身份获取下载链接。启用同步时，这次清除也会同步到其他设备。'),

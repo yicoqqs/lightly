@@ -1,6 +1,7 @@
 import 'package:clear_download/browser_password_csv.dart';
 import 'package:clear_download/browser_passwords.dart';
 import 'package:clear_download/browser_settings.dart';
+import 'package:clear_download/native_dialog.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,7 +11,9 @@ void main() {
     tester,
   ) async {
     const channel = MethodChannel('clear_download/browser_passwords');
+    const dialogWindow = MethodChannel('clear_download/dialog_window');
     final messenger = tester.binding.defaultBinaryMessenger;
+    final nativeCalls = <MethodCall>[];
     messenger.setMockMethodCallHandler(
       channel,
       (_) async => [
@@ -22,9 +25,15 @@ void main() {
         {'id': 'two', 'site': 'https://example.com', 'username': 'other-user'},
       ],
     );
+    messenger.setMockMethodCallHandler(dialogWindow, (call) async {
+      nativeCalls.add(call);
+      return null;
+    });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    addTearDown(() => messenger.setMockMethodCallHandler(dialogWindow, null));
     await tester.pumpWidget(
       MaterialApp(
+        builder: (_, child) => WindowsDialogHost(child: child!),
         theme: ThemeData(splashFactory: NoSplash.splashFactory),
         home: const Scaffold(
           body: BrowserPasswordsPage(
@@ -39,6 +48,8 @@ void main() {
     expect(find.text('other-user'), findsNothing);
     await tester.tap(find.text('添加密码'));
     await tester.pumpAndSettle();
+    expect(find.byType(FloatingDialogFrame), findsOneWidget);
+    expect(nativeCalls, isEmpty);
     final site = tester.widget<TextFormField>(find.byType(TextFormField).first);
     expect(site.controller?.text, 'https://example.com:8443');
     await tester.tap(find.text('取消'));

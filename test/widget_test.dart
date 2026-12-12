@@ -7,6 +7,7 @@ import 'package:clear_download/douyin_video.dart';
 import 'package:clear_download/douyin_video_dialog.dart';
 import 'package:clear_download/download_engine.dart';
 import 'package:clear_download/download_settings.dart';
+import 'package:clear_download/floating_dialog.dart';
 import 'package:clear_download/task_history.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -993,7 +994,7 @@ void main() {
     await tester.tap(find.text('投屏到电视'));
     await tester.pumpAndSettle();
     expect(engine.previewRequests, ['http-video-test']);
-    expect(find.widgetWithText(AlertDialog, '投屏到电视'), findsOneWidget);
+    expect(find.widgetWithText(FloatingDialogFrame, '投屏到电视'), findsOneWidget);
     await tester.tap(find.widgetWithText(TextButton, '关闭'));
     await tester.pumpAndSettle();
 

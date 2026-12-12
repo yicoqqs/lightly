@@ -1,10 +1,12 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 
 import 'bookmark_store.dart';
 import 'browser_list_search.dart';
+import 'dlna_cast.dart' show CastPlaybackSettings, CastPlaybackSpeed;
 import 'native_dialog.dart';
 import 'video_playlist.dart';
 
@@ -14,6 +16,8 @@ typedef VideoPlaybackRecord = ({
   DateTime playedAt,
   String? path,
   String? downloadId,
+  int? positionMs,
+  CastPlaybackSettings? castSettings,
 });
 
 typedef VideoPlaybackSelection = ({
@@ -29,16 +33,18 @@ class VideoPlaybackRecords extends ChangeNotifier {
 
   final File? file;
   List<VideoPlaybackRecord> _records = const [];
+  bool _disposed = false;
 
   List<VideoPlaybackRecord> get records => _records;
 
   void refresh() => _publish(_read());
 
-  void recordPlayback(
+  VideoPlaybackRecord? recordPlayback(
     String media,
     String title, {
     String? id,
     String? downloadId,
+    int? positionMs,
   }) {
     final path = _absolutePath(media);
     final recordId = id ?? (path != null
@@ -46,28 +52,83 @@ class VideoPlaybackRecords extends ChangeNotifier {
         : downloadId != null
         ? 'task:$downloadId'
         : null);
-    if (recordId == null) return;
-    record((
+    if (recordId == null) return null;
+    final entry = (
       id: recordId,
       title: title,
       playedAt: DateTime.now(),
       path: path,
       downloadId: downloadId,
-    ));
+      positionMs: positionMs,
+      castSettings: null,
+    );
+    record(entry);
+    return entry;
   }
 
   void record(VideoPlaybackRecord record) => _update((records) {
+    final settings = record.castSettings ??
+        records.where((entry) => entry.id == record.id).firstOrNull?.castSettings;
     records.removeWhere((entry) => entry.id == record.id);
-    records.insert(0, record);
+    records.insert(0, (
+      id: record.id,
+      title: record.title,
+      playedAt: record.playedAt,
+      path: record.path,
+      downloadId: record.downloadId,
+      positionMs: record.positionMs,
+      castSettings: settings,
+    ));
+    return true;
+  });
+
+  void savePlayback(
+    VideoPlaybackRecord record,
+    int? positionMs, {
+    CastPlaybackSettings? castSettings,
+  }) => _update((records) {
+    if (positionMs != null && positionMs < 0) return false;
+    final index = records.indexWhere((entry) =>
+        entry.id == record.id && entry.playedAt.isAtSameMomentAs(record.playedAt));
+    if (index < 0) return false;
+    final entry = records[index];
+    final position = positionMs ?? entry.positionMs;
+    final settings = castSettings == null ? entry.castSettings : (
+      speed: castSettings.speed,
+      volume: castSettings.volume ?? entry.castSettings?.volume,
+    );
+    if (entry.positionMs == position && entry.castSettings == settings) return false;
+    records[index] = (
+      id: entry.id,
+      title: entry.title,
+      playedAt: entry.playedAt,
+      path: entry.path,
+      downloadId: entry.downloadId,
+      positionMs: position,
+      castSettings: settings,
+    );
+    return true;
   });
 
   void remove(VideoPlaybackRecord record) => _update((records) {
+    final count = records.length;
     records.removeWhere((entry) =>
       entry.id == record.id && entry.playedAt.isAtSameMomentAs(record.playedAt),
     );
+    return records.length != count;
   });
 
-  void clear() => _update((records) => records.clear());
+  void clear() => _update((records) {
+    if (records.isEmpty) return false;
+    records.clear();
+    return true;
+  });
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
 
   List<VideoPlaybackRecord> _read() {
     final source = file;
@@ -93,16 +154,31 @@ class VideoPlaybackRecords extends ChangeNotifier {
                 _ when id.startsWith('task:') && id.length > 5 => id.substring(5),
                 _ => null,
               },
+              positionMs: switch (entry['positionMs']) {
+                final int position when position >= 0 => position,
+                _ => null,
+              },
+              castSettings: switch (entry['castSpeed']) {
+                final String name => (
+                  speed: CastPlaybackSpeed.values.where((speed) => speed.name == name)
+                      .firstOrNull ?? CastPlaybackSpeed.normal,
+                  volume: switch (entry['castVolume']) {
+                    final int volume when volume >= 0 && volume <= 100 => volume,
+                    _ => null,
+                  },
+                ),
+                _ => null,
+              },
             ),
     ];
   }
 
-  void _update(void Function(List<VideoPlaybackRecord>) change) {
+  void _update(bool Function(List<VideoPlaybackRecord>) change) {
     final destination = file;
     final updated = withProfileFileWriteLock(destination, () {
       final latest = _read();
-      change(latest);
-      if (destination != null) {
+      final changed = change(latest);
+      if (changed && destination != null) {
         final temporary = File('${destination.path}.tmp');
         temporary.writeAsStringSync(
           jsonEncode([
@@ -111,8 +187,13 @@ class VideoPlaybackRecords extends ChangeNotifier {
                 'id': entry.id,
                 'title': entry.title,
                 'playedAt': entry.playedAt.toUtc().toIso8601String(),
-                  if (entry.path != null) 'path': entry.path,
-                  if (entry.downloadId != null) 'downloadId': entry.downloadId,
+                if (entry.path != null) 'path': entry.path,
+                if (entry.downloadId != null) 'downloadId': entry.downloadId,
+                if (entry.positionMs != null) 'positionMs': entry.positionMs,
+                if (entry.castSettings case final settings?) ...{
+                  'castSpeed': settings.speed.name,
+                  if (settings.volume != null) 'castVolume': settings.volume,
+                },
               },
           ]),
           flush: true,
@@ -125,8 +206,58 @@ class VideoPlaybackRecords extends ChangeNotifier {
   }
 
   void _publish(List<VideoPlaybackRecord> records) {
+    if (_disposed || listEquals(_records, records)) return;
     _records = List.unmodifiable(records);
     notifyListeners();
+  }
+}
+
+class VideoPlaybackRecording {
+  VideoPlaybackRecording(
+    this._history,
+    this.initialMedia, {
+    this.id,
+    this.downloadId,
+  });
+
+  final VideoPlaybackRecords _history;
+  final String initialMedia;
+  final String? id;
+  final String? downloadId;
+  String? _media;
+  VideoPlaybackRecord? _entry;
+
+  void start(String media, String title, {int? positionMs}) {
+    _media = media;
+    _entry = null;
+    try {
+      _entry = _history.recordPlayback(
+        media,
+        title,
+        id: media == initialMedia ? id : null,
+        downloadId: media == initialMedia ? downloadId : null,
+        positionMs: positionMs,
+      );
+    } on Exception catch (error) {
+      debugPrint('无法保存播放记录：$error');
+    }
+  }
+
+  void savePosition(String media, int positionMs) {
+    try {
+      _savePlayback(media, positionMs, null);
+    } on Exception catch (error) {
+      debugPrint('无法保存播放进度：$error');
+    }
+  }
+
+  void savePlayback(String media, int? positionMs, CastPlaybackSettings settings) =>
+      _savePlayback(media, positionMs, settings);
+
+  void _savePlayback(String media, int? positionMs, CastPlaybackSettings? settings) {
+    final entry = _entry;
+    if (media != _media || entry == null) return;
+    _history.savePlayback(entry, positionMs, castSettings: settings);
   }
 }
 
@@ -169,7 +300,6 @@ class _VideoPlaybackRecordsDialogState extends State<VideoPlaybackRecordsDialog>
   Future<void> _confirmClear(BuildContext context) async {
     final confirmed = await showAppDialog<bool>(
       context: context,
-      useRootNavigator: false,
       builder: (dialogContext) => WindowAlertDialog(
         title: const Text('清空播放记录？'),
         actions: [
@@ -194,6 +324,15 @@ class _VideoPlaybackRecordsDialogState extends State<VideoPlaybackRecordsDialog>
     String two(int value) => value.toString().padLeft(2, '0');
     return '${time.year}-${two(time.month)}-${two(time.day)} '
         '${two(time.hour)}:${two(time.minute)}:${two(time.second)}';
+  }
+
+  String _recordSubtitle(VideoPlaybackRecord record) {
+    final time = _formatTime(record.playedAt);
+    final position = record.positionMs ?? 0;
+    if (position <= 0) return time;
+    final duration = Duration(milliseconds: position);
+    final seconds = duration.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return '$time · 播放到 ${duration.inMinutes}:$seconds';
   }
 
   @override
@@ -266,7 +405,7 @@ class _VideoPlaybackRecordsDialogState extends State<VideoPlaybackRecordsDialog>
                               maxLines: 2,
                               overflow: TextOverflow.ellipsis,
                             ),
-                            subtitle: Text(_formatTime(record.playedAt)),
+                            subtitle: Text(_recordSubtitle(record)),
                             trailing: IconButton(
                               tooltip: '删除播放记录',
                               onPressed: () =>

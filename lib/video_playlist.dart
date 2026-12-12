@@ -2,7 +2,15 @@ import 'dart:io';
 
 import 'download_name_sort.dart';
 
-enum VideoPlaylistMode { sequential, repeat, shuffle }
+enum VideoPlaylistMode {
+  sequential('顺序播放'),
+  repeat('循环播放'),
+  shuffle('随机播放');
+
+  const VideoPlaylistMode(this.label);
+
+  final String label;
+}
 
 typedef VideoPlaylistItem = ({String path, String name});
 

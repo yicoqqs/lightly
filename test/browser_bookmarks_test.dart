@@ -5,6 +5,8 @@ import 'dart:io';
 import 'package:clear_download/bookmark_html.dart';
 import 'package:clear_download/browser_home.dart';
 import 'package:clear_download/browser_list_search.dart';
+import 'package:clear_download/floating_dialog.dart';
+import 'package:clear_download/native_dialog.dart' show WindowsDialogHost;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -467,7 +469,7 @@ void main() {
       find.text('打开 Windows 声音设置'),
       80,
       scrollable: find.descendant(
-        of: find.byType(AlertDialog),
+        of: find.byType(FloatingDialogFrame),
         matching: find.byType(Scrollable),
       ),
     );
@@ -532,7 +534,7 @@ void main() {
 
     await tester.tap(find.text('删除浏览数据'));
     await tester.pumpAndSettle();
-    final dialog = find.byType(AlertDialog);
+    final dialog = find.byType(FloatingDialogFrame);
     Finder option(String label) =>
         find.descendant(of: dialog, matching: find.text(label));
     await tester.tap(option('浏览历史'));
@@ -671,14 +673,22 @@ void main() {
     }
   });
 
-  testWidgets('HTTPS authentication sends the submitted credentials or cancels', (
+  testWidgets('HTTPS authentication uses a draggable dialog and returns credentials', (
     tester,
   ) async {
     final messenger = tester.binding.defaultBinaryMessenger;
+    const dialogWindow = MethodChannel('clear_download/dialog_window');
+    final nativeCalls = <MethodCall>[];
     messenger.setMockMethodCallHandler(channel, (_) async => null);
+    messenger.setMockMethodCallHandler(dialogWindow, (call) async {
+      nativeCalls.add(call);
+      return null;
+    });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    addTearDown(() => messenger.setMockMethodCallHandler(dialogWindow, null));
     await tester.pumpWidget(
       MaterialApp(
+        builder: (_, child) => WindowsDialogHost(child: child!),
         home: Scaffold(
           body: BrowserHome(
             downloads: null,
@@ -690,7 +700,7 @@ void main() {
     await tester.pumpAndSettle();
     const codec = StandardMethodCodec();
     const origin = 'https://localhost:47990';
-    for (final submit in [true, false]) {
+    for (final action in ['登录', '取消', '关闭']) {
       final reply = Completer<Object?>();
       final delivery = messenger.handlePlatformMessage(
         channel.name,
@@ -702,20 +712,42 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('网站需要登录'), findsOneWidget);
+      final title = find.text('网站需要登录');
+      expect(find.byType(FloatingDialogFrame), findsOneWidget);
+      expect(title, findsOneWidget);
       expect(find.text(origin), findsOneWidget);
       expect(reply.isCompleted, isFalse);
-      if (submit) {
+      if (action == '登录') {
         final password = find.widgetWithText(TextField, '密码');
         expect(tester.widget<TextField>(password).obscureText, isTrue);
         await tester.enterText(find.widgetWithText(TextField, '用户名'), 'fixture');
         await tester.enterText(password, 'fixture-password');
+        await tester.tap(find.byTooltip('新建标签页'));
+        await tester.pumpAndSettle();
+        expect(title.hitTestable(), findsNothing);
+        expect(reply.isCompleted, isFalse);
+        await tester.tap(find.byKey(const ValueKey(0)).hitTestable());
+        await tester.pumpAndSettle();
+        expect(title.hitTestable(), findsOneWidget);
       }
-      await tester.tap(find.text(submit ? '登录' : '取消'));
+      if (action == '关闭') {
+        final before = tester.getCenter(title);
+        await tester.drag(title, const Offset(80, 48));
+        await tester.pumpAndSettle();
+        expect(tester.getCenter(title).dx, greaterThan(before.dx + 40));
+        expect(tester.getCenter(title).dy, greaterThan(before.dy + 20));
+        await tester.tap(find.byTooltip('关闭'));
+      } else {
+        await tester.tap(find.text(action));
+      }
       await tester.pumpAndSettle();
       await delivery;
-      expect(await reply.future, submit ? ['fixture', 'fixture-password'] : null);
+      expect(
+        await reply.future,
+        action == '登录' ? ['fixture', 'fixture-password'] : null,
+      );
     }
+    expect(nativeCalls, isEmpty);
   });
 
   testWidgets('a closed native page can be reopened without closing Lightly', (
@@ -2054,7 +2086,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('收藏此页 (Ctrl+D)'));
     await tester.pumpAndSettle();
-    final dialog = find.byType(AlertDialog);
+    final dialog = find.byType(FloatingDialogFrame);
     final surface = find.descendant(of: dialog, matching: find.byType(Material));
     expect(tester.getSize(surface.first).width, 500);
     final name = find.descendant(
@@ -2142,7 +2174,7 @@ void main() {
     await tester.enterText(field, replacement);
     await tester.tap(find.byTooltip('关闭书签弹窗'));
     await tester.pumpAndSettle();
-    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.byType(FloatingDialogFrame), findsNothing);
     expect(file.readAsStringSync(), before);
 
     await tester.tap(edit);
@@ -2150,7 +2182,7 @@ void main() {
     await tester.enterText(field, ' $replacement ');
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pumpAndSettle();
-    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.byType(FloatingDialogFrame), findsNothing);
 
     final saved = jsonDecode(file.readAsStringSync()) as Map;
     final bookmarks = (saved['bookmarks'] as Map).cast<String, String>();
@@ -2214,7 +2246,7 @@ void main() {
     browserCalls.clear();
     await tester.tap(find.text('完成'));
     await tester.pumpAndSettle();
-    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.byType(FloatingDialogFrame), findsNothing);
     expect(pageImage, findsNothing);
     expect(
       browserCalls.any(
@@ -2579,7 +2611,7 @@ void main() {
     await tester.tap(find.text('新建书签…'));
     await tester.pumpAndSettle();
     final fields = find.descendant(
-      of: find.byType(AlertDialog),
+      of: find.byType(FloatingDialogFrame),
       matching: find.byType(TextField),
     );
     await tester.enterText(fields.at(0), '新书签');

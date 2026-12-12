@@ -1,8 +1,9 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
-import 'cast_server.dart' show CastTranscodeResolution;
+import 'cast_server.dart' show CastTranscode, CastTranscodeResolution;
 import 'cast_video_format.dart';
 import 'dlna_cast.dart';
 import 'video_playlist.dart';
@@ -258,16 +259,21 @@ class CastRemotePage extends StatefulWidget {
     super.key,
     required this.session,
     required this.onStop,
+    this.isSelected = true,
   });
 
   final CastSession session;
   final Future<void> Function() onStop;
+  final bool isSelected;
 
   @override
   State<CastRemotePage> createState() => _CastRemotePageState();
 }
 
 class _CastRemotePageState extends State<CastRemotePage> {
+  final _keyboardFocus = FocusNode(debugLabel: 'Cast remote');
+  final _progressFocus = FocusNode(debugLabel: 'Cast progress');
+  final _volumeFocus = FocusNode(debugLabel: 'Cast volume');
   late final Timer _timer;
   late CastDevice _device;
   Duration _position = Duration.zero;
@@ -279,17 +285,29 @@ class _CastRemotePageState extends State<CastRemotePage> {
   double? _seekHover;
   double? _volumeDrag;
   int? _volume;
-  bool _playing = true;
-  bool _polling = false;
-  bool _busy = false;
+  String? _transport;
+  Future<void>? _poll;
+  bool _readingVolume = false;
+  bool _retryingStatus = false;
+  int _missedPolls = 0;
+  String? _pendingAction;
+  Future<void>? _commandDone;
+  bool _stopping = false;
   int _commandRevision = 0;
   String? _error;
+  VoidCallback? _retryAction;
   late String _mediaUrl;
   late String _media;
 
   bool get _hasVolume => widget.session.device.renderingControlUrl != null;
   bool get _controlsBusy =>
-      _busy || widget.session.switching || !widget.session.active;
+      _pendingAction != null || _stopping ||
+      widget.session.switching || !widget.session.active;
+  bool get _playing =>
+      !widget.session.reachedEnd && _transport == 'PLAYING';
+  bool get _canTogglePlayback => !_controlsBusy && _transport != 'TRANSITIONING';
+  bool get _canStep => !_controlsBusy &&
+      ((_duration?.inMilliseconds ?? 0) > 0 || widget.session.canSetPlaybackSpeed);
 
   @override
   void initState() {
@@ -297,6 +315,9 @@ class _CastRemotePageState extends State<CastRemotePage> {
     _device = widget.session.device;
     _mediaUrl = widget.session.mediaUrl;
     _media = widget.session.media;
+    _position = widget.session.cachedSourcePosition ?? Duration.zero;
+    // The remote's shortcuts take precedence over a focused slider's arrows.
+    FocusManager.instance.addEarlyKeyEventHandler(_handlePlaybackKey);
     widget.session.addListener(_sessionChanged);
     unawaited(_refresh());
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -305,10 +326,54 @@ class _CastRemotePageState extends State<CastRemotePage> {
   }
 
   @override
+  void didUpdateWidget(CastRemotePage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.isSelected && widget.isSelected) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.isSelected) _keyboardFocus.requestFocus();
+      });
+    }
+  }
+
+  @override
   void dispose() {
+    FocusManager.instance.removeEarlyKeyEventHandler(_handlePlaybackKey);
     widget.session.removeListener(_sessionChanged);
     _timer.cancel();
+    _keyboardFocus.dispose();
+    _progressFocus.dispose();
+    _volumeFocus.dispose();
     super.dispose();
+  }
+
+  KeyEventResult _handlePlaybackKey(KeyEvent event) {
+    if (!widget.isSelected || !_keyboardFocus.hasFocus) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    final toggle = key == LogicalKeyboardKey.space;
+    final step = switch (key) {
+      LogicalKeyboardKey.arrowLeft => -5000,
+      LogicalKeyboardKey.arrowRight => 5000,
+      _ => 0,
+    };
+    if ((!toggle && step == 0) ||
+        !SingleActivator(key).accepts(event, HardwareKeyboard.instance)) {
+      return KeyEventResult.ignored;
+    }
+    if (toggle) {
+      if (!_keyboardFocus.hasPrimaryFocus && !_progressFocus.hasFocus) {
+        return KeyEventResult.ignored;
+      }
+      if (event is KeyDownEvent && _canTogglePlayback) {
+        unawaited(_togglePlayback());
+      }
+    } else {
+      if (_volumeFocus.hasFocus) return KeyEventResult.ignored;
+      if (_canStep) {
+        final position = _seekDrag ?? _position.inMilliseconds.toDouble();
+        unawaited(_seek(position + step));
+      }
+    }
+    return KeyEventResult.handled;
   }
 
   void _sessionChanged() {
@@ -327,82 +392,153 @@ class _CastRemotePageState extends State<CastRemotePage> {
       _estimatedPosition = false;
       if (_media != widget.session.media) {
         _media = widget.session.media;
-        _position = Duration.zero;
+        _position = widget.session.cachedSourcePosition ?? Duration.zero;
         _duration = null;
-        _playing = true;
+        _transport = null;
         _seekDrag = null;
       }
       _error = null;
+      _retryAction = null;
+      _missedPolls = 0;
     });
     unawaited(_refresh());
   }
 
   Future<void> _refresh() async {
-    if (_polling || _controlsBusy) return;
-    _polling = true;
+    if (_controlsBusy) return;
+    if (_poll case final pending?) return pending;
+    final poll = Completer<void>();
+    _poll = poll.future;
     final current = _mediaUrl;
     final revision = _commandRevision;
+    bool canApply() =>
+        mounted && !_controlsBusy && current == _mediaUrl &&
+        revision == _commandRevision;
     try {
       final session = widget.session;
-      final (info, transport) = await (
-        session.positionInfo(),
-        session.transportState(),
-      ).wait;
-      if (!mounted ||
-          _controlsBusy ||
-          current != _mediaUrl ||
-          revision != _commandRevision) {
-        return;
-      }
+      final position = session.positionInfo().then<CastPositionInfo?>(
+        (info) => info,
+        onError: (Object _, StackTrace _) => null,
+      );
+      final transport = await session.transportState();
+      if (!canApply()) return;
       setState(() {
-        _position = info.position ?? _position;
-        _duration = info.duration ?? _duration;
-        _televisionPosition = info.televisionPosition;
-        _televisionDuration = info.televisionDuration;
-        _estimatedPosition = info.estimated;
-        _playing =
-            transport != 'PAUSED_PLAYBACK' &&
-            transport != 'STOPPED' &&
-            transport != 'NO_MEDIA_PRESENT';
+        _transport = transport;
+        _missedPolls = 0;
       });
-      if (_hasVolume) {
-        final volume = await session.getVolume();
-        if (mounted &&
-            !_controlsBusy &&
-            current == _mediaUrl &&
-            revision == _commandRevision &&
-            volume != null) {
-          setState(() => _volume = volume);
-        }
-      }
+      if (_hasVolume) unawaited(_refreshVolume(session, canApply));
+      final info = await position;
+      if (!canApply()) return;
+      setState(() {
+        _duration = info?.duration ?? _duration;
+        _position = session.reachedEnd
+            ? _duration ?? info?.position ?? _position
+            : info?.position ?? _position;
+        _televisionPosition = info?.televisionPosition;
+        _televisionDuration = info?.televisionDuration;
+        _estimatedPosition = info?.estimated ?? _estimatedPosition;
+      });
     } catch (_) {
-      // The next poll can recover from a transient TV connection failure.
+      if (canApply() && _missedPolls < 2) {
+        setState(() => _missedPolls++);
+      }
     } finally {
-      _polling = false;
+      _poll = null;
+      poll.complete();
+    }
+  }
+
+  Future<void> _refreshVolume(CastSession session, bool Function() canApply) async {
+    if (_readingVolume) return;
+    _readingVolume = true;
+    int? volume;
+    try {
+      volume = await session.getVolume();
+    } catch (_) {
+      // Volume queries are optional even when transport is available.
+    } finally {
+      _readingVolume = false;
+      if (canApply()) setState(() => _volume = volume);
+    }
+  }
+
+  Future<void> _retryStatus() async {
+    if (_retryingStatus || _controlsBusy) return;
+    _keyboardFocus.requestFocus();
+    setState(() => _retryingStatus = true);
+    try {
+      await _refresh();
+    } finally {
+      if (mounted) setState(() => _retryingStatus = false);
     }
   }
 
   Future<void> _run(
     Future<void> Function() action, {
+    required String status,
     String error = '电视未响应，请重试',
   }) async {
     if (_controlsBusy) return;
-    _commandRevision++;
+    final revision = ++_commandRevision;
+    final command = Completer<void>();
+    _commandDone = command.future;
     setState(() {
-      _busy = true;
+      _pendingAction = status;
       _error = null;
+      _retryAction = null;
     });
     try {
       await action();
-    } on CastPlaybackSpeedUnsupported {
-      if (mounted) setState(() => _error = '这台电视不支持所选投屏倍速');
-    } on CastTranscodeFailed catch (failure) {
-      if (mounted) setState(() => _error = failure.message.toString());
+    } catch (failure) {
+      if (mounted && revision == _commandRevision && widget.session.active) {
+        setState(() {
+          _error = switch (failure) {
+            CastPlaybackSpeedUnsupported() => '这台电视不支持所选投屏倍速',
+            CastTranscodeFailed(:final message) => message.toString(),
+            _ => error,
+          };
+          _retryAction = () {
+            _keyboardFocus.requestFocus();
+            unawaited(_run(action, status: status, error: error));
+          };
+        });
+      }
+    } finally {
+      _commandDone = null;
+      command.complete();
+      if (mounted) {
+        setState(() => _pendingAction = null);
+        unawaited(_refresh());
+      }
+    }
+  }
+
+  Future<void> _stop() async {
+    final session = widget.session;
+    if (_stopping || !session.active) return;
+    final onStop = widget.onStop;
+    final commandDone = session.switching ? null : _commandDone;
+    _commandRevision++;
+    setState(() {
+      _stopping = true;
+      _error = null;
+      _retryAction = null;
+    });
+    try {
+      // A standalone Play or Seek must finish before Stop. The cast manager
+      // already coordinates cancellation and cleanup for stream changes.
+      await commandDone;
+      if (session.active) await onStop();
     } catch (_) {
-      if (mounted) setState(() => _error = error);
+      if (mounted) {
+        setState(() {
+          _error = '无法停止投屏，请重试';
+          _retryAction = () => unawaited(_stop());
+        });
+      }
     } finally {
       if (mounted) {
-        setState(() => _busy = false);
+        setState(() => _stopping = false);
         unawaited(_refresh());
       }
     }
@@ -410,50 +546,60 @@ class _CastRemotePageState extends State<CastRemotePage> {
 
   Future<void> _showPlaylist() async {
     final session = widget.session;
-    await _run(session.refreshPlaylist);
+    if (_controlsBusy) return;
+    await _run(session.refreshPlaylist, status: '正在更新播放列表…');
     if (!mounted || !session.active || session.playlist == null) return;
-    final native = await openWindowsDialog<void>(
+    await showAppDialog<void>(
       context: context,
-      barrierDismissible: true,
       builder: (_) => FloatingDialogFrame(
         title: const Text('播放列表'),
         constraints: const BoxConstraints.tightFor(width: 560),
         closeTooltip: '关闭播放列表',
-        child: _CastPlaylistSheet(session: session, showHeader: false),
+        child: _CastPlaylistSheet(session: session),
       ),
-    );
-    if (native != null) {
-      await native.result;
-      return;
-    }
-    if (!mounted || !session.active || session.playlist == null) return;
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      useSafeArea: true,
-      constraints: const BoxConstraints(maxWidth: 560),
-      builder: (context) => _CastPlaylistSheet(session: session),
     );
   }
 
-  Future<void> _seek(double milliseconds) => _run(() async {
+  Future<void> _togglePlayback() {
+    final playing = !_playing;
+    return _run(() async {
+      if (playing) {
+        await widget.session.resume();
+      } else {
+        await widget.session.pause();
+      }
+      if (mounted && !_stopping && widget.session.active) {
+        setState(() => _transport = playing ? 'PLAYING' : 'PAUSED_PLAYBACK');
+      }
+    }, status: playing ? '正在继续播放…' : '正在暂停…');
+  }
+
+  Future<void> _seek(double milliseconds) {
     final limit = _duration?.inMilliseconds;
     var target = milliseconds.round();
     if (target < 0) target = 0;
     if (limit != null && limit > 0 && target > limit) target = limit;
-    Duration? actual;
-    try {
-      actual = await widget.session.seek(Duration(milliseconds: target));
-    } finally {
-      if (mounted) {
-        setState(() {
-          _position = actual ?? _position;
-          _seekDrag = null;
-        });
+    final position = Duration(milliseconds: target);
+    return _run(() async {
+      Duration? actual;
+      try {
+        actual = await widget.session.seek(position);
+        if (actual == null && widget.session.active) {
+          throw StateError('电视未确认跳转');
+        }
+      } finally {
+        if (mounted) {
+          setState(() {
+            _position = actual ?? _position;
+            _seekDrag = null;
+          });
+        }
       }
-    }
-  }, error: '无法调整投屏进度，请重试');
+    },
+      status: '正在跳转到 ${_clock(position)}…',
+      error: '无法调整投屏进度，请重试',
+    );
+  }
 
   String _clock(Duration value) {
     final minutes = value.inMinutes;
@@ -489,11 +635,12 @@ class _CastRemotePageState extends State<CastRemotePage> {
               clipBehavior: Clip.none,
               children: [
                 Slider(
+                  focusNode: _progressFocus,
                   padding: EdgeInsets.symmetric(horizontal: inset, vertical: 14),
                   max: max > 0 ? max : 1,
                   value: position,
                   semanticFormatterCallback: (value) =>
-                      '播放进度 ${_clock(Duration(milliseconds: value.round()))}',
+                      '原片进度 ${_clock(Duration(milliseconds: value.round()))}',
                   onChanged: busy || max <= 0
                       ? null
                       : (value) => setState(() {
@@ -568,6 +715,7 @@ class _CastRemotePageState extends State<CastRemotePage> {
         initialValue: session.playbackSpeed,
         onSelected: (speed) => _run(
           () => session.setPlaybackSpeed(speed),
+          status: '正在切换到 ${speed.label}…',
           error: '无法调整投屏倍速，请重试',
         ),
         itemBuilder: (_) => [
@@ -580,12 +728,7 @@ class _CastRemotePageState extends State<CastRemotePage> {
         ],
         child: _menuLabel(
           Icons.speed,
-          '倍速 ${session.playbackSpeed.label}'
-          '${session.transcodesAudioOnly
-              ? ' · 音频转 AAC'
-              : session.transcodesVideo
-              ? ' · 实时转码'
-              : ''}',
+          '倍速 ${session.playbackSpeed.label}',
         ),
       ),
       PopupMenuButton<CastTranscodeResolution>(
@@ -594,6 +737,7 @@ class _CastRemotePageState extends State<CastRemotePage> {
         initialValue: session.transcodeResolution,
         onSelected: (resolution) => _run(
           () => session.setTranscodeResolution(resolution),
+          status: '正在应用转码分辨率…',
           error: '无法切换转码分辨率，请重试',
         ),
         itemBuilder: (_) => [
@@ -618,12 +762,12 @@ class _CastRemotePageState extends State<CastRemotePage> {
     ],
   );
 
-  Widget _videoFormat(CastSession session, TextStyle? style) =>
+  Widget _sourceFormat(CastSession session, TextStyle? style) =>
       FutureBuilder<CastVideoFormat?>(
         future: session.videoFormat,
         builder: (context, snapshot) {
           if (snapshot.connectionState != ConnectionState.done) {
-            return Text('正在读取投屏信息…', textAlign: TextAlign.center, style: style);
+            return Text('正在读取源视频信息…', style: style);
           }
           final format = snapshot.data;
           const unknown = '暂不可用';
@@ -642,7 +786,6 @@ class _CastRemotePageState extends State<CastRemotePage> {
           };
           final bitrateLabel = format?.totalBitrate == true ? '总码率' : '码率';
           return Wrap(
-            alignment: WrapAlignment.center,
             spacing: 12,
             runSpacing: 4,
             children: [
@@ -653,6 +796,110 @@ class _CastRemotePageState extends State<CastRemotePage> {
           );
         },
       );
+
+  Widget _castDetails(CastSession session, ThemeData theme) {
+    final transcode = session.streamTranscode;
+    final configuredWidth = transcode?.maxVideoWidth;
+    final configuredFps = transcode?.videoFrameRate;
+    final streamDescription = switch (session.webMode) {
+      WebCastMode.direct => '电视直接读取视频源',
+      WebCastMode.original => '电脑转发原始视频',
+      null when configuredFps != null => '电脑实时转码',
+      null when session.transcodesAudioOnly => '原画转发，音频转 AAC',
+      null => '原画转发',
+    };
+    final tvPosition = _televisionPosition;
+    final tvDuration = _televisionDuration;
+    final tvClock = tvPosition == null
+        ? '电视暂未上报计时'
+        : '${_estimatedPosition ? '转码流计时（估算）' : '电视计时'} '
+              '${_clock(tvPosition)}'
+              '${tvDuration != null && tvDuration > Duration.zero
+                  ? ' / ${_clock(tvDuration)}'
+                  : ''}';
+    final style = theme.textTheme.bodySmall;
+    return ExpansionTile(
+      key: const PageStorageKey('cast-details'),
+      tilePadding: EdgeInsets.zero,
+      childrenPadding: const EdgeInsets.only(bottom: 8),
+      expandedCrossAxisAlignment: CrossAxisAlignment.start,
+      title: const Text('投屏详情'),
+      subtitle: Text(streamDescription, style: style),
+      children: [
+        Text('源视频', style: theme.textTheme.labelMedium),
+        _sourceFormat(session, style),
+        const SizedBox(height: 8),
+        Text('推送输出', style: theme.textTheme.labelMedium),
+        Text(
+          configuredFps == null
+              ? streamDescription
+              : '${configuredWidth == null
+                    ? '保留源分辨率'
+                    : '最高 $configuredWidth × ${CastTranscode.compatibleHeight}，保持比例'}'
+                    ' · $configuredFps fps',
+          style: style,
+        ),
+        if (configuredFps != null) Text('码率随实时转码变化', style: style),
+        const SizedBox(height: 8),
+        Text(tvClock, style: style),
+      ],
+    );
+  }
+
+  String _statusText(CastSession session) {
+    if (_stopping) return '正在停止投屏…';
+    if (!session.active) return '投屏已结束';
+    if (_pendingAction case final status?) return status;
+    if (session.pendingEpisodeTitle case final title?) return '正在切换到 $title…';
+    if (session.switching) return '正在更新投屏…';
+    if (_retryingStatus) return '正在重新查询电视状态…';
+    if (_missedPolls >= 2) return '电视暂未响应';
+    if (session.reachedEnd) return '播放已结束';
+    return switch (_transport) {
+      'PLAYING' => '正在投屏 · 播放中',
+      'PAUSED_PLAYBACK' => '正在投屏 · 已暂停',
+      'TRANSITIONING' => '正在缓冲…',
+      'STOPPED' => '电视已停止播放',
+      'NO_MEDIA_PRESENT' => '电视尚未加载视频',
+      _ => '正在确认电视播放状态…',
+    };
+  }
+
+  Widget _operationFeedback(CastSession session, ThemeData theme) {
+    final error = _error ?? session.playlistError;
+    final retry = _retryAction;
+    return Semantics(
+      liveRegion: true,
+      child: Column(
+        children: [
+          Text(
+            _statusText(session),
+            textAlign: TextAlign.center,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+          if (error != null)
+            Text(
+              error,
+              textAlign: TextAlign.center,
+              style: TextStyle(color: theme.colorScheme.error),
+            ),
+          if (!_controlsBusy && error != null && retry != null)
+            TextButton(onPressed: retry, child: const Text('重试')),
+          if (!_controlsBusy && _error == null && session.playlistError != null)
+            TextButton(
+              onPressed: _showPlaylist,
+              child: const Text('打开播放列表'),
+            )
+          else if (!_controlsBusy && error == null && _missedPolls >= 2)
+            TextButton(
+              onPressed: _retryingStatus ? null : _retryStatus,
+              child: const Text('重试状态'),
+            ),
+        ],
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -665,21 +912,17 @@ class _CastRemotePageState extends State<CastRemotePage> {
     final duration = _duration;
     final max = duration?.inMilliseconds.toDouble() ?? 0.0;
     final currentPosition = _seekDrag ?? _position.inMilliseconds.toDouble();
-    final sourceLabel = session.usesSoftwareSpeed
-        ? (_estimatedPosition && _seekDrag == null ? '原片进度（估算） ' : '原片进度 ')
-        : '';
+    final approximate = _estimatedPosition && _seekDrag == null ? '≈ ' : '';
     final position = currentPosition.clamp(0.0, max);
-    final canStep = !busy && (max > 0 || session.canSetPlaybackSpeed);
-    final televisionPosition = _televisionPosition;
-    final televisionDuration = _televisionDuration;
-    return Center(
+    final canStep = _canStep;
+    final remote = Center(
       child: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 20),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 360),
           child: Card(
             child: Padding(
-              padding: const EdgeInsets.all(24),
+              padding: const EdgeInsets.all(16),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -695,16 +938,7 @@ class _CastRemotePageState extends State<CastRemotePage> {
                     textAlign: TextAlign.center,
                     style: theme.textTheme.titleLarge,
                   ),
-                  Text(
-                    !session.active
-                        ? '投屏已结束'
-                        : session.switching
-                        ? '正在切换…'
-                        : _playing
-                        ? '正在投屏 · 播放中'
-                        : '正在投屏 · 已暂停',
-                    textAlign: TextAlign.center,
-                  ),
+                  _operationFeedback(session, theme),
                   Center(
                     child: TextButton.icon(
                       onPressed: busy
@@ -723,9 +957,7 @@ class _CastRemotePageState extends State<CastRemotePage> {
                     overflow: TextOverflow.ellipsis,
                   ),
                   const SizedBox(height: 8),
-                  _videoFormat(session, theme.textTheme.bodySmall),
-                  if (session.webMode case final mode?) ...[
-                    if (session.canDirectCast) ...[
+                  if (session.webMode case final mode? when session.canDirectCast) ...[
                       const SizedBox(height: 16),
                       Center(
                         child: SegmentedButton<WebCastMode>(
@@ -744,51 +976,36 @@ class _CastRemotePageState extends State<CastRemotePage> {
                               ? null
                               : (selected) => _run(
                                   () => session.setWebMode(selected.single),
+                                  status: '正在切换投屏方式…',
                                   error: '电视未能切换投屏模式，请重试',
                                 ),
                         ),
                       ),
-                    ],
-                    const SizedBox(height: 8),
-                    Text(
-                      switch (mode) {
-                        WebCastMode.direct => '电视直接读取视频源',
-                        WebCastMode.original => session.canDirectCast
-                            ? 'Windows 转发原始视频'
-                            : '当前视频需由 Windows 提供播放地址',
-                      },
-                      textAlign: TextAlign.center,
-                      style: theme.textTheme.bodySmall,
-                    ),
                   ],
                   _progressSlider(position, max, busy),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text(
-                        '$sourceLabel'
-                        '${_clock(Duration(milliseconds: currentPosition.round()))}',
+                      const Text('原片进度'),
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Text(
+                          '$approximate${_clock(Duration(milliseconds: currentPosition.round()))}'
+                          ' / ${duration == null ? '—' : _clock(duration)}',
+                          textAlign: TextAlign.end,
+                        ),
                       ),
-                      Text(duration == null ? '—' : _clock(duration)),
                     ],
                   ),
-                  if (session.usesSoftwareSpeed)
-                    Text(
-                      televisionPosition == null
-                          ? '电视计时未上报'
-                          : '电视计时${_estimatedPosition ? '（估算）' : ''} '
-                                '${_clock(televisionPosition)}'
-                                '${televisionDuration != null && televisionDuration > Duration.zero
-                                    ? ' / ${_clock(televisionDuration)}'
-                                    : ''}',
-                      style: theme.textTheme.bodySmall,
-                    ),
                   const SizedBox(height: 16),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  Wrap(
+                    alignment: WrapAlignment.center,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 4,
+                    runSpacing: 4,
                     children: [
                       IconButton(
-                        tooltip: '后退 10 秒',
+                        tooltip: '后退 10 秒（← 后退 5 秒）',
                         onPressed: canStep
                             ? () => _seek(currentPosition - 10000)
                             : null,
@@ -802,23 +1019,14 @@ class _CastRemotePageState extends State<CastRemotePage> {
                               ? null
                               : () => _run(
                                   () => session.playPlaylistItem(previous),
+                                  status: '正在切换到 ${playlist.items[previous].name}…',
                                   error: '无法切换视频，请重试',
                                 ),
                         ),
                       IconButton.filled(
-                        tooltip: _playing ? '暂停' : '继续播放',
+                        tooltip: _playing ? '暂停（空格）' : '播放（空格）',
                         iconSize: 36,
-                        onPressed: busy
-                            ? null
-                            : () => _run(() async {
-                                final playing = !_playing;
-                                if (playing) {
-                                  await widget.session.resume();
-                                } else {
-                                  await widget.session.pause();
-                                }
-                                if (mounted) setState(() => _playing = playing);
-                              }),
+                        onPressed: _canTogglePlayback ? _togglePlayback : null,
                         icon: Icon(_playing ? Icons.pause : Icons.play_arrow),
                       ),
                       if (playlist != null)
@@ -829,17 +1037,23 @@ class _CastRemotePageState extends State<CastRemotePage> {
                               ? null
                               : () => _run(
                                   () => session.playPlaylistItem(next),
+                                  status: '正在切换到 ${playlist.items[next].name}…',
                                   error: '无法切换视频，请重试',
                                 ),
                         ),
                       IconButton(
-                        tooltip: '快进 10 秒',
+                        tooltip: '快进 10 秒（→ 快进 5 秒）',
                         onPressed: canStep
                             ? () => _seek(currentPosition + 10000)
                             : null,
                         icon: const Icon(Icons.forward_10),
                       ),
                     ],
+                  ),
+                  Text(
+                    '空格 播放/暂停 · ← / → 跳转 5 秒',
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.bodySmall,
                   ),
                   if (session.canSetPlaybackSpeed)
                     _speedControls(session, busy),
@@ -849,8 +1063,20 @@ class _CastRemotePageState extends State<CastRemotePage> {
                       onPressed: busy ? null : _showPlaylist,
                       icon: const Icon(Icons.playlist_play),
                       label: Text(
-                        '播放列表 · ${playlist.currentIndex + 1}/${playlist.items.length}',
+                        '播放列表 · ${playlist.currentIndex + 1}/${playlist.items.length}'
+                        ' · ${playlist.mode.label}',
                       ),
+                    ),
+                    Text(
+                      switch (playlist.nextOnEnd) {
+                        null => '列表播完后停止',
+                        final next when next == playlist.currentIndex => '播完重播本集',
+                        final next? => '下一集 · ${playlist.items[next].name}',
+                      },
+                      textAlign: TextAlign.center,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall,
                     ),
                   ],
                   if (_hasVolume) ...[
@@ -860,6 +1086,7 @@ class _CastRemotePageState extends State<CastRemotePage> {
                         const Icon(Icons.volume_up_outlined),
                         Expanded(
                           child: Slider(
+                            focusNode: _volumeFocus,
                             max: 100,
                             value: (_volumeDrag ?? _volume?.toDouble() ?? 0)
                                 .clamp(0, 100),
@@ -869,34 +1096,32 @@ class _CastRemotePageState extends State<CastRemotePage> {
                                 ? null
                                 : (value) =>
                                       setState(() => _volumeDrag = value),
-                            onChangeEnd: (value) => _run(() async {
-                              try {
-                                await widget.session.setVolume(value.round());
-                                if (mounted) {
-                                  setState(() => _volume = value.round());
+                            onChangeEnd: (value) => _run(
+                              () async {
+                                try {
+                                  await widget.session.setVolume(value.round());
+                                  if (mounted) {
+                                    setState(() => _volume = value.round());
+                                  }
+                                } finally {
+                                  if (mounted) setState(() => _volumeDrag = null);
                                 }
-                              } finally {
-                                if (mounted) setState(() => _volumeDrag = null);
-                              }
-                            }),
+                              },
+                              status: '正在调整电视音量…',
+                            ),
                           ),
                         ),
                         Text(
                           _volume == null
-                              ? '–'
+                              ? '未读到'
                               : '${(_volumeDrag ?? _volume!).round()}%',
                         ),
                       ],
                     ),
                   ],
-                  if ((_error ?? session.playlistError) case final error?)
-                    Text(
-                      error,
-                      style: TextStyle(color: theme.colorScheme.error),
-                    ),
-                  const SizedBox(height: 16),
+                  _castDetails(session, theme),
                   FilledButton.tonalIcon(
-                    onPressed: busy ? null : () => _run(widget.onStop),
+                    onPressed: _stopping || !session.active ? null : _stop,
                     icon: const Icon(Icons.stop_circle_outlined),
                     label: const Text('停止投屏'),
                   ),
@@ -907,14 +1132,21 @@ class _CastRemotePageState extends State<CastRemotePage> {
         ),
       ),
     );
+    return Focus(
+      focusNode: _keyboardFocus,
+      autofocus: widget.isSelected,
+      canRequestFocus: widget.isSelected,
+      descendantsAreFocusable: widget.isSelected,
+      skipTraversal: true,
+      child: remote,
+    );
   }
 }
 
 class _CastPlaylistSheet extends StatefulWidget {
-  const _CastPlaylistSheet({required this.session, this.showHeader = true});
+  const _CastPlaylistSheet({required this.session});
 
   final CastSession session;
-  final bool showHeader;
 
   @override
   State<_CastPlaylistSheet> createState() => _CastPlaylistSheetState();
@@ -956,44 +1188,13 @@ class _CastPlaylistSheetState extends State<_CastPlaylistSheet> {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (widget.showHeader)
-                  Padding(
-                    padding: const EdgeInsets.only(left: 20, right: 12),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text('播放列表', style: theme.textTheme.titleLarge),
-                        ),
-                        IconButton(
-                          tooltip: '关闭播放列表',
-                          onPressed: () => Navigator.pop(context),
-                          icon: const Icon(Icons.close),
-                        ),
-                      ],
-                    ),
-                  ),
                 Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    16,
-                    widget.showHeader ? 0 : 12,
-                    16,
-                    8,
-                  ),
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
                   child: SegmentedButton<VideoPlaylistMode>(
                     showSelectedIcon: false,
-                    segments: const [
-                      ButtonSegment(
-                        value: VideoPlaylistMode.sequential,
-                        label: Text('顺序播放'),
-                      ),
-                      ButtonSegment(
-                        value: VideoPlaylistMode.repeat,
-                        label: Text('循环播放'),
-                      ),
-                      ButtonSegment(
-                        value: VideoPlaylistMode.shuffle,
-                        label: Text('随机播放'),
-                      ),
+                    segments: [
+                      for (final mode in VideoPlaylistMode.values)
+                        ButtonSegment(value: mode, label: Text(mode.label)),
                     ],
                     selected: {playlist.mode},
                     onSelectionChanged: enabled

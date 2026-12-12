@@ -478,7 +478,6 @@ class _DownloadHomeState extends State<DownloadHome> {
     super.initState();
     _historyLifecycle = AppLifecycleListener(
       onExitRequested: () async {
-        if (mounted) BrowserHome.saveVideoProgress(context);
         await persistHistory();
         if (Platform.isMacOS) engine.dispose();
         return AppExitResponse.exit;
@@ -515,6 +514,8 @@ class _DownloadHomeState extends State<DownloadHome> {
     DownloadTask task,
     String media, {
     required bool completed,
+    int? resumeMs,
+    VideoPlaybackRecord? castRecord,
     BuildContext? playbackContext,
     Future<void> Function(CastStartDialog)? showCastPicker,
   }) async {
@@ -533,29 +534,31 @@ class _DownloadHomeState extends State<DownloadHome> {
           return null;
         }
         final recordId = _playbackRecordId(task, completed: completed);
+        final recording = BrowserHome.playbackRecording(
+          context,
+          media,
+          id: castRecord?.id ?? recordId,
+          downloadId: task.gid,
+        );
         final session = await manager.start(
           device: device,
           media: media,
           page: '',
           title: task.displayName,
-          position: Duration(milliseconds: task.playbackPositionMs),
+          position: Duration(milliseconds: resumeMs ?? task.playbackPositionMs),
           playlist: playlist,
-          onPlaybackStarted: (path, title) {
-            if (!mounted) return;
-            BrowserHome.recordVideoPlayback(
-              context,
-              path,
-              title,
-              id: path == media ? recordId : null,
-              downloadId: path == media ? task.gid : null,
-            );
-          },
+          initialSettings: castRecord?.castSettings,
+          resumeActiveMedia: castRecord != null,
+          onPlaybackStarted: recording?.start,
           resumePosition: historyForFile == null
               ? null
               : (path) => historyForFile(path)?.resumePosition() ?? 0,
-          savePosition: (path, position) {
-            final entry = path == media ? history : historyForFile?.call(path);
-            entry?.onProgress(position);
+          savePlayback: (path, position, settings) {
+            if (position != null) {
+              final entry = path == media ? history : historyForFile?.call(path);
+              entry?.onProgress(position);
+            }
+            recording?.savePlayback(path, position, settings);
           },
         );
         if (dialogContext.mounted) {
@@ -591,6 +594,7 @@ class _DownloadHomeState extends State<DownloadHome> {
         ),
       ),
     );
+    session.savePlaybackProgress();
   }
 
   Future<void> showTaskDiagnostics(DownloadTask task) async {
@@ -1456,8 +1460,9 @@ class _DownloadHomeState extends State<DownloadHome> {
   VideoPlaybackHistory _videoHistory(
     DownloadTask task, {
     bool startOver = false,
+    int? resumeMs,
   }) => (
-    resumePosition: () => startOver ? 0 : task.playbackPositionMs,
+    resumePosition: () => startOver ? 0 : resumeMs ?? task.playbackPositionMs,
     savedTracks: () => task.playbackTracks,
     onTracks: (tracks) {
       if (!tasks.contains(task) || task.playbackTracks == tracks) return;
@@ -1511,8 +1516,10 @@ class _DownloadHomeState extends State<DownloadHome> {
     }
     await playTask(
       task,
+      resumeMs: record.positionMs,
       playbackContext: playbackContext,
       castDirectly: showCastPicker != null,
+      castRecord: showCastPicker == null ? null : record,
       showCastPicker: showCastPicker,
     );
     return true;
@@ -1522,7 +1529,9 @@ class _DownloadHomeState extends State<DownloadHome> {
     DownloadTask task, {
     bool Function()? stillRequested,
     bool startOver = false,
+    int? resumeMs,
     bool castDirectly = false,
+    VideoPlaybackRecord? castRecord,
     BuildContext? playbackContext,
     Future<void> Function(CastStartDialog)? showCastPicker,
   }) async {
@@ -1578,17 +1587,24 @@ class _DownloadHomeState extends State<DownloadHome> {
           task,
           media,
           completed: completed,
+          resumeMs: startOver ? 0 : resumeMs,
+          castRecord: castRecord,
           playbackContext: playbackContext,
           showCastPicker: showCastPicker,
         );
         return;
       }
       final title = task.filename ?? '视频播放';
+      final playbackHistory = _videoHistory(
+        task,
+        startOver: startOver,
+        resumeMs: resumeMs,
+      );
       if (Platform.isMacOS) {
         final position = await _linuxFiles.invokeMethod<int>('playMedia', {
           'source': media,
           'title': title,
-          'positionMs': startOver ? 0 : task.playbackPositionMs,
+          'positionMs': playbackHistory.resumePosition(),
         });
         if (position != null && canContinue()) {
           task.playbackPositionMs = position;
@@ -1601,7 +1617,7 @@ class _DownloadHomeState extends State<DownloadHome> {
             playbackContext ?? context,
             media,
             title,
-            history: _videoHistory(task, startOver: startOver),
+            history: playbackHistory,
             historyForFile: completed ? _historyForCompletedVideo : null,
             stillRequested: canContinue,
             playbackRecordId: _playbackRecordId(task, completed: completed),
@@ -1610,6 +1626,7 @@ class _DownloadHomeState extends State<DownloadHome> {
               task,
               stillRequested: stillCurrent,
               startOver: fromStart,
+              resumeMs: resumeMs,
               playbackContext: playbackContext?.mounted == true ? playbackContext : null,
             ),
           )) {
@@ -1628,8 +1645,8 @@ class _DownloadHomeState extends State<DownloadHome> {
         if (Platform.isLinux) ...linuxMpvPlaybackOptions else '--hwdec=auto-safe',
         '--network-timeout=60',
         '--title=$title',
-        if (Platform.isLinux && !startOver && task.playbackPositionMs > 0)
-          '--start=${task.playbackPositionMs / 1000}',
+        if (playbackHistory.resumePosition() > 0)
+          '--start=${playbackHistory.resumePosition() / 1000}',
         '--',
         media,
       ], mode: ProcessStartMode.detached);
