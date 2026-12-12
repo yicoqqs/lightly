@@ -15,6 +15,7 @@ add_library(${BINARY_NAME} SHARED
   "quark_login_window.cpp"
   "utils.cpp"
   "win32_window.cpp"
+  "windows_default_browser.cpp"
   "${FLUTTER_MANAGED_DIR}/generated_plugin_registrant.cc"
   "Runner.rc"
   "runner.exe.manifest"

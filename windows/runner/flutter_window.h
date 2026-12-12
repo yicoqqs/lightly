@@ -32,6 +32,7 @@ class FlutterWindow : public Win32Window {
   static constexpr UINT kOpenPasswords = WM_APP + 81;
   static constexpr UINT kActivateWindow = WM_APP + 82;
   static constexpr ULONG_PTR kOpenVideoCopyData = 0x43445631;
+  static constexpr ULONG_PTR kOpenUrlCopyData = 0x43445531;
   static inline HWND download_window = nullptr;
   static inline HWND last_active_window = nullptr;
   // Creates a new FlutterWindow hosting a Flutter view running |project|.
@@ -205,6 +206,8 @@ class FlutterWindow : public Win32Window {
   int quick_transfer_top_ = 0;
   bool quick_transfer_drop_ = false;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> browser_channel_;
+  bool flutter_first_frame_ready_ = false;
+  std::vector<std::string> pending_external_urls_;
 
   // The project to run.
   flutter::DartProject project_;

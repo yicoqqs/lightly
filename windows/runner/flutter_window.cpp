@@ -19,6 +19,7 @@
 #include <tuple>
 
 #include <flutter/method_channel.h>
+#include <flutter/method_result_functions.h>
 #include <flutter/standard_method_codec.h>
 
 #include "flutter/generated_plugin_registrant.h"
@@ -33,6 +34,7 @@
 #include "browser_passwords.h"
 #include "utils.h"
 #include "window_cursor.h"
+#include "windows_default_browser.h"
 #include "../../native/cef_tab_screenshot.h"
 #include "../../native/cef_page_translation.h"
 #include "../../native/cef_extension_urls.h"
@@ -2116,6 +2118,34 @@ bool FlutterWindow::CreateBrowserTab(int32_t id, std::string url) {
               std::make_unique<EncodableValue>(id));
         }
         return true;
+      }, [route](CefRefPtr<CefBrowser> browser, const std::string& origin,
+                 CefRefPtr<CefAuthCallback> callback) {
+        auto* owner = route->Window();
+        if (!owner || !owner->browser_channel_) return false;
+        const auto tab = owner->browser_tabs_.find(route->id);
+        if (tab == owner->browser_tabs_.end() ||
+            tab->second.browser->GetIdentifier() != browser->GetIdentifier()) return false;
+        const auto cancel = [callback](auto&&...) { callback->Cancel(); };
+        owner->browser_channel_->InvokeMethod("httpAuthentication",
+            std::make_unique<EncodableValue>(EncodableMap{
+                {EncodableValue("id"), EncodableValue(route->id)},
+                {EncodableValue("origin"), EncodableValue(origin)},
+            }),
+            std::make_unique<flutter::MethodResultFunctions<EncodableValue>>(
+                [callback](const EncodableValue* value) {
+                  const auto* fields = value ? std::get_if<flutter::EncodableList>(value) : nullptr;
+                  if (fields && fields->size() == 2) {
+                    const auto* user = std::get_if<std::string>(&(*fields)[0]);
+                    const auto* password = std::get_if<std::string>(&(*fields)[1]);
+                    if (user && password) {
+                      callback->Continue(*user, *password);
+                      return;
+                    }
+                  }
+                  callback->Cancel();
+                },
+                cancel, cancel));
+        return true;
       });
   if (!started) pending_browser_tabs_.erase(id);
   return started;
@@ -2577,6 +2607,14 @@ void FlutterWindow::ConfigureBrowserTabs() {
   browser_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
     const auto* args = call.arguments() ? std::get_if<EncodableMap>(call.arguments()) : nullptr;
     const auto& method = call.method_name();
+    if (method == "openDefaultBrowserSettings") {
+      if (const auto error = OpenDefaultBrowserSettings(GetHandle())) {
+        result->Error(error);
+      } else {
+        result->Success();
+      }
+      return;
+    }
     if (method == "pickQuickTransferPaths") {
       if (!args) {
         result->Error("invalid_picker_options");
@@ -4101,10 +4139,16 @@ bool FlutterWindow::OnCreate() {
     TraceBrowserStartup("flutter_controller_ready", -1, nullptr, -1,
                         flutter_controller_ready_tick_);
     TraceBrowserStartup("flutter_ready");
+    flutter_first_frame_ready_ = true;
     if (browser_channel_) {
       browser_channel_->InvokeMethod("startupBrowserReady",
           std::make_unique<flutter::EncodableValue>(browser_tabs_.contains(0)));
+      for (const auto& url : pending_external_urls_) {
+        browser_channel_->InvokeMethod("openExternalUrl",
+            std::make_unique<flutter::EncodableValue>(url));
+      }
     }
+    pending_external_urls_.clear();
   });
 
   // Request another frame if Flutter rendered before the callback was set.
@@ -4246,7 +4290,8 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
   if (message == WM_COPYDATA) {
     const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
-    if (!browser_channel_ || !data || data->dwData != kOpenVideoCopyData ||
+    if (!browser_channel_ || !data ||
+        (data->dwData != kOpenUrlCopyData && data->dwData != kOpenVideoCopyData) ||
         !data->lpData || data->cbData < sizeof(wchar_t) ||
         data->cbData > 32768 * sizeof(wchar_t) ||
         data->cbData % sizeof(wchar_t) != 0) return FALSE;
@@ -4254,9 +4299,19 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     const auto length = data->cbData / sizeof(wchar_t) - 1;
     if (text[length] != L'\0') return FALSE;
     const std::wstring path(text, length);
-    if (path.find(L'\0') != std::wstring::npos || !IsLocalVideoFile(path)) return FALSE;
+    if (path.find(L'\0') != std::wstring::npos) return FALSE;
     const auto utf8_path = Utf8FromUtf16(path.c_str());
     if (utf8_path.empty()) return FALSE;
+    if (data->dwData == kOpenUrlCopyData) {
+      if (!flutter_first_frame_ready_) {
+        pending_external_urls_.push_back(utf8_path);
+      } else {
+        browser_channel_->InvokeMethod("openExternalUrl",
+            std::make_unique<flutter::EncodableValue>(utf8_path));
+      }
+      return TRUE;
+    }
+    if (!IsLocalVideoFile(path)) return FALSE;
     browser_channel_->InvokeMethod("openLocalVideo",
         std::make_unique<flutter::EncodableValue>(utf8_path));
     return TRUE;

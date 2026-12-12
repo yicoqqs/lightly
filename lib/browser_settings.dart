@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'bookmark_store.dart';
 import 'browser_passwords.dart';
@@ -137,6 +138,8 @@ class BrowserSettingsPage extends StatefulWidget {
 class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
   late final _home = TextEditingController(text: widget.preferences.homeUrl);
   String? _homeError;
+  String? _defaultBrowserError;
+  bool _openingDefaultBrowserSettings = false;
   late String _section = widget.passwordPageRequest != 0 ? 'passwords' : 'home';
   late int _seenLocalDataRevision;
 
@@ -206,6 +209,30 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
   static const _ink = Color(0xff2f2540);
   static const _muted = Color(0xff625970);
   static const _line = Color(0xffe7e0ed);
+
+  Future<void> _openDefaultBrowserSettings() async {
+    const browser = MethodChannel('clear_download/browser');
+    setState(() {
+      _openingDefaultBrowserSettings = true;
+      _defaultBrowserError = null;
+    });
+    String? message;
+    try {
+      await browser.invokeMethod<void>('openDefaultBrowserSettings');
+    } on PlatformException catch (error) {
+      message = error.code == 'browser_registration_failed'
+          ? 'Windows 未能注册「轻」为可选浏览器。'
+          : '无法打开 Windows 默认应用设置。';
+    } on MissingPluginException {
+      message = '无法打开 Windows 默认应用设置。';
+    }
+    if (mounted) {
+      setState(() {
+        _openingDefaultBrowserSettings = false;
+        _defaultBrowserError = message;
+      });
+    }
+  }
 
   Widget _card(IconData icon, String title, List<Widget> children) => Container(
     padding: const EdgeInsets.all(20),
@@ -482,6 +509,29 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
                               ),
                         ),
                         const SizedBox(height: 20),
+                        if (Platform.isWindows) ...[
+                          _card(Icons.language, '默认浏览器', [
+                            const Text(
+                              '在 Windows 默认应用中选择「轻」来打开 HTTP 和 HTTPS 网页链接。',
+                              style: TextStyle(color: _muted, height: 1.5),
+                            ),
+                            const SizedBox(height: 12),
+                            FilledButton(
+                              onPressed: _openingDefaultBrowserSettings
+                                  ? null
+                                  : _openDefaultBrowserSettings,
+                              child: const Text('设为默认浏览器'),
+                            ),
+                            if (_defaultBrowserError case final error?) ...[
+                              const SizedBox(height: 8),
+                              Text(
+                                error,
+                                style: TextStyle(color: Theme.of(context).colorScheme.error),
+                              ),
+                            ],
+                          ]),
+                          const SizedBox(height: 16),
+                        ],
                         if (twoColumns)
                           Row(
                             crossAxisAlignment: CrossAxisAlignment.start,

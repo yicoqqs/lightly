@@ -41,6 +41,22 @@ Name: "{userprograms}\轻"; Filename: "{app}\lightly.exe"; WorkingDir: "{app}"; 
 Name: "{userdesktop}\轻"; Filename: "{app}\lightly.exe"; WorkingDir: "{app}"; IconFilename: "{app}\lightly.dll"; Tasks: desktopicon
 
 [Registry]
+; Register the browser as an available handler. Windows Settings records the user's choice.
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Lightly"; ValueData: "Software\Clients\StartMenuInternet\Lightly\Capabilities"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Lightly"; ValueType: string; ValueData: "{cm:AppName}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Lightly\DefaultIcon"; ValueType: string; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Lightly\shell\open\command"; ValueType: string; ValueData: """{app}\lightly.exe"""
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Lightly\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "{cm:AppName}"
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Lightly\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "{cm:AppName}浏览器"
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Lightly\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Lightly\Capabilities\StartMenu"; ValueType: string; ValueName: "StartMenuInternet"; ValueData: "Lightly"
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Lightly\Capabilities\URLAssociations"; ValueType: string; ValueName: "http"; ValueData: "LightlyURL"
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Lightly\Capabilities\URLAssociations"; ValueType: string; ValueName: "https"; ValueData: "LightlyURL"
+Root: HKCU; Subkey: "Software\Classes\LightlyURL"; ValueType: string; ValueData: "{cm:AppName}网页链接"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\LightlyURL"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\LightlyURL\DefaultIcon"; ValueType: string; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Classes\LightlyURL\shell\open\command"; ValueType: string; ValueData: """{app}\lightly.exe"" --open-url ""%1"""
+
 Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "{cm:AppName}"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe\DefaultIcon"; ValueType: string; ValueData: "{app}\lightly.dll,0"
 Root: HKCU; Subkey: "Software\Classes\Applications\lightly.exe\shell\open\command"; ValueType: string; ValueData: """{app}\lightly.exe"" --open-video ""%1"""

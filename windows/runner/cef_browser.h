@@ -2,6 +2,7 @@
 #define RUNNER_CEF_BROWSER_H_
 
 #include "include/cef_app.h"
+#include "include/cef_auth_callback.h"
 #include "include/cef_browser.h"
 #include "include/cef_request_context.h"
 
@@ -50,6 +51,8 @@ using BrowserState = std::function<void(CefRefPtr<CefBrowser>, const CefString* 
 using BrowserLogin = std::function<void(CefRefPtr<CefBrowser>,
                                         const std::string& username,
                                         const std::string& password)>;
+using BrowserHttpAuth = std::function<bool(
+    CefRefPtr<CefBrowser>, const std::string& origin, CefRefPtr<CefAuthCallback>)>;
 CefRefPtr<CefBrowser> OpenCefBrowser(
     HWND parent, const CefString& url, CefRefPtr<CefRequestContext> context,
     NavigationFilter allow_navigation, bool redirect_popups = false,
@@ -71,7 +74,8 @@ bool OpenCefTabAsync(
     BrowserOpenLink on_open_link,
     std::function<void(int)> on_closed,
     std::function<void(CefRefPtr<CefBrowser>, const CefString&)> on_document_changed,
-    BrowserTranslationComparison on_translation_comparison);
+    BrowserTranslationComparison on_translation_comparison,
+    BrowserHttpAuth on_http_auth = {});
 void ClearCefSiteStorage(HWND parent, CefRefPtr<CefRequestContext> context,
                          std::string origin, std::function<void(bool)> done);
 void OpenBergamotBrowser(const std::wstring& model_path,

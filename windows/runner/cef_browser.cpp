@@ -220,14 +220,14 @@ std::function<bool()> initialize_on_demand;
 int browser_count = 0;
 int pending_browser_count = 0;
 
-class SiteStorageTask final : public CefTask {
+class BrowserUiTask final : public CefTask {
  public:
-  explicit SiteStorageTask(std::function<void()> run) : run_(std::move(run)) {}
+  explicit BrowserUiTask(std::function<void()> run) : run_(std::move(run)) {}
   void Execute() override { run_(); }
 
  private:
   const std::function<void()> run_;
-  IMPLEMENT_REFCOUNTING(SiteStorageTask);
+  IMPLEMENT_REFCOUNTING(BrowserUiTask);
 };
 
 class SiteStorageClearer final : public CefClient,
@@ -244,7 +244,7 @@ class SiteStorageClearer final : public CefClient,
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     --pending_browser_count;
     ++browser_count;
-    CefPostDelayedTask(TID_UI, new SiteStorageTask(
+    CefPostDelayedTask(TID_UI, new BrowserUiTask(
         [self = CefRefPtr<SiteStorageClearer>(this), browser] {
           if (self->done_ && browser->IsValid()) self->Finish(browser, false);
         }), 10000);
@@ -268,7 +268,7 @@ class SiteStorageClearer final : public CefClient,
   void OnDevToolsMethodResult(CefRefPtr<CefBrowser> browser, int id, bool success,
                               const void*, size_t) override {
     if (id != 1 || !done_) return;
-    CefPostTask(TID_UI, new SiteStorageTask(
+    CefPostTask(TID_UI, new BrowserUiTask(
         [self = CefRefPtr<SiteStorageClearer>(this), browser, success] {
           if (self->done_ && browser->IsValid()) self->Finish(browser, success);
         }));
@@ -324,7 +324,7 @@ class BergamotBrowserClient final : public CefClient,
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     --pending_browser_count;
     ++browser_count;
-    CefPostDelayedTask(TID_UI, new SiteStorageTask(
+    CefPostDelayedTask(TID_UI, new BrowserUiTask(
         [self = CefRefPtr<BergamotBrowserClient>(this), browser] {
           if (self->ready_ && browser->IsValid()) browser->GetHost()->CloseBrowser(true);
         }), 10000);
@@ -626,6 +626,10 @@ class BrowserApp final : public CefApp,
   void OnBeforeCommandLineProcessing(
       const CefString& process_type, CefRefPtr<CefCommandLine> command_line) override {
     if (!process_type.empty()) return;
+
+    // Embedded Chrome tabs route HTTP authentication to GetAuthCredentials
+    // only when the runtime's own login prompt is disabled.
+    command_line->AppendSwitch("disable-chrome-login-prompt");
 
     // Chromium can leave the Win32 cursor display count negative when a
     // keystroke opens a Flutter dialog before the web pane sees mouse movement.
@@ -985,7 +989,8 @@ class BrowserClient final : public CefClient,
                 std::function<void(int)> on_closed = {},
                 std::function<void(CefRefPtr<CefBrowser>, const CefString&)>
                     on_document_changed = {},
-                BrowserTranslationComparison on_translation_comparison = {})
+                BrowserTranslationComparison on_translation_comparison = {},
+                BrowserHttpAuth on_http_auth = {})
       : filter_(std::move(filter)), redirect_popups_(redirect_popups),
         on_message_(std::move(on_message)), on_state_(std::move(on_state)),
         on_download_(std::move(on_download)),
@@ -1000,7 +1005,8 @@ class BrowserClient final : public CefClient,
         on_fullscreen_(std::move(on_fullscreen)),
         on_open_link_(std::move(on_open_link)), on_closed_(std::move(on_closed)),
         on_document_changed_(std::move(on_document_changed)),
-        on_translation_comparison_(std::move(on_translation_comparison)) {}
+        on_translation_comparison_(std::move(on_translation_comparison)),
+        on_http_auth_(std::move(on_http_auth)) {}
 
   CefRefPtr<CefFrameHandler> GetFrameHandler() override {
     return on_audio_changed_ ? this : nullptr;
@@ -1173,6 +1179,30 @@ class BrowserClient final : public CefClient,
 
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+
+  bool GetAuthCredentials(CefRefPtr<CefBrowser> browser,
+                          const CefString& origin_url, bool is_proxy,
+                          const CefString& host, int port, const CefString&,
+                          const CefString& scheme,
+                          CefRefPtr<CefAuthCallback> callback) override {
+    if (is_proxy || !on_http_auth_ || !callback ||
+        (scheme != "basic" && scheme != "digest")) return false;
+    CefURLParts parts;
+    if (!CefParseURL(origin_url, parts) || CefString(&parts.scheme) != "https" ||
+        CefString(&parts.host) != host || !CefString(&parts.username).empty() ||
+        !CefString(&parts.password).empty()) return false;
+    const CefString origin_port(&parts.port);
+    if (origin_port.empty() ? port != 443 : origin_port.ToString() != std::to_string(port)) {
+      return false;
+    }
+    return CefPostTask(TID_UI, new BrowserUiTask(
+        [self = CefRefPtr<BrowserClient>(this), browser, callback,
+         origin = CefString(&parts.origin).ToString()] {
+          if (!browser->IsValid() || !self->on_http_auth_(browser, origin, callback)) {
+            callback->Cancel();
+          }
+        }));
+  }
 
   bool OnCertificateError(CefRefPtr<CefBrowser> browser,
                           cef_errorcode_t error, const CefString& url,
@@ -1647,6 +1677,7 @@ class BrowserClient final : public CefClient,
   const std::function<void(CefRefPtr<CefBrowser>, const CefString&)>
       on_document_changed_;
   const BrowserTranslationComparison on_translation_comparison_;
+  const BrowserHttpAuth on_http_auth_;
   CefRefPtr<lightly::WebPopupClient> web_popups_;
   std::set<std::string> playing_frames_;
   std::string page_title_;
@@ -1776,7 +1807,8 @@ bool OpenCefTabAsync(
     BrowserOpenLink on_open_link,
     std::function<void(int)> on_closed,
     std::function<void(CefRefPtr<CefBrowser>, const CefString&)> on_document_changed,
-    BrowserTranslationComparison on_translation_comparison) {
+    BrowserTranslationComparison on_translation_comparison,
+    BrowserHttpAuth on_http_auth) {
   if (!context || !IsWindow(parent)) return false;
   CefWindowInfo info;
   // Chrome can show the child before OnAfterCreated, even without WS_VISIBLE.
@@ -1797,7 +1829,7 @@ bool OpenCefTabAsync(
       }, std::move(on_first_paint), std::move(on_audio_changed),
       std::move(on_view_source), std::move(on_fullscreen), std::move(on_open_link),
       std::move(on_closed), std::move(on_document_changed),
-      std::move(on_translation_comparison));
+      std::move(on_translation_comparison), std::move(on_http_auth));
   auto extra_info = CefDictionaryValue::Create();
   extra_info->SetBool(lightly::kTabMediaOption, true);
   if (!CefBrowserHost::CreateBrowser(info, client, CefString(),

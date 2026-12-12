@@ -336,8 +336,16 @@ void main() {
   ) async {
     final messenger = tester.binding.defaultBinaryMessenger;
     final navigations = <MethodCall>[];
+    var defaultBrowserRequests = 0;
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'navigate') navigations.add(call);
+      if (call.method == 'openDefaultBrowserSettings') {
+        defaultBrowserRequests++;
+        expect(call.arguments, isNull);
+        if (defaultBrowserRequests == 1) {
+          throw PlatformException(code: 'browser_registration_failed');
+        }
+      }
       return null;
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
@@ -372,6 +380,19 @@ void main() {
     expect(navigations, hasLength(1));
     expect(find.text('新标签页').first, findsOneWidget);
     expect(find.text('设置'), findsNWidgets(2));
+    final setDefault = find.widgetWithText(FilledButton, '设为默认浏览器');
+    expect(setDefault, Platform.isWindows ? findsOneWidget : findsNothing);
+    if (Platform.isWindows) {
+      await tester.tap(setDefault);
+      await tester.pumpAndSettle();
+      expect(defaultBrowserRequests, 1);
+      final error = find.text('Windows 未能注册「轻」为可选浏览器。');
+      expect(error, findsOneWidget);
+      await tester.tap(setDefault);
+      await tester.pumpAndSettle();
+      expect(defaultBrowserRequests, 2);
+      expect(error, findsNothing);
+    }
   });
 
   testWidgets('Address bar opens site information for the current origin', (
@@ -647,6 +668,53 @@ void main() {
       await tester.tap(continueButton);
       await tester.pump();
       expect(certificateDecisions.last.arguments, {'id': 0, 'request': request});
+    }
+  });
+
+  testWidgets('HTTPS authentication sends the submitted credentials or cancels', (
+    tester,
+  ) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: BrowserHome(
+            downloads: null,
+            bookmarksFile: createBookmarksFile(),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    const codec = StandardMethodCodec();
+    const origin = 'https://localhost:47990';
+    for (final submit in [true, false]) {
+      final reply = Completer<Object?>();
+      final delivery = messenger.handlePlatformMessage(
+        channel.name,
+        codec.encodeMethodCall(
+          const MethodCall('httpAuthentication', {'id': 0, 'origin': origin}),
+        ),
+        (envelope) => reply.complete(
+          envelope == null ? null : codec.decodeEnvelope(envelope),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('网站需要登录'), findsOneWidget);
+      expect(find.text(origin), findsOneWidget);
+      expect(reply.isCompleted, isFalse);
+      if (submit) {
+        final password = find.widgetWithText(TextField, '密码');
+        expect(tester.widget<TextField>(password).obscureText, isTrue);
+        await tester.enterText(find.widgetWithText(TextField, '用户名'), 'fixture');
+        await tester.enterText(password, 'fixture-password');
+      }
+      await tester.tap(find.text(submit ? '登录' : '取消'));
+      await tester.pumpAndSettle();
+      await delivery;
+      expect(await reply.future, submit ? ['fixture', 'fixture-password'] : null);
     }
   });
 
@@ -1679,6 +1747,46 @@ void main() {
     }
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets('Windows opens startup and subsequent system links in order', (
+    tester,
+  ) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final navigations = <Object?>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'navigate') navigations.add(call.arguments);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: BrowserHome(
+            downloads: null,
+            bookmarksFile: createBookmarksFile(),
+            initialUrl: url,
+          ),
+        ),
+      ),
+    );
+    const second = 'http://example.com/second?a=1&b=2';
+    const third = 'https://example.com/third#section';
+    for (final target in [second, 'file:///C:/example.html', third]) {
+      await messenger.handlePlatformMessage(
+        channel.name,
+        const StandardMethodCodec().encodeMethodCall(
+          MethodCall('openExternalUrl', target),
+        ),
+        (_) {},
+      );
+    }
+    await tester.pumpAndSettle();
+    expect(navigations, [
+      _navigationArgs(0, url),
+      _navigationArgs(1, second),
+      _navigationArgs(2, third),
+    ]);
+  }, skip: !Platform.isWindows);
 
   testWidgets('Browser tools target the active webpage', (tester) async {
     final calls = <MethodCall>[];

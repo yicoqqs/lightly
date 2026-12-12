@@ -20,7 +20,7 @@ HWND FindExistingWindow() {
   return ::FindWindowW(kWindowClass, L"\u8F7B\u4E0B\u8F7D");
 }
 
-void FocusExistingWindow(const wchar_t* video_path) {
+void FocusExistingWindow(const std::wstring& target, ULONG_PTR copy_data_type) {
   // The first instance may still be creating its Flutter window.
   for (int attempt = 0; attempt < 50; ++attempt) {
     HWND window = FindExistingWindow();
@@ -29,10 +29,10 @@ void FocusExistingWindow(const wchar_t* video_path) {
       ::GetWindowThreadProcessId(window, &process_id);
       if (process_id) ::AllowSetForegroundWindow(process_id);
       ::PostMessageW(window, FlutterWindow::kActivateWindow, 0, 0);
-      if (video_path) {
-        COPYDATASTRUCT data{FlutterWindow::kOpenVideoCopyData,
-                            static_cast<DWORD>((wcslen(video_path) + 1) * sizeof(wchar_t)),
-                            const_cast<wchar_t*>(video_path)};
+      if (!target.empty()) {
+        COPYDATASTRUCT data{copy_data_type,
+                            static_cast<DWORD>((target.size() + 1) * sizeof(wchar_t)),
+                            const_cast<wchar_t*>(target.c_str())};
         ::SendMessageTimeoutW(window, WM_COPYDATA, 0,
                              reinterpret_cast<LPARAM>(&data),
                              SMTO_ABORTIFHUNG | SMTO_BLOCK, 5000, nullptr);
@@ -90,10 +90,18 @@ int RunWinMain(HINSTANCE instance, LPWSTR, int, void* sandbox,
                     L"\u53e6\u4e00\u4e2a\u5b89\u88c5\u76ee\u5f55\u4e2d\u7684\u8f7b\u6b63\u5728\u8fd0\u884c\u3002\u8bf7\u5148\u9000\u51fa\u65e7\u7a97\u53e3\uff0c\u518d\u6253\u5f00\u5f53\u524d\u7248\u672c\u3002\u672a\u5b8c\u6210\u4efb\u52a1\u4f1a\u4fdd\u7559\u3002",
                     L"\u8f7b\u5df2\u6709\u8fd0\u884c\u5b9e\u4f8b", MB_OK | MB_ICONINFORMATION);
     } else {
-      const auto path = starts_with_video
-                            ? CefString(*std::next(video)).ToWString()
-                            : std::wstring();
-      FocusExistingWindow(path.empty() ? nullptr : path.c_str());
+      if (starts_with_video) {
+        FocusExistingWindow(CefString(*std::next(video)).ToWString(),
+                            FlutterWindow::kOpenVideoCopyData);
+      } else {
+        const auto url = std::find(command_line_arguments.begin(),
+                                   command_line_arguments.end(), "--open-url");
+        const auto target = url != command_line_arguments.end() &&
+                            std::next(url) != command_line_arguments.end()
+                                ? CefString(*std::next(url)).ToWString()
+                                : std::wstring();
+        FocusExistingWindow(target, FlutterWindow::kOpenUrlCopyData);
+      }
     }
     ::CloseHandle(single_instance_mutex);
     return EXIT_SUCCESS;

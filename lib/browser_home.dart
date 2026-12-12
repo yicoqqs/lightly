@@ -400,6 +400,15 @@ class _DetachedBrowserWindow {
 
 class _BrowserHomeState extends State<BrowserHome> with WidgetsBindingObserver {
   final _history = BrowserHistory.shared;
+  Future<void> _externalNavigation = Future<void>.value();
+
+  void _openExternalUrl(String input) {
+    final url = browserWebAddress(input);
+    if (url == null) return;
+    _externalNavigation = _externalNavigation.then((_) async {
+      if (mounted) await _openUrlInTab(url.toString(), reuseBlank: true);
+    });
+  }
 
   Future<void> _openHistory({_DetachedBrowserWindow? window}) async {
     try {
@@ -4769,7 +4778,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     } on Exception {
       // Show the storage error when the user opens bookmarks.
     }
-    _channel.setMethodCallHandler((call) async {
+    Future<void> handleBrowserEvent(MethodCall call) async {
       if (call.method == 'quickTransferDrop' && mounted) {
         final paths = call.arguments;
         if (_quickTransfer.visible && paths is List) {
@@ -4931,6 +4940,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         if (widget.downloads != null) unawaited(_takeDownloads());
         return;
       }
+      if (call.method == 'openExternalUrl' && call.arguments is String) {
+        _openExternalUrl(call.arguments as String);
+        return;
+      }
       if (call.method == 'openLocalVideo' && mounted) {
         final data = call.arguments;
         final path = data is Map ? data['path'] : data;
@@ -5088,6 +5101,18 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       }
       if (call.method != 'state' || !mounted) return;
       _applyTabState(Map<Object?, Object?>.from(call.arguments as Map));
+    }
+
+    _channel.setMethodCallHandler((call) async {
+      if (call.method == 'httpAuthentication') {
+        final data = call.arguments;
+        if (!mounted || data is! Map || data['id'] is! int || data['origin'] is! String) {
+          return null;
+        }
+        return _requestHttpCredentials(data['id'] as int, data['origin'] as String);
+      }
+      await handleBrowserEvent(call);
+      return null;
     });
     _tabSync = Timer.periodic(const Duration(seconds: 1), (_) {
       _checkLocalProfileReset();
@@ -5139,7 +5164,12 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       });
     } else if (initialUrl != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) unawaited(_navigate(initialUrl));
+        if (!mounted) return;
+        if (Platform.isWindows) {
+          _openExternalUrl(initialUrl);
+        } else {
+          unawaited(_navigate(initialUrl));
+        }
       });
     }
     if (!widget.privateBrowser && widget.bookmarksFile == null && _bookmarkFile != null) {
@@ -6481,6 +6511,57 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       return null;
     } on TimeoutException {
       return null;
+    }
+  }
+
+  final _httpAuthTabs = <int>{};
+
+  Future<List<String>?> _requestHttpCredentials(int id, String origin) async {
+    if (!_httpAuthTabs.add(id)) return null;
+    var username = '';
+    var password = '';
+    try {
+      return await _showTabDialog<List<String>>(
+        tabId: id,
+        builder: (context) {
+          void submit() => Navigator.pop(context, [username, password]);
+          return AlertDialog(
+            scrollable: true,
+            title: const Text('网站需要登录'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(origin),
+                const SizedBox(height: 12),
+                TextField(
+                  autofocus: true,
+                  textInputAction: TextInputAction.next,
+                  decoration: const InputDecoration(labelText: '用户名'),
+                  onChanged: (value) => username = value,
+                ),
+                TextField(
+                  obscureText: true,
+                  enableSuggestions: false,
+                  autocorrect: false,
+                  decoration: const InputDecoration(labelText: '密码'),
+                  onChanged: (value) => password = value,
+                  onSubmitted: (_) => submit(),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('取消'),
+              ),
+              FilledButton(onPressed: submit, child: const Text('登录')),
+            ],
+          );
+        },
+      );
+    } finally {
+      _httpAuthTabs.remove(id);
     }
   }
 
