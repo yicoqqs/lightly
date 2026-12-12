@@ -148,6 +148,62 @@ class _CastDevicePickerState extends State<CastDevicePicker> {
   );
 }
 
+class CastStartDialog extends StatefulWidget {
+  const CastStartDialog({super.key, required this.onDevice});
+
+  final Future<String?> Function(BuildContext, CastDevice) onDevice;
+
+  @override
+  State<CastStartDialog> createState() => _CastStartDialogState();
+}
+
+class _CastStartDialogState extends State<CastStartDialog> {
+  bool _connecting = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final manager = CastManager.instance;
+    return PopScope(
+      canPop: !_connecting,
+      child: WindowAlertDialog(
+        title: const Text('投屏到电视'),
+        canClose: !_connecting,
+        content: SizedBox(
+          width: 360,
+          height: 280,
+          child: CastDevicePicker(
+            recent: manager.session?.device ?? manager.lastDevice,
+            onRemote: manager.session == null
+                ? null
+                : () => Navigator.pop(context, manager.session),
+            onDevice: (device) async {
+              setState(() => _connecting = true);
+              String? error;
+              try {
+                error = await widget.onDevice(context, device);
+              } on CastTranscodeFailed catch (failure) {
+                error = failure.message.toString();
+              } catch (_) {
+                error = '无法连接设备，请检查本机和电视是否在同一局域网';
+              }
+              if (error != null && mounted) {
+                setState(() => _connecting = false);
+              }
+              return error;
+            },
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: _connecting ? null : () => Navigator.pop(context),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 Future<void> _showCastDevicePicker(
   BuildContext context,
   CastSession session,
@@ -216,12 +272,17 @@ class _CastRemotePageState extends State<CastRemotePage> {
   late CastDevice _device;
   Duration _position = Duration.zero;
   Duration? _duration;
+  Duration? _televisionPosition;
+  Duration? _televisionDuration;
+  bool _estimatedPosition = false;
   double? _seekDrag;
+  double? _seekHover;
   double? _volumeDrag;
   int? _volume;
   bool _playing = true;
   bool _polling = false;
   bool _busy = false;
+  int _commandRevision = 0;
   String? _error;
   late String _mediaUrl;
   late String _media;
@@ -261,13 +322,16 @@ class _CastRemotePageState extends State<CastRemotePage> {
       }
       if (current == _mediaUrl) return;
       _mediaUrl = current;
+      _televisionPosition = null;
+      _televisionDuration = null;
+      _estimatedPosition = false;
       if (_media != widget.session.media) {
         _media = widget.session.media;
         _position = Duration.zero;
         _duration = null;
         _playing = true;
+        _seekDrag = null;
       }
-      _seekDrag = null;
       _error = null;
     });
     unawaited(_refresh());
@@ -277,16 +341,25 @@ class _CastRemotePageState extends State<CastRemotePage> {
     if (_polling || _controlsBusy) return;
     _polling = true;
     final current = _mediaUrl;
+    final revision = _commandRevision;
     try {
       final session = widget.session;
       final (info, transport) = await (
         session.positionInfo(),
         session.transportState(),
       ).wait;
-      if (!mounted || _controlsBusy || current != _mediaUrl) return;
+      if (!mounted ||
+          _controlsBusy ||
+          current != _mediaUrl ||
+          revision != _commandRevision) {
+        return;
+      }
       setState(() {
         _position = info.position ?? _position;
         _duration = info.duration ?? _duration;
+        _televisionPosition = info.televisionPosition;
+        _televisionDuration = info.televisionDuration;
+        _estimatedPosition = info.estimated;
         _playing =
             transport != 'PAUSED_PLAYBACK' &&
             transport != 'STOPPED' &&
@@ -297,6 +370,7 @@ class _CastRemotePageState extends State<CastRemotePage> {
         if (mounted &&
             !_controlsBusy &&
             current == _mediaUrl &&
+            revision == _commandRevision &&
             volume != null) {
           setState(() => _volume = volume);
         }
@@ -313,6 +387,7 @@ class _CastRemotePageState extends State<CastRemotePage> {
     String error = '电视未响应，请重试',
   }) async {
     if (_controlsBusy) return;
+    _commandRevision++;
     setState(() {
       _busy = true;
       _error = null;
@@ -363,21 +438,110 @@ class _CastRemotePageState extends State<CastRemotePage> {
   }
 
   Future<void> _seek(double milliseconds) => _run(() async {
-    final limit = _duration?.inMilliseconds ?? 0;
-    final target = Duration(milliseconds: milliseconds.round().clamp(0, limit));
+    final limit = _duration?.inMilliseconds;
+    var target = milliseconds.round();
+    if (target < 0) target = 0;
+    if (limit != null && limit > 0 && target > limit) target = limit;
+    Duration? actual;
     try {
-      await widget.session.seek(target);
-      if (mounted) setState(() => _position = target);
+      actual = await widget.session.seek(Duration(milliseconds: target));
     } finally {
-      if (mounted) setState(() => _seekDrag = null);
+      if (mounted) {
+        setState(() {
+          _position = actual ?? _position;
+          _seekDrag = null;
+        });
+      }
     }
-  });
+  }, error: '无法调整投屏进度，请重试');
 
   String _clock(Duration value) {
     final minutes = value.inMinutes;
     final seconds = (value.inSeconds % 60).toString().padLeft(2, '0');
     return '$minutes:$seconds';
   }
+
+  Widget _progressSlider(double position, double max, bool busy) =>
+      LayoutBuilder(
+        builder: (context, constraints) {
+          final width = constraints.maxWidth;
+          final inset = (width / 4).clamp(0.0, 24.0);
+          final trackWidth = width - 2 * inset;
+          final hover = _seekHover;
+          final rtl = Directionality.of(context) == TextDirection.rtl;
+          final theme = Theme.of(context);
+          final colors = theme.colorScheme;
+          final labelWidth = width.clamp(0.0, 80.0);
+
+          void preview(double x) {
+            if (trackWidth <= 0) return;
+            final fraction = ((x - inset) / trackWidth).clamp(0.0, 1.0);
+            if (_seekHover != fraction) setState(() => _seekHover = fraction);
+          }
+
+          return MouseRegion(
+            onEnter: (event) => preview(event.localPosition.dx),
+            onHover: (event) => preview(event.localPosition.dx),
+            onExit: (_) {
+              if (_seekHover != null) setState(() => _seekHover = null);
+            },
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Slider(
+                  padding: EdgeInsets.symmetric(horizontal: inset, vertical: 14),
+                  max: max > 0 ? max : 1,
+                  value: position,
+                  semanticFormatterCallback: (value) =>
+                      '播放进度 ${_clock(Duration(milliseconds: value.round()))}',
+                  onChanged: busy || max <= 0
+                      ? null
+                      : (value) => setState(() {
+                          _seekDrag = value;
+                          if (_seekHover != null) {
+                            _seekHover = rtl ? 1 - value / max : value / max;
+                          }
+                        }),
+                  onChangeEnd: busy || max <= 0 ? null : _seek,
+                ),
+                if (hover != null && max > 0)
+                  Positioned(
+                    bottom: 36,
+                    left: (inset + hover * trackWidth - labelWidth / 2).clamp(
+                      0.0,
+                      width - labelWidth,
+                    ),
+                    width: labelWidth,
+                    child: IgnorePointer(
+                      child: Center(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: colors.inverseSurface,
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Text(
+                            _clock(
+                              Duration(
+                                milliseconds: (max * (rtl ? 1 - hover : hover)).round(),
+                              ),
+                            ),
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: colors.onInverseSurface,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          );
+        },
+      );
 
   String _metric(double value) =>
       value.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
@@ -417,7 +581,11 @@ class _CastRemotePageState extends State<CastRemotePage> {
         child: _menuLabel(
           Icons.speed,
           '倍速 ${session.playbackSpeed.label}'
-          '${session.usesSoftwareSpeed ? ' · 电脑转码' : ''}',
+          '${session.transcodesAudioOnly
+              ? ' · 音频转 AAC'
+              : session.transcodesVideo
+              ? ' · 实时转码'
+              : ''}',
         ),
       ),
       PopupMenuButton<CastTranscodeResolution>(
@@ -494,12 +662,16 @@ class _CastRemotePageState extends State<CastRemotePage> {
     final previous = playlist?.adjacent(forward: false);
     final next = playlist?.adjacent(forward: true);
     final busy = _controlsBusy;
-    final duration = _duration ?? Duration.zero;
-    final max = duration.inMilliseconds.toDouble();
-    final position = (_seekDrag ?? _position.inMilliseconds.toDouble()).clamp(
-      0.0,
-      max,
-    );
+    final duration = _duration;
+    final max = duration?.inMilliseconds.toDouble() ?? 0.0;
+    final currentPosition = _seekDrag ?? _position.inMilliseconds.toDouble();
+    final sourceLabel = session.usesSoftwareSpeed
+        ? (_estimatedPosition && _seekDrag == null ? '原片进度（估算） ' : '原片进度 ')
+        : '';
+    final position = currentPosition.clamp(0.0, max);
+    final canStep = !busy && (max > 0 || session.canSetPlaybackSpeed);
+    final televisionPosition = _televisionPosition;
+    final televisionDuration = _televisionDuration;
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
@@ -589,32 +761,37 @@ class _CastRemotePageState extends State<CastRemotePage> {
                       style: theme.textTheme.bodySmall,
                     ),
                   ],
-                  Slider(
-                    max: max > 0 ? max : 1,
-                    value: position,
-                    semanticFormatterCallback: (value) =>
-                        '播放进度 ${_clock(Duration(milliseconds: value.round()))}',
-                    onChanged: busy || max <= 0
-                        ? null
-                        : (value) => setState(() => _seekDrag = value),
-                    onChangeEnd: _seek,
-                  ),
+                  _progressSlider(position, max, busy),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text(_clock(Duration(milliseconds: position.round()))),
-                      Text(_clock(duration)),
+                      Text(
+                        '$sourceLabel'
+                        '${_clock(Duration(milliseconds: currentPosition.round()))}',
+                      ),
+                      Text(duration == null ? '—' : _clock(duration)),
                     ],
                   ),
+                  if (session.usesSoftwareSpeed)
+                    Text(
+                      televisionPosition == null
+                          ? '电视计时未上报'
+                          : '电视计时${_estimatedPosition ? '（估算）' : ''} '
+                                '${_clock(televisionPosition)}'
+                                '${televisionDuration != null && televisionDuration > Duration.zero
+                                    ? ' / ${_clock(televisionDuration)}'
+                                    : ''}',
+                      style: theme.textTheme.bodySmall,
+                    ),
                   const SizedBox(height: 16),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                     children: [
                       IconButton(
                         tooltip: '后退 10 秒',
-                        onPressed: busy || max <= 0
-                            ? null
-                            : () => _seek(position - 10000),
+                        onPressed: canStep
+                            ? () => _seek(currentPosition - 10000)
+                            : null,
                         icon: const Icon(Icons.replay_10),
                       ),
                       if (playlist != null)
@@ -657,9 +834,9 @@ class _CastRemotePageState extends State<CastRemotePage> {
                         ),
                       IconButton(
                         tooltip: '快进 10 秒',
-                        onPressed: busy || max <= 0
-                            ? null
-                            : () => _seek(position + 10000),
+                        onPressed: canStep
+                            ? () => _seek(currentPosition + 10000)
+                            : null,
                         icon: const Icon(Icons.forward_10),
                       ),
                     ],

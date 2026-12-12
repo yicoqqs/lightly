@@ -94,7 +94,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   }, skip: !(Platform.isWindows || Platform.isLinux));
 
-  testWidgets('search filters video titles and replays the selected download', (
+  testWidgets('search filters video titles and offers playback and casting', (
     tester,
   ) async {
     final preview = (
@@ -111,6 +111,7 @@ void main() {
     addTearDown(() => messenger.setMockMethodCallHandler(browser, null));
     var downloadsMounted = false;
     VideoPlaybackRecord? played;
+    VideoPlaybackRecord? cast;
     await tester.pumpWidget(MaterialApp(
       home: Scaffold(body: BrowserHome(
         downloads: Builder(builder: (_) {
@@ -118,9 +119,13 @@ void main() {
           return const Text('下载任务样本');
         }),
         bookmarksFile: File.fromUri(directory.uri.resolve('bookmarks.json')),
-        onPlayRecordedDownload: (record, _) async {
+        onPlayRecordedDownload: (record, _, {showCastPicker}) async {
           expect(downloadsMounted, isTrue);
-          played = record;
+          if (showCastPicker == null) {
+            played = record;
+          } else {
+            cast = record;
+          }
           return true;
         },
       )),
@@ -136,6 +141,16 @@ void main() {
     await tester.enterText(field, 'NATURE 第二段');
     await tester.pumpAndSettle();
     expect(find.text(first.title), findsNothing);
+    final playButton = find.byTooltip('播放视频');
+    final castButton = find.byTooltip('投屏到电视');
+    expect(tester.getCenter(playButton).dx, lessThan(tester.getCenter(castButton).dx));
+    expect(tester.getCenter(playButton).dy, tester.getCenter(castButton).dy);
+    await tester.tap(castButton);
+    await tester.pumpAndSettle();
+    expect(cast, preview);
+    expect(played, isNull);
+    await tester.tap(find.byTooltip('播放记录'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text(preview.title));
     await tester.pumpAndSettle();
     expect(played, preview);

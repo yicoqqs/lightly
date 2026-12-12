@@ -307,13 +307,33 @@ class BrowserHome extends StatefulWidget {
     context.findAncestorStateOfType<_BrowserHomeState>()?._videoTab?.saveProgress();
   }
 
+  static void recordVideoPlayback(
+    BuildContext context,
+    String media,
+    String title, {
+    String? id,
+    String? downloadId,
+  }) {
+    if (!context.mounted) return;
+    context.findAncestorStateOfType<_BrowserHomeState>()?._recordVideoPlayback(
+      media,
+      title,
+      id: id,
+      downloadId: downloadId,
+    );
+  }
+
   final Widget? downloads;
   final ValueListenable<int>? downloadTaskCount;
   final File? bookmarksFile;
   final Future<File?> Function(bool export)? chooseBookmarkHtmlFile;
   final Future<void> Function(String url, String name, BrowserDownloadFlow flow)?
       onBrowserDownload;
-  final Future<bool> Function(VideoPlaybackRecord, BuildContext)? onPlayRecordedDownload;
+  final Future<bool> Function(
+    VideoPlaybackRecord,
+    BuildContext, {
+    Future<void> Function(CastStartDialog)? showCastPicker,
+  })? onPlayRecordedDownload;
   final Future<void> Function()? onWindowClose;
   final DownloadEngine? Function()? downloadEngine;
   final bool privateBrowser;
@@ -4146,16 +4166,32 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     },
   );
 
+  void _recordVideoPlayback(
+    String media,
+    String title, {
+    String? id,
+    String? downloadId,
+  }) {
+    if (!mounted || !_showsVideoPlaybackRecords) return;
+    try {
+      _videoPlaybackRecords.recordPlayback(media, title, id: id, downloadId: downloadId);
+    } on Exception catch (error) {
+      debugPrint('无法保存播放记录：$error');
+    }
+  }
+
   void _watchVideoPlayback(
     DesktopVideoTab video,
     String? playbackRecordId,
     String? playbackDownloadId,
   ) {
     _videoRecordPoll?.cancel();
-    if (!_showsVideoPlaybackRecords) return;
-    final path = File(video.media).isAbsolute ? video.media : null;
-    final id = playbackRecordId ?? (path != null ? videoPathKey(path) : null);
-    if (id == null) return;
+    if (!_showsVideoPlaybackRecords ||
+        (playbackRecordId == null &&
+            playbackDownloadId == null &&
+            !File(video.media).isAbsolute)) {
+      return;
+    }
     _videoRecordPoll = Timer.periodic(const Duration(milliseconds: 200), (timer) {
       if (!mounted || !identical(video, _videoTab)) {
         timer.cancel();
@@ -4174,17 +4210,12 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       if (!playing && !playingUnseekable && state?['ended'] != true) return;
 
       timer.cancel();
-      try {
-        _videoPlaybackRecords.record((
-          id: id,
-          title: video.title,
-          playedAt: DateTime.now(),
-          path: path,
-          downloadId: playbackDownloadId,
-        ));
-      } on Exception catch (error) {
-        debugPrint('无法保存播放记录：$error');
-      }
+      _recordVideoPlayback(
+        video.media,
+        video.title,
+        id: playbackRecordId,
+        downloadId: playbackDownloadId,
+      );
     });
   }
 
@@ -5241,25 +5272,34 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
   Future<String?> _castLocalVideo(
     DesktopVideoTab video,
-    CastDevice device,
-  ) async {
+    CastDevice device, {
+    bool openRemote = true,
+  }) async {
     if (_castBusy) return '正在处理另一项投屏操作，请稍后重试';
     final manager = CastManager.instance;
     final previous = manager.session;
     final previousOwner = _castOwner;
     _castBusy = true;
+    var resumeOnFailure = false;
     try {
       final playlist = await VideoPlaylist.load(video.media);
       if (!mounted || !identical(_videoTab, video)) return '视频已关闭';
       if (_videoPlaylist case final local?) playlist?.setMode(local.mode);
       final historyForFile = _historyForPlaylistFile;
+      final position = video.currentPosition;
+      final wasPlaying = video.isPlaying;
+      if (wasPlaying) {
+        video.setPaused(true);
+        resumeOnFailure = true;
+      }
       final session = await manager.start(
         device: device,
         media: video.media,
         page: '',
         title: video.title,
-        position: video.currentPosition,
+        position: position,
         playlist: playlist,
+        onPlaybackStarted: _recordVideoPlayback,
         resumePosition: (path) =>
             historyForFile?.call(path)?.resumePosition() ?? 0,
         savePosition: (path, position) =>
@@ -5275,7 +5315,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         }
         return '视频已关闭';
       }
-      final wasPlaying = video.isPlaying;
+      resumeOnFailure = false;
       if (!identical(_castingLocalVideo, video)) {
         _releaseLocalCast();
         video.saveProgress();
@@ -5299,20 +5339,25 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
           if (mounted) _clearCastRemote();
         }
       };
-      _openCastRemote(window: _detachedTabs[_playerTab]);
+      if (openRemote) _openCastRemote(window: _detachedTabs[_playerTab]);
       if (previousOwner != null) {
         await _publishWebCastState(previousOwner, {'casting': false});
       }
       return null;
-    } catch (_) {
+    } catch (error) {
       if (mounted && previous != null && manager.session == null) {
         _clearCastRemote();
         if (previousOwner != null) {
           await _publishWebCastState(previousOwner, {'casting': false});
         }
       }
-      return '投屏连接失败，请重试';
+      return error is CastTranscodeFailed
+          ? error.message.toString()
+          : '投屏连接失败，请重试';
     } finally {
+      if (resumeOnFailure && mounted && identical(_videoTab, video)) {
+        video.setPaused(false);
+      }
       _castBusy = false;
     }
   }
@@ -6791,41 +6836,149 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       );
       return;
     }
-    final record = await _showTabDialog<VideoPlaybackRecord>(
+    final selection = await _showTabDialog<VideoPlaybackSelection>(
       tabId: tabId,
       keepWebPageVisible: true,
       builder: (_) => VideoPlaybackRecordsDialog(history: _videoPlaybackRecords),
     );
     final playbackContext = _tabNavigators[tabId]?.currentContext;
-    if (record == null ||
+    if (selection == null ||
         !mounted ||
         playbackContext == null ||
         !playbackContext.mounted) {
       return;
     }
+    final (:record, :castDirectly) = selection;
     final path = record.path;
+    final playing = _videoTab;
+    final liveVideo = castDirectly &&
+            path != null &&
+            playing != null &&
+            File(playing.media).isAbsolute &&
+            videoPathKey(path) == videoPathKey(playing.media)
+        ? playing
+        : null;
     final playDownload = widget.onPlayRecordedDownload;
     try {
       if (playDownload != null &&
-          (record.downloadId != null || path == null || !await File(path).exists())) {
+          (castDirectly
+              ? liveVideo == null
+              : record.downloadId != null || path == null || !await File(path).exists())) {
         if (!_downloadsMounted && widget.downloads != null && mounted) {
           setState(() => _downloadsMounted = true);
           await WidgetsBinding.instance.endOfFrame;
         }
         if (!mounted || !playbackContext.mounted) return;
-        if (await playDownload(record, playbackContext)) return;
+        if (await playDownload(
+          record,
+          playbackContext,
+          showCastPicker: castDirectly
+              ? (picker) => _showRecordedCastPicker(tabId, picker)
+              : null,
+        )) {
+          return;
+        }
       }
     } on FileSystemException {
-      // The local player shows the missing-file message below.
+      // The local file flow handles unavailable paths.
     }
     if (!mounted || !playbackContext.mounted) return;
-    if (path != null) {
+    if (castDirectly && path != null) {
+      await _castRecordedFile(tabId, playbackContext, path, record.title, liveVideo);
+    } else if (path != null) {
       await _openLocalVideo(path, window: _detachedTabs[tabId]);
     } else {
       ScaffoldMessenger.of(playbackContext).showSnackBar(
         const SnackBar(content: Text('找不到该视频对应的下载任务')),
       );
     }
+  }
+
+  Future<void> _showRecordedCastPicker(int tabId, CastStartDialog picker) async {
+    final session = await _showTabDialog<CastSession>(
+      tabId: tabId,
+      keepWebPageVisible: true,
+      barrierDismissible: false,
+      builder: (_) => picker,
+    );
+    if (!mounted ||
+        session == null ||
+        !identical(session, CastManager.instance.session)) {
+      return;
+    }
+    if (!identical(session, _ownedCastSession)) {
+      final previousOwner = _castOwner;
+      _releaseLocalCast();
+      _castOwner = null;
+      _ownedCastSession = session;
+      _stopCastFromRemote = null;
+      if (previousOwner != null) {
+        unawaited(_publishWebCastState(previousOwner, {'casting': false}));
+      }
+    }
+    _openCastRemote(window: _detachedTabs[tabId]);
+  }
+
+  Future<void> _castRecordedFile(
+    int tabId,
+    BuildContext playbackContext,
+    String path,
+    String title,
+    DesktopVideoTab? liveVideo,
+  ) async {
+    final file = File(path);
+    final exists = await file.exists().onError<FileSystemException>((_, _) => false);
+    if (!mounted || !playbackContext.mounted) return;
+    if (!exists) {
+      ScaffoldMessenger.of(playbackContext).showSnackBar(
+        const SnackBar(content: Text('找不到该视频文件')),
+      );
+      return;
+    }
+    final manager = CastManager.instance;
+    await _showRecordedCastPicker(
+      tabId,
+      CastStartDialog(
+        onDevice: (dialogContext, device) async {
+          if (liveVideo != null && identical(_videoTab, liveVideo)) {
+            final error = await _castLocalVideo(liveVideo, device, openRemote: false);
+            if (error != null) return error;
+            if (dialogContext.mounted) Navigator.pop(dialogContext, manager.session);
+            return null;
+          }
+          if (_castBusy) return '正在处理另一项投屏操作，请稍后重试';
+          _castBusy = true;
+          final previousOwner = _castOwner;
+          try {
+            if (!await file.exists()) return '找不到该视频文件';
+            final playlist = await VideoPlaylist.load(path);
+            if (!dialogContext.mounted) return null;
+            final started = await manager.start(
+              device: device,
+              media: path,
+              page: '',
+              title: title,
+              playlist: playlist,
+              onPlaybackStarted: _recordVideoPlayback,
+            );
+            if (dialogContext.mounted) {
+              Navigator.pop(dialogContext, started);
+            } else {
+              await manager.stop(expected: started);
+            }
+            return null;
+          } finally {
+            _castBusy = false;
+            if (mounted && _ownedCastSession != null && manager.session == null) {
+              _clearCastRemote();
+              if (previousOwner != null) {
+                unawaited(_publishWebCastState(previousOwner, {'casting': false}));
+              }
+            }
+          }
+        },
+      ),
+    );
   }
 
   Widget _withQuickTransfer(Widget content, {_DetachedBrowserWindow? window}) =>

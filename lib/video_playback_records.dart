@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'bookmark_store.dart';
 import 'browser_list_search.dart';
 import 'native_dialog.dart';
+import 'video_playlist.dart';
 
 typedef VideoPlaybackRecord = ({
   String id,
@@ -13,6 +14,11 @@ typedef VideoPlaybackRecord = ({
   DateTime playedAt,
   String? path,
   String? downloadId,
+});
+
+typedef VideoPlaybackSelection = ({
+  VideoPlaybackRecord record,
+  bool castDirectly,
 });
 
 String? _absolutePath(Object? value) =>
@@ -27,6 +33,28 @@ class VideoPlaybackRecords extends ChangeNotifier {
   List<VideoPlaybackRecord> get records => _records;
 
   void refresh() => _publish(_read());
+
+  void recordPlayback(
+    String media,
+    String title, {
+    String? id,
+    String? downloadId,
+  }) {
+    final path = _absolutePath(media);
+    final recordId = id ?? (path != null
+        ? videoPathKey(path)
+        : downloadId != null
+        ? 'task:$downloadId'
+        : null);
+    if (recordId == null) return;
+    record((
+      id: recordId,
+      title: title,
+      playedAt: DateTime.now(),
+      path: path,
+      downloadId: downloadId,
+    ));
+  }
 
   void record(VideoPlaybackRecord record) => _update((records) {
     records.removeWhere((entry) => entry.id == record.id);
@@ -190,7 +218,9 @@ class _VideoPlaybackRecordsDialogState extends State<VideoPlaybackRecordsDialog>
                 onChanged: (query) =>
                     setState(() => _terms = browserSearchTerms(query)),
                 onOpenFirst: () {
-                  if (matches.isNotEmpty) Navigator.pop(context, matches.first);
+                  if (matches.isNotEmpty) {
+                    Navigator.pop(context, (record: matches.first, castDirectly: false));
+                  }
                 },
                 onEmptyEscape: () => Navigator.pop(context),
               ),
@@ -204,10 +234,33 @@ class _VideoPlaybackRecordsDialogState extends State<VideoPlaybackRecordsDialog>
                         itemCount: matches.length,
                         itemBuilder: (context, index) {
                           final record = matches[index];
+                          void play() =>
+                              Navigator.pop(context, (record: record, castDirectly: false));
                           return ListTile(
-                            onTap: () => Navigator.pop(context, record),
+                            onTap: play,
                             contentPadding: EdgeInsets.zero,
-                            leading: const Icon(Icons.play_circle_outline),
+                            leading: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                IconButton(
+                                  tooltip: '播放视频',
+                                  visualDensity: VisualDensity.compact,
+                                  onPressed: play,
+                                  icon: const Icon(Icons.play_circle_outline),
+                                ),
+                                IconButton(
+                                  tooltip: '投屏到电视',
+                                  visualDensity: VisualDensity.compact,
+                                  onPressed: record.path == null && record.downloadId == null
+                                      ? null
+                                      : () => Navigator.pop(
+                                          context,
+                                          (record: record, castDirectly: true),
+                                        ),
+                                  icon: const Icon(Icons.cast),
+                                ),
+                              ],
+                            ),
                             title: Text(
                               record.title,
                               maxLines: 2,

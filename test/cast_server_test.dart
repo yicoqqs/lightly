@@ -39,11 +39,12 @@ void main() {
     final response = await request.close();
     expect(response.statusCode, 206);
     expect(response.headers.value(HttpHeaders.contentRangeHeader), 'bytes 10-19/1000');
+    expect(response.headers.value('contentFeatures.dlna.org'), contains('DLNA.ORG_OP=01'));
     final body = await response.fold<List<int>>([], (acc, chunk) => acc..addAll(chunk));
     expect(body, bytes.sublist(10, 20));
   });
 
-  test('source-resolution transcode keeps a 4K picture at double speed', () async {
+  test('4K double-speed transcode serves a live stream without TV seeking', () async {
     final directory = await Directory.systemTemp.createTemp('cast-4k-');
     addTearDown(() => directory.delete(recursive: true));
     final source = File.fromUri(directory.uri.resolve('source.mp4'));
@@ -57,10 +58,11 @@ void main() {
       page: '',
       title: '4K',
       host: '127.0.0.1',
-      transcode: (
+      transcode: const CastTranscode(
         start: Duration.zero,
         rate: 2.0,
         resolution: CastTranscodeResolution.source,
+        sourceDuration: Duration(seconds: 2),
       ),
     );
     addTearDown(server.close);
@@ -69,6 +71,8 @@ void main() {
     final request = await client.getUrl(Uri.parse(server.playUrl));
     final response = await request.close();
     expect(response.statusCode, HttpStatus.ok);
+    expect(response.headers.value('contentFeatures.dlna.org'), contains('DLNA.ORG_OP=00'));
+    expect(response.headers.value('X-AvailableSeekRange'), isNull);
     final output = File.fromUri(directory.uri.resolve('received.ts'));
     await response.pipe(output.openWrite());
     final probe = await Process.run('ffprobe', [
@@ -87,6 +91,14 @@ void main() {
       double.parse((metadata['format'] as Map)['duration'] as String),
       closeTo(1, 0.15),
     );
+
+    final range = await client.headUrl(Uri.parse(server.playUrl));
+    range.headers.set('TimeSeekRange.dlna.org', 'npt=0.5-0.9');
+    final head = await range.close();
+    expect(head.statusCode, HttpStatus.ok);
+    expect(head.headers.value('TimeSeekRange.dlna.org'), isNull);
+    await head.drain<void>();
+    expect(server.remoteSeek, isNull);
   }, skip: Platform.environment['LIGHTLY_TEST_TRANSCODE'] != '1'
       ? 'Requires FFmpeg and FFprobe on PATH'
       : false);

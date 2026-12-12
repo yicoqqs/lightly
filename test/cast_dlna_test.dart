@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:clear_download/cast_server.dart' show CastTranscodeResolution;
 import 'package:clear_download/dlna_cast.dart';
+import 'package:clear_download/video_playback_records.dart';
 import 'package:clear_download/video_playlist.dart';
 
 void main() {
@@ -242,6 +243,199 @@ void main() {
     expect(escapeXml('a&b<c>"d"'), 'a&amp;b&lt;c&gt;&quot;d&quot;');
   });
 
+  test('confirms the player position before starting a local cast session', () async {
+    final tv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => tv.close(force: true));
+    final directory = await Directory.systemTemp.createTemp('cast-from-player-');
+    addTearDown(() => directory.delete(recursive: true));
+    final video = await File.fromUri(directory.uri.resolve('video.mp4'))
+        .writeAsBytes([1, 2, 3]);
+    var address = '';
+    var target = '';
+    var seekRequests = 0;
+    var positionQueries = 0;
+    tv.listen((request) async {
+      final action = request.headers.value('SOAPACTION')!.split('#').last
+          .replaceAll('"', '');
+      final body = await utf8.decoder.bind(request).join();
+      if (action == 'SetAVTransportURI') {
+        address = RegExp(r'<CurrentURI>([^<]+)').firstMatch(body)![1]!;
+      }
+      if (action == 'Seek') {
+        target = RegExp(r'<Target>([^<]+)').firstMatch(body)![1]!;
+        seekRequests++;
+      }
+      if (action == 'GetPositionInfo') positionQueries++;
+      // The renderer ignores an early seek while loading the original file.
+      final clock = seekRequests >= 2 ? target : '00:00:00';
+      request.response.write(
+        '<response><RelTime>$clock</RelTime><TrackDuration>00:30:00</TrackDuration>'
+        '<TrackURI>$address</TrackURI></response>',
+      );
+      await request.response.close();
+    });
+    final manager = CastManager.instance;
+    addTearDown(manager.stop);
+    const start = Duration(minutes: 10, seconds: 32);
+    final session = await manager.start(
+      device: parseDeviceDescription(
+        description,
+        'http://127.0.0.1:${tv.port}/description.xml',
+      )!,
+      media: video.path,
+      title: 'Local video',
+      page: '',
+      position: start,
+    );
+    expect(target, '00:10:32');
+    expect(seekRequests, 2);
+    expect(positionQueries, greaterThan(seekRequests));
+    expect(session.mediaUrl, endsWith('.mp4'));
+    expect(await session.position(), start);
+  });
+
+  test('casts the default DTS track as AAC and keeps the original picture', () async {
+    final directory = await Directory.systemTemp.createTemp('cast-dts-');
+    addTearDown(() => directory.delete(recursive: true));
+    final source = File.fromUri(directory.uri.resolve('multi-track.mkv'));
+    final sample = await Process.run('ffmpeg', [
+      '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24',
+      '-f', 'lavfi', '-i', 'sine=frequency=440',
+      '-f', 'lavfi', '-i', 'sine=frequency=880',
+      '-map', '0:v:0', '-map', '1:a:0', '-map', '2:a:0', '-t', '2',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '12', '-sc_threshold', '0',
+      '-c:a:0', 'aac', '-metadata:s:a:0', 'language=eng', '-disposition:a:0', '0',
+      '-c:a:1', 'dca', '-strict', '-2', '-metadata:s:a:1', 'language=jpn',
+      '-disposition:a:1', 'default', source.path,
+    ]);
+    expect(sample.exitCode, 0, reason: '${sample.stderr}');
+
+    final tv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => tv.close(force: true));
+    final client = HttpClient();
+    addTearDown(() => client.close(force: true));
+    final received = File.fromUri(directory.uri.resolve('received.ts'));
+    var address = '';
+    var clock = '00:00:00';
+    var downloadAddress = '';
+    String? currentSpeed;
+    final speeds = <String>[];
+    Future<void>? download;
+    Future<void> downloadCast() async {
+      final response = await (await client.getUrl(Uri.parse(address))).close();
+      expect(response.headers.contentType?.mimeType,
+          address.endsWith('.mp4') ? 'video/mp4' : 'video/mpeg');
+      await response.pipe(received.openWrite());
+    }
+    tv.listen((request) async {
+      final action = request.headers.value('SOAPACTION')!.split('#').last
+          .replaceAll('"', '');
+      final body = await utf8.decoder.bind(request).join();
+      if (action == 'SetAVTransportURI') {
+        address = RegExp(r'<CurrentURI>([^<]+)').firstMatch(body)![1]!;
+        clock = '00:00:00';
+      }
+      if (action == 'Play') {
+        final speed = RegExp(r'<Speed>([^<]+)').firstMatch(body)![1]!;
+        speeds.add(speed);
+        currentSpeed = speed == '2' ? null : speed;
+        if (downloadAddress != address) {
+          downloadAddress = address;
+          download = downloadCast();
+        }
+      }
+      request.response.write(
+        '<response><CurrentTransportState>PLAYING</CurrentTransportState>'
+        '${currentSpeed == null ? '' : '<CurrentSpeed>$currentSpeed</CurrentSpeed>'}'
+        '<RelTime>$clock</RelTime><TrackDuration>00:00:00</TrackDuration>'
+        '</response>',
+      );
+      await request.response.close();
+    });
+    final manager = CastManager.instance;
+    addTearDown(manager.stop);
+    final session = await manager.start(
+      device: parseDeviceDescription(
+        description,
+        'http://127.0.0.1:${tv.port}/description.xml',
+      )!,
+      media: source.path,
+      title: 'Multi-track MKV',
+      page: '',
+    );
+    expect(session.playbackSpeed, CastPlaybackSpeed.normal);
+    expect(session.transcodesAudioOnly, isTrue);
+    expect(session.transcodesVideo, isFalse);
+    expect(session.mediaUrl, endsWith('/video.ts'));
+    await download!;
+    final probe = await Process.run('ffprobe', [
+      '-v', 'error', '-select_streams', 'a',
+      '-show_entries', 'stream=codec_name,channels:stream_tags=language',
+      '-of', 'json', received.path,
+    ]);
+    expect(probe.exitCode, 0, reason: '${probe.stderr}');
+    final audio = (jsonDecode(probe.stdout as String)['streams'] as List).single;
+    expect(audio['codec_name'], 'aac');
+    expect(audio['channels'], 2);
+    expect(audio['tags']['language'], 'jpn');
+
+    Future<List<String>> frameHashes(File video) async {
+      final result = await Process.run('ffmpeg', [
+        '-v', 'error', '-i', video.path, '-map', '0:v:0',
+        '-f', 'framemd5', 'pipe:1',
+      ]);
+      expect(result.exitCode, 0, reason: '${result.stderr}');
+      return const LineSplitter().convert(result.stdout as String)
+          .where((line) => !line.startsWith('#') && line.isNotEmpty)
+          .map((line) => line.split(',').last.trim())
+          .toList();
+    }
+    final originalFrames = await frameHashes(source);
+    expect(originalFrames, hasLength(48));
+    expect(await frameHashes(received), originalFrames);
+    expect((await session.positionInfo()).duration!.inMilliseconds, closeTo(2000, 100));
+
+    final original = session.mediaUrl;
+    await session.setPlaybackSpeed(CastPlaybackSpeed.faster);
+    expect(speeds.last, '5/4');
+    expect(session.mediaUrl, original);
+    expect(session.transcodesAudioOnly, isTrue);
+    await session.resume();
+    expect(speeds.last, '5/4');
+
+    await session.setPlaybackSpeed(CastPlaybackSpeed.doubleSpeed);
+    await download!;
+    expect(session.transcodesVideo, isTrue);
+    expect(session.mediaUrl, endsWith('/video.ts'));
+    expect(speeds.sublist(speeds.length - 2), ['2', '1']);
+    clock = '00:00:00.650';
+    expect((await session.position())!.inMilliseconds, 1300);
+    await session.setPlaybackSpeed(CastPlaybackSpeed.normal);
+    await download!;
+    expect(session.transcodesAudioOnly, isTrue);
+    expect(session.transcodesVideo, isFalse);
+    expect((await session.position())!.inMilliseconds, closeTo(1000, 50));
+    expect(await frameHashes(received), originalFrames.skip(24).toList());
+    final resumedAudio = await Process.run('ffprobe', [
+      '-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=codec_name',
+      '-of', 'json', received.path,
+    ]);
+    expect(resumedAudio.exitCode, 0, reason: '${resumedAudio.stderr}');
+    final resumedStreams = jsonDecode(resumedAudio.stdout as String)['streams'] as List;
+    expect(resumedStreams.single['codec_name'], 'aac');
+
+    final remoteSeek = await client.getUrl(Uri.parse(session.mediaUrl));
+    remoteSeek.headers.set('TimeSeekRange.dlna.org', 'npt=0.600-');
+    final section = await remoteSeek.close();
+    expect(section.statusCode, HttpStatus.partialContent);
+    expect(section.headers.value('TimeSeekRange.dlna.org'), startsWith('npt=0.500000-'));
+    await section.drain<void>();
+    clock = '00:00:00.600';
+    expect((await session.position())!.inMilliseconds, closeTo(1600, 50));
+  }, skip: Platform.environment['LIGHTLY_TEST_TRANSCODE'] != '1'
+      ? 'Requires FFmpeg and FFprobe on PATH'
+      : false);
+
   test('adjusts local cast speed without reloading or losing pause', () async {
     final tv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => tv.close(force: true));
@@ -251,7 +445,9 @@ void main() {
         .writeAsBytes([1, 2, 3]);
     var transport = 'STOPPED';
     var currentSpeed = '1';
+    var clock = '00:00:00';
     var mediaLoads = 0;
+    var ignoreFastSeek = false;
     final requestedSpeeds = <String>[];
     final seekTargets = <String>[];
     tv.listen((request) async {
@@ -268,11 +464,14 @@ void main() {
       if (action == 'SetAVTransportURI') mediaLoads++;
       if (action == 'Pause') transport = 'PAUSED_PLAYBACK';
       if (action == 'Seek') {
-        seekTargets.add(RegExp(r'<Target>([^<]+)').firstMatch(body)![1]!);
+        final target = RegExp(r'<Target>([^<]+)').firstMatch(body)![1]!;
+        seekTargets.add(target);
+        if (!ignoreFastSeek || currentSpeed == '1') clock = target;
       }
       response.write(
         '<response><CurrentTransportState>$transport</CurrentTransportState>'
-        '<CurrentSpeed>$currentSpeed</CurrentSpeed></response>',
+        '<CurrentSpeed>$currentSpeed</CurrentSpeed><RelTime>$clock</RelTime>'
+        '<TrackDuration>00:01:00</TrackDuration></response>',
       );
       await response.close();
     });
@@ -296,22 +495,30 @@ void main() {
     expect(await session.transportState(), 'PAUSED_PLAYBACK');
     await session.resume();
     expect(requestedSpeeds.last, '3/2');
-    await session.seek(const Duration(seconds: 22));
-    expect(seekTargets, ['00:00:22']);
+    expect(await session.seek(const Duration(seconds: 22)), const Duration(seconds: 22));
+    ignoreFastSeek = true;
+    await session.pause();
+    expect(await session.seek(const Duration(seconds: 23)), const Duration(seconds: 23));
+    expect(seekTargets, ['00:00:22', '00:00:23', '00:00:23']);
+    expect(await session.position(), const Duration(seconds: 23));
+    expect(await session.transportState(), 'PAUSED_PLAYBACK');
+    expect(currentSpeed, '1.5');
     await session.setPlaybackSpeed(CastPlaybackSpeed.normal);
     expect(session.playbackSpeed, CastPlaybackSpeed.normal);
-    expect(requestedSpeeds, ['1', '3/2', '3/2', '1']);
+    expect(requestedSpeeds, ['1', '3/2', '3/2', '1', '3/2', '1']);
     expect(mediaLoads, 1);
   });
 
-  test('streams a software speed, maps progress and restores the original', () async {
+  test('rechecks native speed from a transcoded stream and preserves position', () async {
     final directory = await Directory.systemTemp.createTemp('cast-transcode-');
     addTearDown(() => directory.delete(recursive: true));
-    final video = File.fromUri(directory.uri.resolve('video.mp4'));
+    final video = File.fromUri(directory.uri.resolve('video.mkv'));
     final sample = await Process.run('ffmpeg', [
       '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=1440x800:rate=60',
       '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '12',
-      '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac', video.path,
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '60', '-sc_threshold', '0',
+      '-c:a', 'ac3',
+      video.path,
     ]);
     expect(sample.exitCode, 0, reason: '${sample.stderr}');
     final tv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -319,25 +526,39 @@ void main() {
     var state = 'STOPPED';
     var clock = '00:00:04';
     var streaming = false;
+    var indexed = false;
     var rejectNextStream = false;
+    var rejectSeek = true;
+    var applySeek = false;
+    var reportedDuration = '00:00:12';
     var waitingToPause = true;
     var pauseRetries = 0;
     var address = '';
+    var currentSpeed = '1';
+    String? supportedSpeed;
+    String? trackOverride;
     final playSpeeds = <String>[];
-    final originalSeeks = <String>[];
+    final speedRequests = <(String, String)>[];
+    final addresses = <String>[];
+    final seeks = <String>[];
     final client = HttpClient();
     addTearDown(() => client.close(force: true));
     final streams = <String, Future<File>>{};
     Future<File> downloadStream(String url) async {
-      final response = await (await client.getUrl(Uri.parse(url))).close();
+      final uri = Uri.parse(url);
+      final mp4 = url.endsWith('.mp4');
+      final response = await (await client.getUrl(uri)).close();
       expect(response.statusCode, HttpStatus.ok);
-      expect(response.headers.contentType?.mimeType, 'video/mpeg');
+      expect(response.headers.contentType?.mimeType, mp4 ? 'video/mp4' : 'video/mpeg');
       final received = File.fromUri(
-        directory.uri.resolve('received-${Uri.parse(url).port}.ts'),
+        directory.uri.resolve('received-${uri.port}.${mp4 ? 'mp4' : 'ts'}'),
       );
       await response.pipe(received.openWrite());
       return received;
     }
+    Future<File> captureStream(String url) =>
+        streams.putIfAbsent(url, () => downloadStream(url));
+
     tv.listen((request) async {
       expect(request.headers.value(HttpHeaders.connectionHeader), 'close');
       final action = request.headers.value('SOAPACTION')!.split('#').last
@@ -347,14 +568,22 @@ void main() {
       switch (action) {
         case 'SetAVTransportURI':
           address = RegExp(r'<CurrentURI>([^<]+)').firstMatch(body)![1]!;
+          addresses.add(address);
           streaming = address.endsWith('.ts');
+          indexed = address.endsWith('.mp4');
           if (streaming) {
-            expect(body, contains('http-get:*:video/mpeg:*'));
-            clock = '00:00:00';
+            expect(body, contains('http-get:*:video/mpeg:DLNA.ORG_OP='));
+            expect(body, contains('duration='));
           }
+          if (indexed) {
+            expect(body, contains('http-get:*:video/mp4:DLNA.ORG_OP=01'));
+            expect(body, contains('duration='));
+          }
+          if (playSpeeds.isNotEmpty) clock = '00:00:00';
         case 'Play':
           final speed = RegExp(r'<Speed>([^<]+)').firstMatch(body)![1]!;
           playSpeeds.add(speed);
+          speedRequests.add((address, speed));
           if (speed == '3/2') {
             response.statusCode = HttpStatus.internalServerError;
             // Some renderers reject non-1× Play with no UPnP error code.
@@ -362,18 +591,25 @@ void main() {
             await response.close();
             return;
           }
-          if (streaming && rejectNextStream) {
+          if ((streaming || indexed) && rejectNextStream) {
             rejectNextStream = false;
             response.statusCode = HttpStatus.internalServerError;
             await response.close();
             return;
           }
           if (streaming) {
-            streams.putIfAbsent(address, () => downloadStream(address));
+            unawaited(captureStream(address));
+          } else if (indexed) {
+            final open = await client.getUrl(Uri.parse(address));
+            open.headers.set(HttpHeaders.rangeHeader, 'bytes=0-65535');
+            final header = await open.close();
+            expect(header.statusCode, HttpStatus.partialContent);
+            await header.drain<void>();
           }
+          if (speed == '1' || speed == supportedSpeed) currentSpeed = speed;
           state = 'PLAYING';
         case 'Pause':
-          if (streaming && waitingToPause) {
+          if ((streaming || indexed) && waitingToPause) {
             waitingToPause = false;
             pauseRetries++;
             response.write(
@@ -385,13 +621,21 @@ void main() {
           }
           state = 'PAUSED_PLAYBACK';
         case 'Seek':
-          clock = RegExp(r'<Target>([^<]+)').firstMatch(body)![1]!;
-          originalSeeks.add(clock);
+          seeks.add(RegExp(r'<Target>([^<]+)').firstMatch(body)![1]!);
+          if (rejectSeek) {
+            response.statusCode = HttpStatus.internalServerError;
+            response.write('<UPnPError><errorCode>710</errorCode></UPnPError>');
+            await response.close();
+            return;
+          }
+          // Some renderers acknowledge Seek but leave their clock unchanged.
+          if (applySeek) clock = seeks.last;
       }
       response.write(
         '<response><CurrentTransportState>$state</CurrentTransportState>'
-        '<CurrentSpeed>1</CurrentSpeed><RelTime>$clock</RelTime>'
-        '<TrackDuration>${streaming ? '00:00:00' : '00:00:12'}</TrackDuration>'
+        '<CurrentSpeed>$currentSpeed</CurrentSpeed><RelTime>$clock</RelTime>'
+        '<TrackURI>${trackOverride ?? address}</TrackURI>'
+        '<TrackDuration>${streaming || indexed ? '00:00:00' : reportedDuration}</TrackDuration>'
         '</response>',
       );
       await response.close();
@@ -408,13 +652,15 @@ void main() {
       page: '',
     );
     await session.pause();
+    expect(session.transcodeResolution, CastTranscodeResolution.source);
+    await session.setTranscodeResolution(CastTranscodeResolution.compatible);
     await session.setPlaybackSpeed(CastPlaybackSpeed.fast);
     expect(session.usesSoftwareSpeed, isTrue);
     expect(await session.transportState(), 'PAUSED_PLAYBACK');
     expect(playSpeeds, ['1', '3/2', '1']);
     expect(pauseRetries, 1);
     final firstStream = session.mediaUrl;
-    final received = await streams[firstStream]!;
+    final received = await captureStream(firstStream);
     final probe = await Process.run('ffprobe', [
       '-v', 'error', '-show_entries',
       'format=duration:stream=index,codec_name,profile,level,width,height,'
@@ -458,7 +704,12 @@ void main() {
     expect(await session.positionInfo(), (
       position: const Duration(seconds: 7),
       duration: const Duration(seconds: 12),
+      televisionPosition: const Duration(seconds: 2),
+      televisionDuration: const Duration(microseconds: 5333333),
+      estimated: false,
     ));
+    rejectSeek = false;
+    applySeek = true;
     rejectNextStream = true;
     await expectLater(
       session.setTranscodeResolution(CastTranscodeResolution.source),
@@ -479,7 +730,7 @@ void main() {
     expect(session.playbackSpeed, CastPlaybackSpeed.fast);
     expect(await session.position(), const Duration(seconds: 7));
     expect(await session.transportState(), 'PAUSED_PLAYBACK');
-    final sourceResolutionStream = await streams[session.mediaUrl]!;
+    final sourceResolutionStream = await captureStream(session.mediaUrl);
     final dimensions = await Process.run('ffprobe', [
       '-v', 'error', '-select_streams', 'v:0',
       '-show_entries', 'stream=width,height', '-of', 'json',
@@ -490,23 +741,198 @@ void main() {
     expect(sourcePicture, containsPair('width', 1440));
     expect(sourcePicture, containsPair('height', 800));
     await session.resume();
+    rejectSeek = false;
+    applySeek = true;
     await session.setPlaybackSpeed(CastPlaybackSpeed.doubleSpeed);
     expect(session.mediaUrl, isNot(firstStream));
     expect(await session.position(), const Duration(seconds: 7));
     expect(playSpeeds.last, '1');
-    expect(playSpeeds, isNot(contains('2')));
-    await session.seek(const Duration(seconds: 5));
-    expect(await session.position(), const Duration(seconds: 5));
-    expect(originalSeeks, isEmpty);
-    clock = '00:00:01';
+    expect(speedRequests.where((request) => request.$2 == '2').single.$1, endsWith('.mkv'));
+    final beforeSeek = session.mediaUrl;
+    expect(
+      await session.seek(const Duration(seconds: 5)),
+      const Duration(seconds: 5),
+    );
+    expect(session.mediaUrl, isNot(beforeSeek));
+    final afterSeek = await captureStream(session.mediaUrl);
+    final remaining = await Process.run('ffprobe', [
+      '-v', 'error', '-show_entries', 'format=duration',
+      '-of', 'default=noprint_wrappers=1:nokey=1', afterSeek.path,
+    ]);
+    expect(remaining.exitCode, 0, reason: '${remaining.stderr}');
+    expect(double.parse((remaining.stdout as String).trim()), closeTo(3.5, 0.3));
+    final noClock = await session.positionInfo();
+    expect(noClock.estimated, isTrue);
+    await Future<void>.delayed(const Duration(milliseconds: 1150));
+    final advancing = await session.positionInfo();
+    expect(advancing.estimated, isTrue);
+    expect(advancing.televisionPosition!, greaterThan(noClock.televisionPosition!));
+    expect(advancing.position, const Duration(seconds: 5) + advancing.televisionPosition! * 2);
+    await session.pause();
+    final frozen = await session.position();
+    await Future<void>.delayed(const Duration(milliseconds: 1100));
+    expect(await session.position(), frozen);
+    await session.resume();
+    clock = '00:00:01.250';
+    const switchPosition = Duration(milliseconds: 7500);
+    final doubled = await session.positionInfo();
+    expect(doubled.position, switchPosition);
+    expect(doubled.televisionPosition, const Duration(milliseconds: 1250));
+    expect(doubled.estimated, isFalse);
+    trackOverride = firstStream;
+    clock = '00:00:09';
+    final stale = await session.positionInfo();
+    expect(stale.position, switchPosition);
+    expect(stale.televisionPosition, isNull);
+    trackOverride = null;
+    clock = '00:00:01.250';
+    await session.pause();
+    rejectSeek = false;
+    applySeek = true;
     await session.setPlaybackSpeed(CastPlaybackSpeed.normal);
+    expect(session.playbackSpeed, CastPlaybackSpeed.normal);
     expect(session.usesSoftwareSpeed, isFalse);
+    expect(session.transcodesVideo, isFalse);
     expect(session.transcodeResolution, CastTranscodeResolution.source);
-    expect(originalSeeks, ['00:00:07']);
+    final normal = await session.positionInfo();
+    expect(normal.position, const Duration(seconds: 7));
+    expect(normal.televisionPosition, normal.position);
+    expect(await session.transportState(), 'PAUSED_PLAYBACK');
+    expect(addresses.first, endsWith('.mkv'));
+    expect(addresses.last, endsWith('.mkv'));
+    expect(seeks, ['00:00:07', '00:00:07']);
+
+    clock = '00:00:06';
+    await session.setPlaybackSpeed(CastPlaybackSpeed.doubleSpeed);
+    clock = '00:00:00.250';
+    supportedSpeed = '5/4';
     await session.setPlaybackSpeed(CastPlaybackSpeed.faster);
-    expect(playSpeeds, contains('5/4'));
-    expect(session.usesSoftwareSpeed, isTrue);
-    expect(await session.position(), const Duration(seconds: 7));
+    expect(playSpeeds.last, '5/4');
+    expect(session.mediaUrl, endsWith('.mkv'));
+    expect(session.transcodesVideo, isFalse);
+    expect(await session.position(), const Duration(seconds: 6));
+    expect(await session.transportState(), 'PAUSED_PLAYBACK');
+
+    await session.setPlaybackSpeed(CastPlaybackSpeed.doubleSpeed);
+    clock = '00:00:00.250';
+    applySeek = false;
+    rejectSeek = true;
+    await session.setPlaybackSpeed(CastPlaybackSpeed.normal);
+    expect(addresses[addresses.length - 2], endsWith('.mkv'));
+    expect(session.mediaUrl, endsWith('/video.ts'));
+    expect(session.transcodesVideo, isFalse);
+    expect(session.transcodesAudioOnly, isFalse);
+    expect((await session.position())!.inMilliseconds, closeTo(6000, 30));
+    expect(await session.transportState(), 'PAUSED_PLAYBACK');
+
+    reportedDuration = '00:00:00';
+    for (final rejects in [true, false]) {
+      rejectSeek = rejects;
+      final local = await manager.start(
+        device: session.device,
+        media: video.path,
+        title: 'Local video',
+        page: '',
+      );
+      clock = '00:00:02';
+      final before = await local.positionInfo();
+      expect(before.duration!.inMilliseconds, closeTo(12000, 300));
+      await local.pause();
+      const target = Duration(milliseconds: 6500);
+      await local.seek(target);
+      expect(seeks.last, '00:00:06');
+      expect(local.usesSoftwareSpeed, isTrue);
+      expect(local.playbackSpeed, CastPlaybackSpeed.normal);
+      expect(local.transcodesVideo, isFalse);
+      expect(local.transcodesAudioOnly, isFalse);
+      expect((await local.position())!.inMilliseconds, closeTo(6000, 30));
+      expect(await local.transportState(), 'PAUSED_PLAYBACK');
+    }
+    expect(seeks, ['00:00:07', '00:00:07', ...List.filled(4, '00:00:06')]);
+    final remux = await captureStream(manager.session!.mediaUrl);
+    final remuxProbe = await Process.run('ffprobe', [
+      '-v', 'error', '-show_entries', 'stream=codec_name,width,r_frame_rate',
+      '-of', 'json', remux.path,
+    ]);
+    expect(remuxProbe.exitCode, 0, reason: '${remuxProbe.stderr}');
+    final remuxStreams = (jsonDecode(remuxProbe.stdout as String)['streams'] as List).cast<Map>();
+    final remuxPicture = remuxStreams.singleWhere((stream) => stream['codec_name'] == 'h264');
+    expect(remuxPicture['width'], 1440);
+    expect(remuxPicture['r_frame_rate'], '60/1');
+    expect(remuxStreams.any((stream) => stream['codec_name'] == 'ac3'), isTrue);
+
+    final remuxSession = manager.session!;
+    final beforeRemuxSeek = remuxSession.mediaUrl;
+    await remuxSession.setPlaybackSpeed(CastPlaybackSpeed.faster);
+    final seekCount = seeks.length;
+    final scrubbed = await remuxSession.seek(const Duration(milliseconds: 8500));
+    expect(seeks, hasLength(seekCount));
+    expect(scrubbed!.inMilliseconds, closeTo(8000, 30));
+    expect(remuxSession.mediaUrl, isNot(beforeRemuxSeek));
+    expect(remuxSession.transcodesVideo, isFalse);
+    expect(playSpeeds.last, '5/4');
+    expect(await remuxSession.position(), scrubbed);
+    expect(await remuxSession.transportState(), 'PAUSED_PLAYBACK');
+
+    final startedFromPlayer = await manager.start(
+      device: remuxSession.device,
+      media: video.path,
+      title: 'Local video',
+      page: '',
+      position: const Duration(milliseconds: 6500),
+    );
+    expect(seeks.last, '00:00:06');
+    expect(addresses[addresses.length - 2], endsWith('.mkv'));
+    final indexedUrl = startedFromPlayer.mediaUrl;
+    expect(indexedUrl, endsWith('/video.mp4'));
+    expect(startedFromPlayer.transcodesVideo, isFalse);
+    expect((await startedFromPlayer.position())!.inMilliseconds, closeTo(6000, 30));
+    final indexedFile = await captureStream(indexedUrl);
+    final rangeRequest = await client.getUrl(Uri.parse(indexedUrl));
+    rangeRequest.headers.set(HttpHeaders.rangeHeader, 'bytes=100-199');
+    final range = await rangeRequest.close();
+    expect(range.statusCode, HttpStatus.partialContent);
+    expect(range.headers.value(HttpHeaders.contentRangeHeader), 'bytes 100-199/${await indexedFile.length()}');
+    expect(await range.expand((chunk) => chunk).toList(), (await indexedFile.readAsBytes()).sublist(100, 200));
+    final mp4Probe = await Process.run('ffprobe', [
+      '-v', 'error', '-select_streams', 'v:0',
+      '-show_entries', 'stream=codec_name,width,r_frame_rate:format=duration',
+      '-of', 'json', indexedFile.path,
+    ]);
+    expect(mp4Probe.exitCode, 0, reason: '${mp4Probe.stderr}');
+    final mp4 = jsonDecode(mp4Probe.stdout as String) as Map;
+    expect((mp4['streams'] as List).single, {
+      'codec_name': 'h264', 'width': 1440, 'r_frame_rate': '60/1',
+    });
+    expect(double.parse(mp4['format']['duration'] as String), closeTo(6, 0.2));
+    clock = '00:00:03';
+    expect((await startedFromPlayer.position())!.inMilliseconds, closeTo(9000, 30));
+    clock = '00:00:01';
+    expect((await startedFromPlayer.position())!.inMilliseconds, closeTo(7000, 30));
+    applySeek = true;
+    final relativeSeek = await startedFromPlayer.seek(const Duration(seconds: 10));
+    expect(relativeSeek!.inMilliseconds, closeTo(10000, 30));
+    expect(seeks.last, '00:00:04');
+    expect(startedFromPlayer.mediaUrl, indexedUrl);
+
+    await startedFromPlayer.setPlaybackSpeed(CastPlaybackSpeed.fast);
+    expect(startedFromPlayer.playbackSpeed, CastPlaybackSpeed.fast);
+    expect(startedFromPlayer.transcodesVideo, isTrue);
+    expect(startedFromPlayer.mediaUrl, endsWith('/video.ts'));
+    await captureStream(startedFromPlayer.mediaUrl);
+    final liveSeek = await startedFromPlayer.seek(const Duration(seconds: 11));
+    expect(liveSeek, const Duration(seconds: 11));
+    expect(startedFromPlayer.transcodesVideo, isTrue);
+    expect(startedFromPlayer.mediaUrl, endsWith('/video.ts'));
+    expect(await startedFromPlayer.transportState(), 'PLAYING');
+    await captureStream(startedFromPlayer.mediaUrl);
+    final liveDuration = (await startedFromPlayer.positionInfo()).duration;
+    expect(liveDuration!.inMilliseconds, closeTo(12000, 30));
+
+    final earlier = await startedFromPlayer.seek(const Duration(seconds: 2));
+    expect(earlier, const Duration(seconds: 2));
+    expect(startedFromPlayer.transcodesVideo, isTrue);
+    expect((await startedFromPlayer.positionInfo()).duration, liveDuration);
     await Future.wait(streams.values);
   }, skip: Platform.environment['LIGHTLY_TEST_TRANSCODE'] != '1'
       ? 'Requires FFmpeg and FFprobe on PATH'
@@ -517,6 +943,9 @@ void main() {
     addTearDown(() => renderer.close(force: true));
     final directory = await Directory.systemTemp.createTemp('lightly-cast-');
     addTearDown(() => directory.delete(recursive: true));
+    final recordsFile = File.fromUri(directory.uri.resolve('video-playback-records.json'));
+    final history = VideoPlaybackRecords(file: recordsFile);
+    addTearDown(history.dispose);
     final files = [
       for (final episode in [1, 2, 10])
         await File.fromUri(
@@ -561,6 +990,7 @@ void main() {
           sampledNearEnd.complete();
         response.write(
           '<response><CurrentTransportState>$transport</CurrentTransportState>'
+          '<CurrentSpeed>${playedSpeeds.lastOrNull ?? '1'}</CurrentSpeed>'
           '<TrackDuration>00:01:00</TrackDuration><RelTime>$clock</RelTime></response>',
         );
       }
@@ -579,6 +1009,7 @@ void main() {
       playlist: playlist,
       resumePosition: (path) => progress[path] ?? 0,
       savePosition: (path, position) => progress[path] = position,
+      onPlaybackStarted: history.recordPlayback,
     );
     expect(playlist.items.map((item) => item.name), [
       '第1集.mp4',
@@ -596,6 +1027,7 @@ void main() {
     expect(playlist.currentIndex, 0);
     expect(playedSpeeds.last, '3/2');
     expect(session.playbackSpeed, CastPlaybackSpeed.fast);
+    expect(history.records.map((record) => record.path), [files.first.path]);
 
     await session.playPlaylistItem(1);
     expect(manager.session, same(session));
@@ -628,6 +1060,12 @@ void main() {
     session.removeListener(checkEpisode);
     expect(playlist.currentIndex, 2);
     expect(progress[files[1].path], 0);
+    final persisted = VideoPlaybackRecords(file: recordsFile)..refresh();
+    addTearDown(persisted.dispose);
+    expect(persisted.records.map((record) => record.path), [
+      for (final file in files.reversed) file.path,
+    ]);
+    expect(persisted.records.first.title, '第10集.mp4');
     expect(playlist.adjacent(forward: true), isNull);
     session.setPlaylistMode(VideoPlaylistMode.repeat);
     expect(playlist.adjacent(forward: true), 0);

@@ -11,7 +11,110 @@ typedef CastVideoFormat = ({
   Duration? duration,
 });
 
-Future<CastVideoFormat?> probeCastVideo(String source, {required bool remote}) async {
+class CastLocalTracks {
+  const CastLocalTracks(
+    this.audioStream,
+    this.audioCodec,
+    this.videoCodec,
+    this.startTimestamp,
+    this.duration,
+  );
+
+  final int? audioStream;
+  final String? audioCodec;
+  final String? videoCodec;
+  final double startTimestamp;
+  final Duration? duration;
+
+  bool get needsAac => const {'dts', 'truehd', 'mlp'}.contains(audioCodec);
+  bool get canCopyVideo =>
+      const {'h264', 'hevc', 'mpeg2video'}.contains(videoCodec);
+  bool get canCopyAudio =>
+      audioStream == null || const {'aac', 'ac3', 'mp2', 'mp3'}.contains(audioCodec);
+}
+
+Future<CastVideoFormat?> probeCastVideo(
+  String source, {
+  required bool remote,
+}) async {
+  final json = await _probeCastMedia(source, [
+    '-select_streams', 'v',
+    '-show_entries',
+    'stream=width,height,avg_frame_rate,r_frame_rate,bit_rate:'
+        'stream_disposition=attached_pic:format=bit_rate,duration',
+  ], remote: remote);
+  return json == null ? null : parseCastVideoFormat(json);
+}
+
+Future<CastLocalTracks?> probeCastLocalTracks(String source) async {
+  if (!File(source).isAbsolute) return null;
+  final json = await _probeCastMedia(source, [
+    '-show_entries',
+    'stream=index,codec_name,codec_type:'
+        'stream_disposition=default,attached_pic:format=start_time,duration',
+  ], remote: false);
+  if (json == null) return null;
+  final data = jsonDecode(json);
+  if (data is! Map || data['streams'] is! List) return null;
+  final streams = (data['streams'] as List).whereType<Map>();
+  final audio = streams.where((stream) => stream['codec_type'] == 'audio');
+  final preferred = audio.where((stream) {
+    final disposition = stream['disposition'];
+    return disposition is Map && disposition['default'] == 1;
+  }).firstOrNull ?? audio.firstOrNull;
+  final picture = streams.where((stream) {
+    final disposition = stream['disposition'];
+    return stream['codec_type'] == 'video' &&
+        (disposition is! Map || disposition['attached_pic'] != 1);
+  }).firstOrNull;
+  final start = _readTimestamp(data['format']?['start_time']) ?? 0;
+  final length = _readTimestamp(data['format']?['duration']);
+  return CastLocalTracks(
+    preferred?['index'] as int?,
+    preferred?['codec_name'] as String?,
+    picture?['codec_name'] as String?,
+    start,
+    length == null || length <= 0
+        ? null
+        : Duration(microseconds: (length * 1000000).round()),
+  );
+}
+
+Future<Duration?> probeCastKeyframe(
+  String source,
+  Duration position,
+  CastLocalTracks tracks,
+) async {
+  if (position <= Duration.zero) return Duration.zero;
+  final target = tracks.startTimestamp + position.inMicroseconds / 1000000;
+  final json = await _probeCastMedia(source, [
+    '-read_intervals', '${target.toStringAsFixed(6)}%+#1',
+    '-select_streams', 'V:0',
+    '-show_entries', 'packet=pts_time,flags',
+  ], remote: false);
+  if (json == null) return null;
+  final data = jsonDecode(json);
+  if (data is! Map || data['packets'] is! List) return null;
+  final packet = (data['packets'] as List).whereType<Map>().firstOrNull;
+  if (!(packet?['flags']?.toString().contains('K') ?? false)) return null;
+  final timestamp = _readTimestamp(packet?['pts_time']);
+  if (timestamp == null) return null;
+  final offset = Duration(
+    microseconds: ((timestamp - tracks.startTimestamp) * 1000000).round(),
+  );
+  return offset < Duration.zero ? Duration.zero : offset;
+}
+
+double? _readTimestamp(Object? value) {
+  final parsed = double.tryParse(value.toString());
+  return parsed != null && parsed.isFinite ? parsed : null;
+}
+
+Future<String?> _probeCastMedia(
+  String source,
+  List<String> options, {
+  required bool remote,
+}) async {
   final name = Platform.isWindows ? 'ffprobe.exe' : 'ffprobe';
   final bundled = File.fromUri(
     File(Platform.resolvedExecutable).parent.uri.resolve(name),
@@ -25,10 +128,7 @@ Future<CastVideoFormat?> probeCastVideo(String source, {required bool remote}) a
         '-analyzeduration', '2000000',
         '-probesize', '2000000',
         '-protocol_whitelist', remote ? 'http,https,tcp,tls,crypto' : 'file',
-        '-select_streams', 'v',
-        '-show_entries',
-        'stream=width,height,avg_frame_rate,r_frame_rate,bit_rate:'
-            'stream_disposition=attached_pic:format=bit_rate,duration',
+        ...options,
         '-of', 'json',
         '-i', source,
       ],
@@ -43,7 +143,7 @@ Future<CastVideoFormat?> probeCastVideo(String source, {required bool remote}) a
       },
     );
     final json = await output;
-    return status == 0 ? parseCastVideoFormat(json) : null;
+    return status == 0 ? json : null;
   } on Exception {
     return null;
   }

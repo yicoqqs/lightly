@@ -3,15 +3,52 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'cast_video_format.dart';
 import 'desktop_paths.dart';
 
 enum CastTranscodeResolution { compatible, source }
 
-typedef CastTranscode = ({
-  Duration start,
-  double rate,
-  CastTranscodeResolution resolution,
-});
+class CastTranscode {
+  const CastTranscode({
+    required this.start,
+    required this.rate,
+    required this.resolution,
+    this.copyVideo = false,
+    this.copyAudio = false,
+    this.sourceDuration,
+  });
+
+  final Duration start;
+  final double rate;
+  final CastTranscodeResolution resolution;
+  final bool copyVideo;
+  final bool copyAudio;
+  final Duration? sourceDuration;
+
+  Duration sourceTime(Duration streamTime) => start + Duration(
+    microseconds: (streamTime.inMicroseconds * rate).round(),
+  );
+
+  Duration streamTime(Duration sourceTime) => Duration(
+    microseconds: ((sourceTime - start).inMicroseconds / rate).round(),
+  );
+}
+
+class CastTimeSeek {
+  CastTimeSeek(this.position);
+
+  final Duration position;
+  final _clock = Stopwatch()..start();
+
+  Duration get age => _clock.elapsed;
+}
+
+const _timeSeekHeader = 'TimeSeekRange.dlna.org';
+const _contentFeaturesHeader = 'contentFeatures.dlna.org';
+const _dlnaFlags = 'DLNA.ORG_FLAGS=01300000000000000000000000000000';
+
+String _seconds(Duration duration) =>
+    (duration.inMicroseconds / Duration.microsecondsPerSecond).toStringAsFixed(6);
 
 class _CastEncoder {
   _CastEncoder(this._process) : _chunks = StreamIterator(_process.stdout) {
@@ -21,38 +58,73 @@ class _CastEncoder {
   final Process _process;
   final StreamIterator<List<int>> _chunks;
 
-  static Future<_CastEncoder> start(String media, CastTranscode settings) async {
+  static Future<_CastEncoder> start(
+    String media,
+    CastTranscode settings, {
+    required int? audioStream,
+    Duration? start,
+    Duration? outputOffset,
+    Duration? outputDuration,
+  }) async => _CastEncoder(await _startProcess(
+    media,
+    settings,
+    audioStream: audioStream,
+    start: start,
+    outputOffset: outputOffset,
+    outputDuration: outputDuration,
+  ));
+
+  static Future<Process> _startProcess(
+    String media,
+    CastTranscode settings, {
+    required int? audioStream,
+    Duration? start,
+    Duration? outputOffset,
+    Duration? outputDuration,
+    File? outputFile,
+  }) async {
     if (!File(media).isAbsolute || !await File(media).exists()) {
       throw const FileSystemException('找不到本地投屏视频');
     }
     final rate = settings.rate;
     final compatible = settings.resolution == CastTranscodeResolution.compatible;
     final filter = 'setpts=PTS/$rate,fps=30';
-    return _CastEncoder(await Process.start(ffmpegExecutable, [
+    return Process.start(ffmpegExecutable, [
       '-hide_banner', '-loglevel', 'error', '-nostdin',
-      '-ss', (settings.start.inMilliseconds / 1000).toStringAsFixed(3),
+      '-ss', _seconds(start ?? settings.start),
+      if (settings.copyVideo) '-noaccurate_seek',
       '-protocol_whitelist', 'file', '-i', media,
-      '-map', '0:V:0', '-map', '0:a:0?',
-      '-vf',
-      compatible
-          ? "$filter,scale=w='min(1280,iw)':h='min(720,ih)'"
-              ':force_original_aspect_ratio=decrease:force_divisible_by=2'
-          : filter,
-      '-af', 'atempo=$rate',
-      '-c:v', 'libx264', '-preset', compatible ? 'veryfast' : 'superfast',
-      '-tune', 'zerolatency', '-pix_fmt', 'yuv420p',
-      '-profile:v', compatible ? 'baseline' : 'high',
-      if (compatible) ...['-level:v', '3.1'],
-      // An IDR with its own headers lets the TV recover quickly after tuning in.
-      '-g', '30', '-refs', '1',
-      '-x264-params', 'scenecut=0:repeat-headers=1:aud=1:sliced-threads=0',
-      '-crf', '20',
-      '-maxrate', compatible ? '5M' : '24M',
-      '-bufsize', compatible ? '5M' : '24M',
-      '-c:a', 'aac', '-profile:a', 'aac_low', '-ar', '48000', '-ac', '2',
-      '-b:a', '160k',
-      '-muxdelay', '0.35', '-pcr_period', '20', '-f', 'mpegts', 'pipe:1',
-    ]));
+      '-map', '0:V:0', '-map', audioStream == null ? '0:a:0?' : '0:$audioStream',
+      if (settings.copyVideo) ...['-c:v', 'copy'] else ...[
+        '-vf',
+        compatible
+            ? "$filter,scale=w='min(1280,iw)':h='min(720,ih)'"
+                ':force_original_aspect_ratio=decrease:force_divisible_by=2'
+            : filter,
+        '-c:v', 'libx264', '-preset', compatible ? 'veryfast' : 'superfast',
+        '-tune', 'zerolatency', '-pix_fmt', 'yuv420p',
+        '-profile:v', compatible ? 'baseline' : 'high',
+        if (compatible) ...['-level:v', '3.1'],
+        // An IDR with its own headers lets the TV recover quickly after tuning in.
+        '-g', '30', '-refs', '1',
+        '-x264-params', 'scenecut=0:repeat-headers=1:aud=1:sliced-threads=0',
+        '-crf', '20',
+        '-maxrate', compatible ? '5M' : '24M',
+        '-bufsize', compatible ? '5M' : '24M',
+      ],
+      if (rate != 1) ...['-af', 'atempo=$rate'],
+      if (settings.copyAudio) ...['-c:a', 'copy'] else ...[
+        '-c:a', 'aac', '-profile:a', 'aac_low', '-ar', '48000', '-ac', '2',
+        '-b:a', '160k',
+      ],
+      if (outputDuration != null) ...['-t', _seconds(outputDuration)],
+      if (outputOffset != null) ...['-output_ts_offset', _seconds(outputOffset)],
+      if (outputFile != null) ...[
+        '-movflags', '+faststart', '-f', 'mp4', outputFile.path,
+      ] else ...[
+        '-muxdelay', '0.35', '-pcr_period', '20', '-f', 'mpegts', 'pipe:1',
+      ],
+    ]);
   }
 
   Future<void> prepare() async {
@@ -93,6 +165,7 @@ class CastServer {
     this._upstreamHeaders,
     this._upstreamProxy,
     this.transcode,
+    this._localTracks,
   ) {
     if (_upstreamProxy case final proxy?) {
       final origin = Uri.parse(_media).origin;
@@ -112,9 +185,14 @@ class CastServer {
   final Map<String, String> _upstreamHeaders;
   final String? _upstreamProxy;
   final CastTranscode? transcode;
+  final CastLocalTracks? _localTracks;
   final _encoders = <_CastEncoder>{};
+  final _indexedReads = <Future<void>>{};
   late final _transcodeStarted = Completer<void>();
   _CastEncoder? _preparedEncoder;
+  File? _indexedFile;
+  int _timeSeekRequests = 0;
+  CastTimeSeek? _remoteSeek;
   bool _closed = false;
   final HttpClient _client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 8)
@@ -129,17 +207,53 @@ class CastServer {
     Map<String, String> upstreamHeaders = const {},
     String? upstreamProxy,
     CastTranscode? transcode,
-  }) =>
-      _start(
-        media: media,
-        page: page,
-        name: _mediaName(title, media),
-        host: host,
-        mime: mime,
-        upstreamHeaders: Map.unmodifiable(upstreamHeaders),
-        upstreamProxy: upstreamProxy,
-        transcode: transcode,
-      );
+    Duration? position,
+    bool indexCopy = false,
+  }) async {
+    final tracks = page.isEmpty && media.toLowerCase().endsWith('.mkv')
+        ? await probeCastLocalTracks(media)
+        : null;
+    final settings = transcode ??
+        await _normalStream(media, tracks, position, remux: false);
+    return _start(
+      media: media,
+      page: page,
+      name: _mediaName(title, media),
+      host: host,
+      mime: mime,
+      upstreamHeaders: Map.unmodifiable(upstreamHeaders),
+      upstreamProxy: upstreamProxy,
+      transcode: settings,
+      localTracks: tracks,
+      indexCopy: indexCopy,
+    );
+  }
+
+  static Future<CastTranscode?> _normalStream(
+    String media,
+    CastLocalTracks? tracks,
+    Duration? position, {
+    required bool remux,
+  }) async {
+    if (!remux && tracks?.needsAac != true) return null;
+    if (tracks == null || !tracks.canCopyVideo) {
+      if (remux) throw StateError('当前视频无法在原画模式下重新定位');
+      return null;
+    }
+    final start = await probeCastKeyframe(
+      media,
+      position ?? Duration.zero,
+      tracks,
+    );
+    if (start == null) throw StateError('找不到可继续播放的关键帧');
+    return CastTranscode(
+      start: start,
+      rate: 1,
+      resolution: CastTranscodeResolution.source,
+      copyVideo: true,
+      copyAudio: tracks.canCopyAudio,
+    );
+  }
 
   static Future<CastServer> _start({
     required String media,
@@ -150,6 +264,8 @@ class CastServer {
     required Map<String, String> upstreamHeaders,
     required String? upstreamProxy,
     CastTranscode? transcode,
+    CastLocalTracks? localTracks,
+    bool indexCopy = false,
   }) async {
     final localAddress = await _resolveLocalAddress(host);
     final server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
@@ -164,11 +280,17 @@ class CastServer {
       upstreamHeaders,
       upstreamProxy,
       transcode,
+      localTracks,
     );
     server.listen(instance._handle, onError: (Object _) {});
     if (transcode != null) {
       try {
-        instance._preparedEncoder = await instance._startEncoder(transcode);
+        final codec = localTracks?.videoCodec;
+        if (indexCopy && transcode.copyVideo && (codec == 'h264' || codec == 'hevc')) {
+          instance._indexedFile = await instance._writeIndexedFile(transcode);
+        } else {
+          instance._preparedEncoder = await instance._startEncoder(transcode);
+        }
       } catch (_) {
         await instance.close();
         rethrow;
@@ -186,18 +308,77 @@ class CastServer {
     scheme: 'http',
     host: address,
     port: _server.port,
-    pathSegments: ['cast', _token, transcode == null ? _name : 'video.ts'],
+    pathSegments: [
+      'cast',
+      _token,
+      isIndexed ? 'video.mp4' : (transcode == null ? _name : 'video.ts'),
+    ],
   ).toString();
 
   String get localAddress => _localAddress;
   String get originalContentType => _mime ?? contentTypeFor(_name);
-  String get contentType =>
-      transcode == null ? originalContentType : 'video/mpeg';
+  String get contentType {
+    if (isIndexed) return 'video/mp4';
+    return transcode == null ? originalContentType : 'video/mpeg';
+  }
+
+  bool get isIndexed => _indexedFile != null;
+  bool get canSeekBytes =>
+      isIndexed || (transcode == null && File(_media).isAbsolute);
+  bool get copiesVideo => transcode?.copyVideo == true;
+  bool get copiesAudio => transcode?.copyAudio == true;
+
+  CastTimeSeek? get remoteSeek => _remoteSeek;
+
+  Duration? get resourceDuration {
+    final settings = transcode;
+    final length = settings?.sourceDuration ?? _localTracks?.duration;
+    if (length == null || settings == null) return length;
+    return length > settings.start ? settings.streamTime(length) : null;
+  }
+
+  String get dlnaFeatures {
+    if (isIndexed) return 'DLNA.ORG_OP=01;DLNA.ORG_CI=1;$_dlnaFlags';
+    if (transcode != null) {
+      final operation = _canTimeSeek ? '10' : '00';
+      return 'DLNA.ORG_OP=$operation;DLNA.ORG_CI=1;$_dlnaFlags';
+    }
+    return File(_media).isAbsolute
+        ? 'DLNA.ORG_OP=01;DLNA.ORG_CI=0;$_dlnaFlags'
+        : '*';
+  }
+
+  bool get _canTimeSeek => copiesVideo && resourceDuration != null;
 
   Future<void> waitForTranscodeClient() =>
       _transcodeStarted.future.timeout(const Duration(seconds: 8));
 
-  Future<CastServer> forDevice(String host) => _start(
+  Future<CastServer> forDevice(
+    String host, {
+    Duration? position,
+    bool remux = false,
+    bool indexCopy = false,
+  }) async {
+    final tracks = _localTracks ??
+        (remux ? await probeCastLocalTracks(_media) : null);
+    final settings = await _normalStream(
+      _media,
+      tracks,
+      position,
+      remux: remux,
+    );
+    return _forMedia(host, settings, tracks, indexCopy: indexCopy);
+  }
+
+  Future<CastServer> transcodeFrom(String host, CastTranscode settings) =>
+      _forMedia(host, settings, _localTracks);
+
+  Future<CastServer> _forMedia(
+    String host,
+    CastTranscode? settings,
+    CastLocalTracks? tracks, {
+    bool indexCopy = false,
+  }) => _start(
     media: _media,
     page: _page,
     name: _name,
@@ -205,16 +386,58 @@ class CastServer {
     mime: _mime,
     upstreamHeaders: _upstreamHeaders,
     upstreamProxy: _upstreamProxy,
+    transcode: settings,
+    localTracks: tracks,
+    indexCopy: indexCopy,
   );
 
   Future<void> close() async {
+    if (_closed) return;
     _closed = true;
     _preparedEncoder = null;
     for (final encoder in _encoders.toList()) {
       _releaseEncoder(encoder);
     }
     _client.close(force: true);
+    final indexedFile = _indexedFile;
     await _server.close(force: true);
+    if (indexedFile != null) {
+      await Future.wait(_indexedReads.toList());
+      await _deleteIndexedFile(indexedFile);
+      _indexedFile = null;
+    }
+  }
+
+  Future<File> _writeIndexedFile(CastTranscode settings) async {
+    final directory = await Directory.systemTemp.createTemp('lightly-cast-');
+    final output = File.fromUri(directory.uri.resolve('video.mp4'));
+    try {
+      final process = await _CastEncoder._startProcess(
+        _media,
+        settings,
+        audioStream: _localTracks?.audioStream,
+        outputFile: output,
+      );
+      unawaited(process.stdout.drain<void>());
+      unawaited(process.stderr.drain<void>());
+      final status = await process.exitCode;
+      if (status != 0 || await output.length() == 0) {
+        throw StateError('无法生成可定位的投屏文件');
+      }
+      return output;
+    } catch (_) {
+      await _deleteIndexedFile(output);
+      rethrow;
+    }
+  }
+
+  static Future<void> _deleteIndexedFile(File file) async {
+    try {
+      if (await file.exists()) await file.delete();
+      await file.parent.delete();
+    } on FileSystemException {
+      // A disconnected client may still be closing its read handle.
+    }
   }
 
   static String _newToken() {
@@ -364,6 +587,17 @@ class CastServer {
         await request.response.close();
         return;
       }
+      if (_indexedFile case final indexed?) {
+        final done = Completer<void>();
+        _indexedReads.add(done.future);
+        try {
+          await _serveFile(request, indexed, indexed: true);
+        } finally {
+          _indexedReads.remove(done.future);
+          done.complete();
+        }
+        return;
+      }
       if (transcode case final settings?) {
         await _serveTranscode(request, settings);
         return;
@@ -395,8 +629,20 @@ class CastServer {
     }
   }
 
-  Future<_CastEncoder> _startEncoder(CastTranscode settings) async {
-    final encoder = await _CastEncoder.start(_media, settings);
+  Future<_CastEncoder> _startEncoder(
+    CastTranscode settings, {
+    Duration? start,
+    Duration? outputOffset,
+    Duration? outputDuration,
+  }) async {
+    final encoder = await _CastEncoder.start(
+      _media,
+      settings,
+      audioStream: _localTracks?.audioStream,
+      start: start,
+      outputOffset: outputOffset,
+      outputDuration: outputDuration,
+    );
     if (_closed) {
       encoder.stop();
       throw StateError('投屏已结束');
@@ -415,6 +661,44 @@ class CastServer {
     if (_encoders.remove(encoder)) encoder.stop();
   }
 
+  static Duration? _parseNpt(String text) {
+    final parts = text.split(':');
+    if (parts.length != 1 && parts.length != 3) return null;
+    if (!RegExp(r'^\d+(?:\.\d+)?$').hasMatch(parts.last)) return null;
+    final seconds = double.tryParse(parts.last);
+    if (seconds == null || !seconds.isFinite) return null;
+    var total = seconds;
+    if (parts.length == 3) {
+      if (!RegExp(r'^\d+:\d{2}:').hasMatch(text)) return null;
+      final hours = int.tryParse(parts[0]);
+      final minutes = int.tryParse(parts[1]);
+      if (hours == null || minutes == null || minutes >= 60 || seconds >= 60) {
+        return null;
+      }
+      total += hours * 3600.0 + minutes * 60;
+    }
+    final microseconds = total * Duration.microsecondsPerSecond;
+    if (microseconds >= 0x7fffffffffffffff) return null;
+    return Duration(microseconds: microseconds.round());
+  }
+
+  static ({Duration start, Duration? end})? _parseTimeRange(String header) {
+    final match = RegExp(
+      r'^npt=([^- /]+)-([^ /]*)(?:/([^ /]+))?$',
+      caseSensitive: false,
+    ).firstMatch(header.trim());
+    if (match == null) return null;
+    final start = _parseNpt(match[1]!);
+    final end = match[2]!.isEmpty ? null : _parseNpt(match[2]!);
+    final total = match[3];
+    if (start == null ||
+        (match[2]!.isNotEmpty && end == null) ||
+        (total != null && total != '*' && _parseNpt(total) == null)) {
+      return null;
+    }
+    return (start: start, end: end);
+  }
+
   Future<void> _serveTranscode(
     HttpRequest request,
     CastTranscode settings,
@@ -423,18 +707,76 @@ class CastServer {
     response.headers.set(HttpHeaders.contentTypeHeader, contentType);
     response.headers.set(HttpHeaders.acceptRangesHeader, 'none');
     response.headers.set('transferMode.dlna.org', 'Streaming');
+    response.headers.set(_contentFeaturesHeader, dlnaFeatures);
+    final duration = _canTimeSeek ? resourceDuration : null;
+    if (duration != null) {
+      response.headers.set('X-AvailableSeekRange', '1 npt=0-${_seconds(duration)}');
+    }
     response.persistentConnection = false;
     response.headers.chunkedTransferEncoding = false;
+
+    final requested = request.headers.value(_timeSeekHeader);
+    var sourceStart = settings.start;
+    Duration? offset;
+    Duration? limit;
+    if (requested != null && duration != null) {
+      final range = _parseTimeRange(requested);
+      if (range == null) {
+        response.statusCode = HttpStatus.badRequest;
+        await response.close();
+        return;
+      }
+      final requestedEnd = range.end;
+      final end = requestedEnd == null || requestedEnd > duration
+          ? duration
+          : requestedEnd;
+      if (range.start >= end) {
+        response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+        await response.close();
+        return;
+      }
+      sourceStart = settings.sourceTime(range.start);
+      final tracks = _localTracks;
+      if (settings.copyVideo && range.start > Duration.zero && tracks != null) {
+        final keyframe = await probeCastKeyframe(_media, sourceStart, tracks);
+        if (keyframe == null || keyframe > sourceStart) {
+          response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+          await response.close();
+          return;
+        }
+        sourceStart = keyframe >= settings.start ? keyframe : settings.start;
+      }
+      offset = settings.streamTime(sourceStart);
+      if (end < duration) limit = end - offset;
+      response.statusCode = HttpStatus.partialContent;
+      response.headers.set(
+        _timeSeekHeader,
+        'npt=${_seconds(offset)}-${_seconds(end)}/${_seconds(duration)}',
+      );
+    }
     if (request.method == 'HEAD') {
       await response.close();
       return;
     }
-    final prepared = _preparedEncoder;
+    final seekRequest = offset == null ? null : ++_timeSeekRequests;
+    var encoder = _preparedEncoder;
     _preparedEncoder = null;
-    final encoder = prepared ?? await _startEncoder(settings);
+    if (encoder != null && (sourceStart != settings.start || limit != null)) {
+      _releaseEncoder(encoder);
+      encoder = null;
+    }
+    encoder ??= await _startEncoder(
+      settings,
+      start: sourceStart,
+      outputOffset: offset,
+      outputDuration: limit,
+    );
     try {
       response.add(encoder.firstChunk);
       await response.flush();
+      if (offset != null && seekRequest == _timeSeekRequests) {
+        _remoteSeek = CastTimeSeek(offset);
+      }
       if (!_transcodeStarted.isCompleted) _transcodeStarted.complete();
       await response.addStream(encoder.remainingOutput());
       await response.close();
@@ -476,7 +818,11 @@ class CastServer {
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36';
 
-  Future<void> _serveFile(HttpRequest request, File file) async {
+  Future<void> _serveFile(
+    HttpRequest request,
+    File file, {
+    bool indexed = false,
+  }) async {
     final length = await file.length();
     final range = _parseRange(request.headers.value(HttpHeaders.rangeHeader), length);
     final response = request.response;
@@ -492,7 +838,8 @@ class CastServer {
         ? HttpStatus.partialContent
         : HttpStatus.ok;
     response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
-    response.headers.set(HttpHeaders.contentTypeHeader, _mime ?? contentTypeFor(_name));
+    if (dlnaFeatures != '*') response.headers.set(_contentFeaturesHeader, dlnaFeatures);
+    response.headers.set(HttpHeaders.contentTypeHeader, contentType);
     response.headers.set(HttpHeaders.contentLengthHeader, '${end - start}');
     if (partial) {
       response.headers.set(
@@ -504,22 +851,18 @@ class CastServer {
       await response.close();
       return;
     }
-    final handle = await file.open();
-    try {
-      await handle.setPosition(start);
-      var remaining = end - start;
-      const chunk = 256 * 1024;
-      while (remaining > 0) {
-        final bytes = await handle.read(remaining < chunk ? remaining : chunk);
-        if (bytes.isEmpty) break;
-        response.add(bytes);
-        remaining -= bytes.length;
-      }
+    var contentStart = start;
+    if (indexed && start < end && !_transcodeStarted.isCompleted) {
+      final firstEnd = min(start + 256 * 1024, end);
+      await response.addStream(file.openRead(start, firstEnd));
       await response.flush();
-    } finally {
-      await handle.close();
-      await response.close();
+      if (!_transcodeStarted.isCompleted) _transcodeStarted.complete();
+      contentStart = firstEnd;
     }
+    if (contentStart < end) {
+      await response.addStream(file.openRead(contentStart, end));
+    }
+    await response.close();
   }
 
   Future<void> _serveRemote(HttpRequest request, Uri target) async {

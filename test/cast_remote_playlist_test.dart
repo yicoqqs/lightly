@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:clear_download/cast_dialog.dart';
 import 'package:clear_download/cast_server.dart' show CastTranscodeResolution;
@@ -48,8 +50,14 @@ class _RemoteSession extends Fake implements CastSession {
   @override
   bool usesSoftwareSpeed = false;
   @override
+  bool get transcodesAudioOnly => false;
+  @override
+  bool get transcodesVideo => usesSoftwareSpeed;
+  Duration? lastSeek;
+  Completer<CastPositionInfo>? nextPosition;
+  @override
   CastTranscodeResolution transcodeResolution =
-      CastTranscodeResolution.compatible;
+      CastTranscodeResolution.source;
   @override
   final Future<CastVideoFormat?> videoFormat = Future.value((
     width: 1920,
@@ -91,8 +99,25 @@ class _RemoteSession extends Fake implements CastSession {
   @override
   Future<String> transportState() async => 'PLAYING';
   @override
-  Future<({Duration? position, Duration? duration})> positionInfo() async =>
-      (position: Duration.zero, duration: const Duration(minutes: 1));
+  Future<CastPositionInfo> positionInfo() async {
+    final deferred = nextPosition;
+    nextPosition = null;
+    if (deferred != null) return deferred.future;
+    return (
+      position: lastSeek ??
+          (usesSoftwareSpeed ? const Duration(seconds: 26) : Duration.zero),
+      duration: const Duration(minutes: 1),
+      televisionPosition: const Duration(seconds: 3),
+      televisionDuration: const Duration(seconds: 20),
+      estimated: false,
+    );
+  }
+
+  @override
+  Future<Duration?> seek(Duration position) async {
+    lastSeek = position;
+    return position;
+  }
 
   @override
   void setPlaylistMode(VideoPlaylistMode mode) {
@@ -133,18 +158,18 @@ void main() {
       expect(find.text('帧率 29.97 fps'), findsOneWidget);
       expect(find.text('码率 4.5 Mbps'), findsOneWidget);
       expect(find.text('直连'), findsNothing);
-      expect(find.text('兼容 720p'), findsOneWidget);
-      await tester.tap(find.text('兼容 720p'));
+      expect(find.text('原分辨率'), findsOneWidget);
+      await tester.tap(find.text('原分辨率'));
       await tester.pumpAndSettle();
       await tester.tap(
         find.widgetWithText(
           CheckedPopupMenuItem<CastTranscodeResolution>,
-          '原分辨率',
+          '兼容模式（最高 720p）',
         ),
       );
       await tester.pumpAndSettle();
-      expect(session.transcodeResolution, CastTranscodeResolution.source);
-      expect(find.text('原分辨率'), findsOneWidget);
+      expect(session.transcodeResolution, CastTranscodeResolution.compatible);
+      expect(find.text('兼容 720p'), findsOneWidget);
       await tester.tap(find.text('倍速 1×'));
       await tester.pumpAndSettle();
       await tester.tap(
@@ -159,7 +184,19 @@ void main() {
         find.widgetWithText(CheckedPopupMenuItem<CastPlaybackSpeed>, '2×'),
       );
       await tester.pumpAndSettle();
-      expect(find.text('倍速 2× · 电脑转码'), findsOneWidget);
+      expect(find.text('倍速 2× · 实时转码'), findsOneWidget);
+      expect(find.text('原片进度 0:26'), findsOneWidget);
+      expect(find.text('电视计时 0:03 / 0:20'), findsOneWidget);
+      await tester.tapAt(tester.getCenter(find.byType(Slider)));
+      await tester.pumpAndSettle();
+      expect(session.lastSeek!.inMilliseconds, closeTo(30000, 100));
+      await tester.drag(find.byType(Slider), const Offset(48, 0));
+      await tester.pumpAndSettle();
+      final scrubbed = session.lastSeek!;
+      expect(scrubbed.inSeconds, inInclusiveRange(34, 49));
+      await tester.tap(find.byTooltip('快进 10 秒'));
+      await tester.pumpAndSettle();
+      expect(session.lastSeek, scrubbed + const Duration(seconds: 10));
       expect(
         tester
             .widget<IconButton>(
@@ -194,6 +231,71 @@ void main() {
       session.changes.dispose();
     },
   );
+
+  testWidgets('a delayed remote poll cannot undo a completed seek', (tester) async {
+    final session = _RemoteSession(null)
+      ..playbackSpeed = CastPlaybackSpeed.doubleSpeed
+      ..usesSoftwareSpeed = true;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: CastRemotePage(session: session, onStop: () async {})),
+    ));
+    await tester.pumpAndSettle();
+    final slider = find.byType(Slider);
+    expect(tester.widget<Slider>(slider).value, 26000);
+
+    final stale = Completer<CastPositionInfo>();
+    session.nextPosition = stale;
+    await tester.pump(const Duration(seconds: 1));
+    expect(session.nextPosition, isNull);
+    await tester.drag(slider, const Offset(50, 0));
+    await tester.pumpAndSettle();
+    final selected = session.lastSeek!.inMilliseconds.toDouble();
+    expect(selected, greaterThan(26000));
+    expect(tester.widget<Slider>(slider).value, selected);
+
+    stale.complete((
+      position: const Duration(seconds: 26),
+      duration: const Duration(minutes: 1),
+      televisionPosition: const Duration(seconds: 3),
+      televisionDuration: const Duration(seconds: 20),
+      estimated: false,
+    ));
+    await tester.pump();
+    expect(tester.widget<Slider>(slider).value, selected);
+    await tester.pumpWidget(const SizedBox.shrink());
+    session.changes.dispose();
+  });
+
+  testWidgets('hover previews the source time without seeking', (tester) async {
+    final session = _RemoteSession(null)
+      ..playbackSpeed = CastPlaybackSpeed.doubleSpeed
+      ..usesSoftwareSpeed = true;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: CastRemotePage(session: session, onStop: () async {})),
+    ));
+    await tester.pumpAndSettle();
+    final slider = find.byType(Slider);
+    final bounds = tester.getRect(slider);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: bounds.center);
+    await tester.pumpAndSettle();
+    expect(find.text('0:30'), findsOneWidget);
+
+    final trackWidth = bounds.width - 48;
+    await mouse.moveTo(bounds.center - Offset(trackWidth / 4, 0));
+    await tester.pumpAndSettle();
+    expect(find.text('0:15'), findsOneWidget);
+    expect(find.text('0:30'), findsNothing);
+    expect(tester.widget<Slider>(slider).value, 26000);
+    expect(session.lastSeek, isNull);
+
+    await mouse.moveTo(bounds.bottomCenter + const Offset(0, 15));
+    await tester.pumpAndSettle();
+    expect(find.text('0:15'), findsNothing);
+    await mouse.removePointer();
+    await tester.pumpWidget(const SizedBox.shrink());
+    session.changes.dispose();
+  });
 
   testWidgets('web cast offers original and direct playback', (tester) async {
     final session = _RemoteSession(null, webMode: WebCastMode.original);

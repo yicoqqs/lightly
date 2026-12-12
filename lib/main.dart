@@ -214,8 +214,13 @@ class _DownloadAppState extends State<DownloadApp> {
             onWindowClose: () async {
               await _downloadsKey.currentState?.persistHistory();
             },
-            onPlayRecordedDownload: (record, context) async =>
-                await _downloadsKey.currentState?._playRecordedDownload(record, context) ?? false,
+            onPlayRecordedDownload: (record, context, {showCastPicker}) async =>
+                await _downloadsKey.currentState?._playRecordedDownload(
+                  record,
+                  context,
+                  showCastPicker: showCastPicker,
+                ) ??
+                false,
             onBrowserDownload: (url, name, flow) async {
               await _downloadsKey.currentState?.downloadFromBrowser(url, name, flow);
             },
@@ -510,83 +515,69 @@ class _DownloadHomeState extends State<DownloadHome> {
     DownloadTask task,
     String media, {
     required bool completed,
+    BuildContext? playbackContext,
+    Future<void> Function(CastStartDialog)? showCastPicker,
   }) async {
     if (!mounted || !tasks.contains(task)) return;
     final history = _videoHistory(task);
     final historyForFile = completed ? _historyForCompletedVideo : null;
     final manager = CastManager.instance;
-    var connecting = false;
+    final ownerContext = playbackContext ?? context;
+    final picker = CastStartDialog(
+      onDevice: (dialogContext, device) async {
+        if (completed && !await File(media).exists()) return '找不到下载的视频';
+        final playlist = completed ? await VideoPlaylist.load(media) : null;
+        if (!dialogContext.mounted) return null;
+        if (!mounted || !ownerContext.mounted || !tasks.contains(task)) {
+          Navigator.pop(dialogContext);
+          return null;
+        }
+        final recordId = _playbackRecordId(task, completed: completed);
+        final session = await manager.start(
+          device: device,
+          media: media,
+          page: '',
+          title: task.displayName,
+          position: Duration(milliseconds: task.playbackPositionMs),
+          playlist: playlist,
+          onPlaybackStarted: (path, title) {
+            if (!mounted) return;
+            BrowserHome.recordVideoPlayback(
+              context,
+              path,
+              title,
+              id: path == media ? recordId : null,
+              downloadId: path == media ? task.gid : null,
+            );
+          },
+          resumePosition: historyForFile == null
+              ? null
+              : (path) => historyForFile(path)?.resumePosition() ?? 0,
+          savePosition: (path, position) {
+            final entry = path == media ? history : historyForFile?.call(path);
+            entry?.onProgress(position);
+          },
+        );
+        if (dialogContext.mounted) {
+          Navigator.pop(dialogContext, session);
+        } else {
+          await manager.stop(expected: session);
+        }
+        return null;
+      },
+    );
+    if (showCastPicker != null) {
+      await showCastPicker(picker);
+      return;
+    }
     final session = await showAppDialog<CastSession>(
-      context: context,
+      context: ownerContext,
       useRootNavigator: false,
       barrierDismissible: false,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, update) => PopScope(
-          canPop: !connecting,
-          child: WindowAlertDialog(
-            title: const Text('投屏到电视'),
-            canClose: !connecting,
-            content: SizedBox(
-              width: 360,
-              height: 280,
-              child: CastDevicePicker(
-                recent: manager.lastDevice,
-                onRemote: manager.session == null
-                    ? null
-                    : () => Navigator.pop(dialogContext, manager.session),
-                onDevice: (device) async {
-                  update(() => connecting = true);
-                  try {
-                    final playlist = completed
-                        ? await VideoPlaylist.load(media)
-                        : null;
-                    if (!dialogContext.mounted) return null;
-                    if (!mounted || !tasks.contains(task)) {
-                      Navigator.pop(dialogContext);
-                      return null;
-                    }
-                    final session = await manager.start(
-                      device: device,
-                      media: media,
-                      page: '',
-                      title: task.displayName,
-                      position: Duration(milliseconds: task.playbackPositionMs),
-                      playlist: playlist,
-                      resumePosition: historyForFile == null
-                          ? null
-                          : (path) => historyForFile(path)?.resumePosition() ?? 0,
-                      savePosition: (path, position) {
-                        final entry = path == media
-                            ? history
-                            : historyForFile?.call(path);
-                        entry?.onProgress(position);
-                      },
-                    );
-                    if (dialogContext.mounted) {
-                      Navigator.pop(dialogContext, session);
-                    }
-                    return null;
-                  } catch (_) {
-                    if (dialogContext.mounted) update(() => connecting = false);
-                    return '无法连接设备，请检查本机和电视是否在同一局域网';
-                  }
-                },
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: connecting
-                    ? null
-                    : () => Navigator.pop(dialogContext),
-                child: const Text('关闭'),
-              ),
-            ],
-          ),
-        ),
-      ),
+      builder: (_) => picker,
     );
-    if (!mounted || session == null) return;
-    await Navigator.of(context).push<void>(
+    if (!mounted || !ownerContext.mounted || session == null) return;
+    await Navigator.of(ownerContext).push<void>(
       MaterialPageRoute(
         builder: (routeContext) => Scaffold(
           appBar: AppBar(title: const Text('投屏遥控')),
@@ -1456,6 +1447,12 @@ class _DownloadHomeState extends State<DownloadHome> {
           );
   }
 
+  String? _playbackRecordId(DownloadTask task, {required bool completed}) {
+    if (completed) return null;
+    if (task.outputPath != null) return videoPathKey(_completedVideoFile(task).path);
+    return task.gid == null ? null : 'task:${task.gid}';
+  }
+
   VideoPlaybackHistory _videoHistory(
     DownloadTask task, {
     bool startOver = false,
@@ -1488,8 +1485,9 @@ class _DownloadHomeState extends State<DownloadHome> {
 
   Future<bool> _playRecordedDownload(
     VideoPlaybackRecord record,
-    BuildContext playbackContext,
-  ) async {
+    BuildContext playbackContext, {
+    Future<void> Function(CastStartDialog)? showCastPicker,
+  }) async {
     bool canPlay(DownloadTask task) => task.state == 'complete' ||
         (task.gid != null &&
             const {'active', 'waiting', 'paused', 'error'}.contains(task.state));
@@ -1511,7 +1509,12 @@ class _DownloadHomeState extends State<DownloadHome> {
       _showTaskMessage('下载任务正在处理，请稍后重试');
       return true;
     }
-    await playTask(task, playbackContext: playbackContext);
+    await playTask(
+      task,
+      playbackContext: playbackContext,
+      castDirectly: showCastPicker != null,
+      showCastPicker: showCastPicker,
+    );
     return true;
   }
 
@@ -1521,6 +1524,7 @@ class _DownloadHomeState extends State<DownloadHome> {
     bool startOver = false,
     bool castDirectly = false,
     BuildContext? playbackContext,
+    Future<void> Function(CastStartDialog)? showCastPicker,
   }) async {
     bool canContinue() =>
         mounted &&
@@ -1570,7 +1574,13 @@ class _DownloadHomeState extends State<DownloadHome> {
       }
       if (!mounted || !canContinue()) return;
       if (castDirectly) {
-        await _castTaskVideo(task, media, completed: completed);
+        await _castTaskVideo(
+          task,
+          media,
+          completed: completed,
+          playbackContext: playbackContext,
+          showCastPicker: showCastPicker,
+        );
         return;
       }
       final title = task.filename ?? '视频播放';
@@ -1594,11 +1604,7 @@ class _DownloadHomeState extends State<DownloadHome> {
             history: _videoHistory(task, startOver: startOver),
             historyForFile: completed ? _historyForCompletedVideo : null,
             stillRequested: canContinue,
-            playbackRecordId: completed
-                ? null
-                : task.outputPath != null
-                ? videoPathKey(_completedVideoFile(task).path)
-                : 'task:${task.gid}',
+            playbackRecordId: _playbackRecordId(task, completed: completed),
             playbackDownloadId: task.gid,
             onRetry: (stillCurrent, fromStart) => playTask(
               task,
