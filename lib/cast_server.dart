@@ -1,6 +1,79 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+
+import 'desktop_paths.dart';
+
+enum CastTranscodeResolution { compatible, source }
+
+typedef CastTranscode = ({
+  Duration start,
+  double rate,
+  CastTranscodeResolution resolution,
+});
+
+class _CastEncoder {
+  _CastEncoder(this._process) : _chunks = StreamIterator(_process.stdout) {
+    unawaited(_process.stderr.drain<void>());
+  }
+
+  final Process _process;
+  final StreamIterator<List<int>> _chunks;
+
+  static Future<_CastEncoder> start(String media, CastTranscode settings) async {
+    if (!File(media).isAbsolute || !await File(media).exists()) {
+      throw const FileSystemException('找不到本地投屏视频');
+    }
+    final rate = settings.rate;
+    final compatible = settings.resolution == CastTranscodeResolution.compatible;
+    final filter = 'setpts=PTS/$rate,fps=30';
+    return _CastEncoder(await Process.start(ffmpegExecutable, [
+      '-hide_banner', '-loglevel', 'error', '-nostdin',
+      '-ss', (settings.start.inMilliseconds / 1000).toStringAsFixed(3),
+      '-protocol_whitelist', 'file', '-i', media,
+      '-map', '0:V:0', '-map', '0:a:0?',
+      '-vf',
+      compatible
+          ? "$filter,scale=w='min(1280,iw)':h='min(720,ih)'"
+              ':force_original_aspect_ratio=decrease:force_divisible_by=2'
+          : filter,
+      '-af', 'atempo=$rate',
+      '-c:v', 'libx264', '-preset', compatible ? 'veryfast' : 'superfast',
+      '-tune', 'zerolatency', '-pix_fmt', 'yuv420p',
+      '-profile:v', compatible ? 'baseline' : 'high',
+      if (compatible) ...['-level:v', '3.1'],
+      // An IDR with its own headers lets the TV recover quickly after tuning in.
+      '-g', '30', '-refs', '1',
+      '-x264-params', 'scenecut=0:repeat-headers=1:aud=1:sliced-threads=0',
+      '-crf', '20',
+      '-maxrate', compatible ? '5M' : '24M',
+      '-bufsize', compatible ? '5M' : '24M',
+      '-c:a', 'aac', '-profile:a', 'aac_low', '-ar', '48000', '-ac', '2',
+      '-b:a', '160k',
+      '-muxdelay', '0.35', '-pcr_period', '20', '-f', 'mpegts', 'pipe:1',
+    ]));
+  }
+
+  Future<void> prepare() async {
+    if (!await _chunks.moveNext().timeout(const Duration(seconds: 12))) {
+      throw StateError('无法生成投屏倍速视频');
+    }
+  }
+
+  List<int> get firstChunk => _chunks.current;
+
+  Stream<List<int>> remainingOutput() async* {
+    while (await _chunks.moveNext()) {
+      yield _chunks.current;
+    }
+  }
+
+  void stop() {
+    _process.kill();
+    unawaited(_chunks.cancel());
+  }
+}
 
 /// Serves one media item to a TV on the local network.
 ///
@@ -19,6 +92,7 @@ class CastServer {
     this._mime,
     this._upstreamHeaders,
     this._upstreamProxy,
+    this.transcode,
   ) {
     if (_upstreamProxy case final proxy?) {
       final origin = Uri.parse(_media).origin;
@@ -37,6 +111,11 @@ class CastServer {
   final String? _mime;
   final Map<String, String> _upstreamHeaders;
   final String? _upstreamProxy;
+  final CastTranscode? transcode;
+  final _encoders = <_CastEncoder>{};
+  late final _transcodeStarted = Completer<void>();
+  _CastEncoder? _preparedEncoder;
+  bool _closed = false;
   final HttpClient _client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 8)
     ..autoUncompress = false;
@@ -49,6 +128,7 @@ class CastServer {
     String? mime,
     Map<String, String> upstreamHeaders = const {},
     String? upstreamProxy,
+    CastTranscode? transcode,
   }) =>
       _start(
         media: media,
@@ -58,6 +138,7 @@ class CastServer {
         mime: mime,
         upstreamHeaders: Map.unmodifiable(upstreamHeaders),
         upstreamProxy: upstreamProxy,
+        transcode: transcode,
       );
 
   static Future<CastServer> _start({
@@ -68,6 +149,7 @@ class CastServer {
     required String? mime,
     required Map<String, String> upstreamHeaders,
     required String? upstreamProxy,
+    CastTranscode? transcode,
   }) async {
     final localAddress = await _resolveLocalAddress(host);
     final server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
@@ -81,8 +163,17 @@ class CastServer {
       mime,
       upstreamHeaders,
       upstreamProxy,
+      transcode,
     );
     server.listen(instance._handle, onError: (Object _) {});
+    if (transcode != null) {
+      try {
+        instance._preparedEncoder = await instance._startEncoder(transcode);
+      } catch (_) {
+        await instance.close();
+        rethrow;
+      }
+    }
     return instance;
   }
 
@@ -95,10 +186,16 @@ class CastServer {
     scheme: 'http',
     host: address,
     port: _server.port,
-    pathSegments: ['cast', _token, _name],
+    pathSegments: ['cast', _token, transcode == null ? _name : 'video.ts'],
   ).toString();
 
   String get localAddress => _localAddress;
+  String get originalContentType => _mime ?? contentTypeFor(_name);
+  String get contentType =>
+      transcode == null ? originalContentType : 'video/mpeg';
+
+  Future<void> waitForTranscodeClient() =>
+      _transcodeStarted.future.timeout(const Duration(seconds: 8));
 
   Future<CastServer> forDevice(String host) => _start(
     media: _media,
@@ -111,6 +208,11 @@ class CastServer {
   );
 
   Future<void> close() async {
+    _closed = true;
+    _preparedEncoder = null;
+    for (final encoder in _encoders.toList()) {
+      _releaseEncoder(encoder);
+    }
     _client.close(force: true);
     await _server.close(force: true);
   }
@@ -262,6 +364,10 @@ class CastServer {
         await request.response.close();
         return;
       }
+      if (transcode case final settings?) {
+        await _serveTranscode(request, settings);
+        return;
+      }
       if (segments.length >= 3 && segments[2] == 'proxy') {
         final encoded = request.uri.queryParameters['u'];
         final target = encoded == null ? null : _decodeTarget(encoded);
@@ -286,6 +392,54 @@ class CastServer {
       } catch (_) {
         // The TV may already have closed the connection.
       }
+    }
+  }
+
+  Future<_CastEncoder> _startEncoder(CastTranscode settings) async {
+    final encoder = await _CastEncoder.start(_media, settings);
+    if (_closed) {
+      encoder.stop();
+      throw StateError('投屏已结束');
+    }
+    _encoders.add(encoder);
+    try {
+      await encoder.prepare();
+      return encoder;
+    } catch (_) {
+      _releaseEncoder(encoder);
+      rethrow;
+    }
+  }
+
+  void _releaseEncoder(_CastEncoder encoder) {
+    if (_encoders.remove(encoder)) encoder.stop();
+  }
+
+  Future<void> _serveTranscode(
+    HttpRequest request,
+    CastTranscode settings,
+  ) async {
+    final response = request.response;
+    response.headers.set(HttpHeaders.contentTypeHeader, contentType);
+    response.headers.set(HttpHeaders.acceptRangesHeader, 'none');
+    response.headers.set('transferMode.dlna.org', 'Streaming');
+    response.persistentConnection = false;
+    response.headers.chunkedTransferEncoding = false;
+    if (request.method == 'HEAD') {
+      await response.close();
+      return;
+    }
+    final prepared = _preparedEncoder;
+    _preparedEncoder = null;
+    final encoder = prepared ?? await _startEncoder(settings);
+    try {
+      response.add(encoder.firstChunk);
+      await response.flush();
+      if (!_transcodeStarted.isCompleted) _transcodeStarted.complete();
+      await response.addStream(encoder.remainingOutput());
+      await response.close();
+    } finally {
+      _releaseEncoder(encoder);
     }
   }
 

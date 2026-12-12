@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:clear_download/cast_dialog.dart';
+import 'package:clear_download/cast_server.dart' show CastTranscodeResolution;
 import 'package:clear_download/cast_video_format.dart';
 import 'package:clear_download/dlna_cast.dart';
 import 'package:clear_download/video_playlist.dart';
@@ -41,17 +42,42 @@ class _RemoteSession extends Fake implements CastSession {
   @override
   bool get canDirectCast => webMode != null;
   @override
+  bool get canSetPlaybackSpeed => playlist != null && webMode == null;
+  @override
+  CastPlaybackSpeed playbackSpeed = CastPlaybackSpeed.normal;
+  @override
+  bool usesSoftwareSpeed = false;
+  @override
+  CastTranscodeResolution transcodeResolution =
+      CastTranscodeResolution.compatible;
+  @override
   final Future<CastVideoFormat?> videoFormat = Future.value((
     width: 1920,
     height: 1080,
     fps: 29.97,
     bitrate: 4500000.0,
     totalBitrate: false,
+    duration: const Duration(minutes: 1),
   ));
 
   @override
   Future<void> setWebMode(WebCastMode mode) async {
     webMode = mode;
+    changes.notifyListeners();
+  }
+
+  @override
+  Future<void> setPlaybackSpeed(CastPlaybackSpeed speed) async {
+    usesSoftwareSpeed = speed == CastPlaybackSpeed.doubleSpeed;
+    playbackSpeed = speed;
+    changes.notifyListeners();
+  }
+
+  @override
+  Future<void> setTranscodeResolution(
+    CastTranscodeResolution resolution,
+  ) async {
+    transcodeResolution = resolution;
     changes.notifyListeners();
   }
 
@@ -107,6 +133,33 @@ void main() {
       expect(find.text('帧率 29.97 fps'), findsOneWidget);
       expect(find.text('码率 4.5 Mbps'), findsOneWidget);
       expect(find.text('直连'), findsNothing);
+      expect(find.text('兼容 720p'), findsOneWidget);
+      await tester.tap(find.text('兼容 720p'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.widgetWithText(
+          CheckedPopupMenuItem<CastTranscodeResolution>,
+          '原分辨率',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(session.transcodeResolution, CastTranscodeResolution.source);
+      expect(find.text('原分辨率'), findsOneWidget);
+      await tester.tap(find.text('倍速 1×'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.widgetWithText(CheckedPopupMenuItem<CastPlaybackSpeed>, '1.5×'),
+      );
+      await tester.pumpAndSettle();
+      expect(session.playbackSpeed, CastPlaybackSpeed.fast);
+      expect(find.text('倍速 1.5×'), findsOneWidget);
+      await tester.tap(find.text('倍速 1.5×'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.widgetWithText(CheckedPopupMenuItem<CastPlaybackSpeed>, '2×'),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('倍速 2× · 电脑转码'), findsOneWidget);
       expect(
         tester
             .widget<IconButton>(
@@ -149,6 +202,8 @@ void main() {
     ));
     await tester.pumpAndSettle();
     expect(find.text('Windows 转发原始视频'), findsOneWidget);
+    expect(find.byTooltip('调整投屏倍速'), findsNothing);
+    expect(find.byTooltip('调整转码分辨率'), findsNothing);
     await tester.tap(find.text('直连'));
     await tester.pumpAndSettle();
     expect(session.webMode, WebCastMode.direct);

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'cast_server.dart' show CastTranscodeResolution;
 import 'cast_video_format.dart';
 import 'dlna_cast.dart';
 import 'video_playlist.dart';
@@ -318,6 +319,10 @@ class _CastRemotePageState extends State<CastRemotePage> {
     });
     try {
       await action();
+    } on CastPlaybackSpeedUnsupported {
+      if (mounted) setState(() => _error = '这台电视不支持所选投屏倍速');
+    } on CastTranscodeFailed catch (failure) {
+      if (mounted) setState(() => _error = failure.message.toString());
     } catch (_) {
       if (mounted) setState(() => _error = error);
     } finally {
@@ -376,6 +381,74 @@ class _CastRemotePageState extends State<CastRemotePage> {
 
   String _metric(double value) =>
       value.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
+
+  Widget _menuLabel(IconData icon, String label) => Padding(
+    padding: const EdgeInsets.all(8),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(icon, size: 18),
+        const SizedBox(width: 6),
+        Text(label),
+        const Icon(Icons.arrow_drop_down, size: 20),
+      ],
+    ),
+  );
+
+  Widget _speedControls(CastSession session, bool busy) => Wrap(
+    alignment: WrapAlignment.center,
+    children: [
+      PopupMenuButton<CastPlaybackSpeed>(
+        tooltip: '调整投屏倍速',
+        enabled: !busy,
+        initialValue: session.playbackSpeed,
+        onSelected: (speed) => _run(
+          () => session.setPlaybackSpeed(speed),
+          error: '无法调整投屏倍速，请重试',
+        ),
+        itemBuilder: (_) => [
+          for (final speed in CastPlaybackSpeed.values)
+            CheckedPopupMenuItem(
+              value: speed,
+              checked: speed == session.playbackSpeed,
+              child: Text(speed.label),
+            ),
+        ],
+        child: _menuLabel(
+          Icons.speed,
+          '倍速 ${session.playbackSpeed.label}'
+          '${session.usesSoftwareSpeed ? ' · 电脑转码' : ''}',
+        ),
+      ),
+      PopupMenuButton<CastTranscodeResolution>(
+        tooltip: '调整转码分辨率',
+        enabled: !busy,
+        initialValue: session.transcodeResolution,
+        onSelected: (resolution) => _run(
+          () => session.setTranscodeResolution(resolution),
+          error: '无法切换转码分辨率，请重试',
+        ),
+        itemBuilder: (_) => [
+          for (final resolution in CastTranscodeResolution.values)
+            CheckedPopupMenuItem(
+              value: resolution,
+              checked: resolution == session.transcodeResolution,
+              child: Text(switch (resolution) {
+                CastTranscodeResolution.compatible => '兼容模式（最高 720p）',
+                CastTranscodeResolution.source => '原分辨率',
+              }),
+            ),
+        ],
+        child: _menuLabel(
+          Icons.high_quality_outlined,
+          switch (session.transcodeResolution) {
+            CastTranscodeResolution.compatible => '兼容 720p',
+            CastTranscodeResolution.source => '原分辨率',
+          },
+        ),
+      ),
+    ],
+  );
 
   Widget _videoFormat(CastSession session, TextStyle? style) =>
       FutureBuilder<CastVideoFormat?>(
@@ -591,6 +664,8 @@ class _CastRemotePageState extends State<CastRemotePage> {
                       ),
                     ],
                   ),
+                  if (session.canSetPlaybackSpeed)
+                    _speedControls(session, busy),
                   if (playlist != null) ...[
                     const SizedBox(height: 12),
                     OutlinedButton.icon(

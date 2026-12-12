@@ -43,6 +43,54 @@ void main() {
     expect(body, bytes.sublist(10, 20));
   });
 
+  test('source-resolution transcode keeps a 4K picture at double speed', () async {
+    final directory = await Directory.systemTemp.createTemp('cast-4k-');
+    addTearDown(() => directory.delete(recursive: true));
+    final source = File.fromUri(directory.uri.resolve('source.mp4'));
+    final sample = await Process.run('ffmpeg', [
+      '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=3840x2160:rate=12',
+      '-t', '2', '-c:v', 'libx264', '-preset', 'ultrafast', source.path,
+    ]);
+    expect(sample.exitCode, 0, reason: '${sample.stderr}');
+    final server = await CastServer.start(
+      media: source.path,
+      page: '',
+      title: '4K',
+      host: '127.0.0.1',
+      transcode: (
+        start: Duration.zero,
+        rate: 2.0,
+        resolution: CastTranscodeResolution.source,
+      ),
+    );
+    addTearDown(server.close);
+    final client = HttpClient();
+    addTearDown(() => client.close(force: true));
+    final request = await client.getUrl(Uri.parse(server.playUrl));
+    final response = await request.close();
+    expect(response.statusCode, HttpStatus.ok);
+    final output = File.fromUri(directory.uri.resolve('received.ts'));
+    await response.pipe(output.openWrite());
+    final probe = await Process.run('ffprobe', [
+      '-v', 'error', '-select_streams', 'v:0',
+      '-show_entries', 'stream=width,height,r_frame_rate:format=duration',
+      '-of', 'json', output.path,
+    ]);
+    expect(probe.exitCode, 0, reason: '${probe.stderr}');
+    final metadata = jsonDecode(probe.stdout as String) as Map;
+    expect((metadata['streams'] as List).single, {
+      'width': 3840,
+      'height': 2160,
+      'r_frame_rate': '30/1',
+    });
+    expect(
+      double.parse((metadata['format'] as Map)['duration'] as String),
+      closeTo(1, 0.15),
+    );
+  }, skip: Platform.environment['LIGHTLY_TEST_TRANSCODE'] != '1'
+      ? 'Requires FFmpeg and FFprobe on PATH'
+      : false);
+
   test('rewrites HLS playlist URIs through the proxy', () async {
     final directory = await Directory.systemTemp.createTemp('cast-test');
     addTearDown(() => directory.delete(recursive: true));

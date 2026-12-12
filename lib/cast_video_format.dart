@@ -8,6 +8,7 @@ typedef CastVideoFormat = ({
   double? fps,
   double? bitrate,
   bool totalBitrate,
+  Duration? duration,
 });
 
 Future<CastVideoFormat?> probeCastVideo(String source, {required bool remote}) async {
@@ -27,7 +28,7 @@ Future<CastVideoFormat?> probeCastVideo(String source, {required bool remote}) a
         '-select_streams', 'v',
         '-show_entries',
         'stream=width,height,avg_frame_rate,r_frame_rate,bit_rate:'
-            'stream_disposition=attached_pic:format=bit_rate',
+            'stream_disposition=attached_pic:format=bit_rate,duration',
         '-of', 'json',
         '-i', source,
       ],
@@ -75,11 +76,15 @@ CastVideoFormat? parseCastVideoFormat(String json) {
   final videoBitrate = positive(video['bit_rate']);
   final format = data['format'];
   final bitrate = videoBitrate ?? (format is Map ? positive(format['bit_rate']) : null);
+  final seconds = format is Map ? positive(format['duration']) : null;
   return (
     width: positive(video['width'])?.toInt(),
     height: positive(video['height'])?.toInt(),
     fps: rate(video['avg_frame_rate']) ?? rate(video['r_frame_rate']),
     bitrate: bitrate,
     totalBitrate: videoBitrate == null && bitrate != null,
+    duration: seconds == null
+        ? null
+        : Duration(milliseconds: (seconds * 1000).round()),
   );
 }

@@ -356,8 +356,9 @@ Uri? _resolveUri(Uri base, String value) {
 }
 
 String? _tag(String xml, String tag) {
+  const prefix = r'(?:[\w.-]+:)?';
   final match = RegExp(
-    '<\\s*$tag(?:\\s[^>]*)?>([\\s\\S]*?)<\\s*/\\s*$tag\\s*>',
+    '<\\s*$prefix$tag(?:\\s[^>]*)?>([\\s\\S]*?)<\\s*/\\s*$prefix$tag\\s*>',
     caseSensitive: false,
   ).firstMatch(xml);
   return match?.group(1);
@@ -391,6 +392,35 @@ String escapeXml(String value) => value
 
 const _renderingService = 'urn:schemas-upnp-org:service:RenderingControl:1';
 
+enum CastPlaybackSpeed {
+  slower(0.75, '3/4'),
+  normal(1, '1'),
+  faster(1.25, '5/4'),
+  fast(1.5, '3/2'),
+  doubleSpeed(2, '2');
+
+  const CastPlaybackSpeed(this.rate, this._transportValue);
+
+  final double rate;
+  final String _transportValue;
+
+  String get label => rate == rate.toInt() ? '${rate.toInt()}×' : '$rate×';
+}
+
+class CastPlaybackSpeedUnsupported implements Exception {
+  const CastPlaybackSpeedUnsupported();
+}
+
+class _DlnaCommandRejected extends StateError {
+  _DlnaCommandRejected(super.message, this.code);
+
+  final int? code;
+}
+
+class CastTranscodeFailed extends StateError {
+  CastTranscodeFailed(super.message);
+}
+
 /// Issues AVTransport SOAP calls against a discovered renderer.
 class DlnaController {
   DlnaController(this.device);
@@ -409,8 +439,17 @@ class DlnaController {
     'CurrentURIMetaData': _metadata(title: title, url: url, mime: mime),
   });
 
-  Future<void> play({Duration? from}) async {
-    await _action('Play', {'InstanceID': '0', 'Speed': '1'});
+  Future<void> play({
+    Duration? from,
+    CastPlaybackSpeed speed = CastPlaybackSpeed.normal,
+  }) async {
+    try {
+      await _action('Play', {'InstanceID': '0', 'Speed': speed._transportValue});
+    } on _DlnaCommandRejected {
+      if (speed == CastPlaybackSpeed.normal) rethrow;
+      // Some TVs return a generic fault instead of the speed-specific code.
+      throw const CastPlaybackSpeedUnsupported();
+    }
     if (from != null && from > const Duration(seconds: 1)) {
       await Future<void>.delayed(const Duration(milliseconds: 700));
       try {
@@ -434,6 +473,24 @@ class DlnaController {
   Future<String> transportState() async {
     final body = await _action('GetTransportInfo', {'InstanceID': '0'});
     return _tag(body, 'CurrentTransportState')?.trim() ?? '';
+  }
+
+  Future<double?> _reportedPlaybackRate() async {
+    try {
+      final body = await _action('GetTransportInfo', {'InstanceID': '0'});
+      final parts = _tag(body, 'CurrentSpeed')?.trim().split('/');
+      if (parts == null || parts.length > 2) return null;
+      final numerator = double.tryParse(parts.first);
+      final denominator = parts.length == 1 ? 1 : double.tryParse(parts.last);
+      if (numerator == null || denominator == null || denominator == 0) {
+        return null;
+      }
+      final rate = numerator / denominator;
+      return rate.isFinite && rate > 0 ? rate : null;
+    } catch (_) {
+      // Some renderers accept Play without reporting the current speed.
+      return null;
+    }
   }
 
   Future<({Duration? position, Duration? duration})> positionInfo() async {
@@ -485,6 +542,9 @@ class DlnaController {
         '${arguments.entries.map((entry) => '<${entry.key}>${escapeXml(entry.value)}</${entry.key}>').join()}'
         '</u:$action></s:Body></s:Envelope>';
     final request = await _client.postUrl(url);
+    // Some renderers close the socket after replying without advertising it.
+    // Do not reuse that connection for the next AVTransport command.
+    request.persistentConnection = false;
     request.headers.set(
       HttpHeaders.contentTypeHeader,
       'text/xml; charset="utf-8"',
@@ -499,11 +559,12 @@ class DlnaController {
     final text = await utf8.decoder.bind(response).join().timeout(
       const Duration(seconds: 8),
     );
-    if (response.statusCode != 200) {
+    final code = int.tryParse(_tag(text, 'errorCode')?.trim() ?? '');
+    if (response.statusCode != 200 || code != null) {
       final description =
           _unescape(_tag(text, 'errorDescription'))?.trim() ??
           'HTTP ${response.statusCode}';
-      throw StateError(description);
+      throw _DlnaCommandRejected(description, code);
     }
     return text;
   }
@@ -640,7 +701,6 @@ class CastSession extends ChangeNotifier {
 
   DlnaController _controller;
   CastServer _server;
-  String? _mime;
   VideoPlaylist? _playlist;
   final int Function(String)? _resumePosition;
   final void Function(String, int)? _savePosition;
@@ -653,6 +713,9 @@ class CastSession extends ChangeNotifier {
   Duration? _lastPosition;
   Duration? _lastDuration;
   String? _lastTransport;
+  CastPlaybackSpeed _playbackSpeed = CastPlaybackSpeed.normal;
+  CastTranscodeResolution _transcodeResolution =
+      CastTranscodeResolution.compatible;
   Timer? _endWatch;
   Future<void>? _pendingChange;
   bool _closing = false;
@@ -672,6 +735,13 @@ class CastSession extends ChangeNotifier {
   String? get playlistError => _playlistError;
   WebCastMode? get webMode => _webMode;
   bool get canDirectCast => _directUrl != null;
+  bool get canSetPlaybackSpeed =>
+      _webMode == null &&
+      File(_media).isAbsolute &&
+      isWindowsVideoFileName(_media);
+  CastPlaybackSpeed get playbackSpeed => _playbackSpeed;
+  bool get usesSoftwareSpeed => _server.transcode != null;
+  CastTranscodeResolution get transcodeResolution => _transcodeResolution;
 
   Future<CastVideoFormat?> get videoFormat {
     final remote = _webMediaUri(_media) != null;
@@ -686,19 +756,128 @@ class CastSession extends ChangeNotifier {
     _lastTransport = 'PAUSED_PLAYBACK';
   }
 
-  Future<void> resume() async {
-    await _controller.play();
+  Future<void> _pauseAfterPlay() async {
+    for (var attempt = 0; ; attempt++) {
+      try {
+        await pause();
+        return;
+      } on _DlnaCommandRejected catch (error) {
+        // A renderer may still be buffering after accepting Play.
+        if (attempt == 3 || error.code != 701 || !active) rethrow;
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+      }
+    }
+  }
+
+  Future<void> resume() => _playAtSpeed(_rendererSpeed);
+
+  CastPlaybackSpeed get _rendererSpeed =>
+      usesSoftwareSpeed ? CastPlaybackSpeed.normal : _playbackSpeed;
+
+  Future<void> _playAtSpeed(CastPlaybackSpeed speed) async {
+    await _controller.play(speed: speed);
     _lastTransport = 'PLAYING';
     _handledEnd = false;
     _endChecks = 0;
   }
 
+  Future<void> setPlaybackSpeed(CastPlaybackSpeed speed) async {
+    if (!active ||
+        switching ||
+        !canSetPlaybackSpeed ||
+        speed == _playbackSpeed) {
+      return;
+    }
+    final change = Completer<void>();
+    _pendingChange = change.future;
+    notifyListeners();
+    try {
+      final paused = await _readPaused(
+        _controller,
+        _lastTransport == 'PAUSED_PLAYBACK',
+      );
+      if (!active) return;
+      if (!usesSoftwareSpeed) {
+        try {
+          await _playAtSpeed(speed);
+          if (!active) return;
+          if (paused) await _pauseAfterPlay();
+          final reported = await _controller._reportedPlaybackRate();
+          if (reported == null || reported == speed.rate) {
+            _playbackSpeed = speed;
+            return;
+          }
+          _playbackSpeed =
+              CastPlaybackSpeed.values
+                  .where((value) => value.rate == reported)
+                  .firstOrNull ??
+              _playbackSpeed;
+        } on CastPlaybackSpeedUnsupported {
+          // Keep the same TV and send a stream already running at this speed.
+        }
+      }
+      final position = await _readPosition() ?? Duration.zero;
+      await _replaceLocalStream(speed, position, position, paused);
+    } finally {
+      _pendingChange = null;
+      change.complete();
+      notifyListeners();
+    }
+  }
+
   Future<void> seek(Duration position) async {
+    if (usesSoftwareSpeed) {
+      await _changeTranscodedStream(position: position);
+      return;
+    }
     final server = _server;
     final mode = _webMode;
     await _controller.seek(position);
     if (identical(server, _server) && mode == _webMode && !switching) {
       _lastPosition = position;
+    }
+  }
+
+  Future<void> setTranscodeResolution(CastTranscodeResolution resolution) async {
+    if (!active ||
+        switching ||
+        !canSetPlaybackSpeed ||
+        resolution == _transcodeResolution) {
+      return;
+    }
+    if (usesSoftwareSpeed) {
+      await _changeTranscodedStream(resolution: resolution);
+    } else {
+      _transcodeResolution = resolution;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _changeTranscodedStream({
+    Duration? position,
+    CastTranscodeResolution? resolution,
+  }) async {
+    if (!active || switching) return;
+    final change = Completer<void>();
+    _pendingChange = change.future;
+    notifyListeners();
+    try {
+      final (current, paused) = await (
+        _readPosition(),
+        _readPaused(_controller, _lastTransport == 'PAUSED_PLAYBACK'),
+      ).wait;
+      final previousPosition = current ?? Duration.zero;
+      await _replaceLocalStream(
+        _playbackSpeed,
+        position ?? previousPosition,
+        previousPosition,
+        paused,
+        resolution: resolution,
+      );
+    } finally {
+      _pendingChange = null;
+      change.complete();
+      notifyListeners();
     }
   }
 
@@ -709,7 +888,7 @@ class CastSession extends ChangeNotifier {
   Future<({Duration? position, Duration? duration})> positionInfo() async {
     final server = _server;
     final mode = _webMode;
-    final info = await _controller.positionInfo();
+    final info = await _sourcePositionInfo(server);
     if (identical(server, _server) && mode == _webMode && !switching) {
       if (info.position case final position?
           when position > Duration.zero || _lastPosition == null) {
@@ -732,7 +911,160 @@ class CastSession extends ChangeNotifier {
     return state;
   }
 
-  Future<Duration?> position() => _controller.position();
+  Future<Duration?> position() async => (await positionInfo()).position;
+
+  Future<({Duration? position, Duration? duration})> _sourcePositionInfo(
+    CastServer server,
+  ) async {
+    final info = await _controller.positionInfo();
+    final transcode = server.transcode;
+    if (transcode == null) return info;
+    Duration sourceTime(Duration elapsed) =>
+        transcode.start +
+        Duration(microseconds: (elapsed.inMicroseconds * transcode.rate).round());
+    final length = _lastDuration ??
+        (info.duration == null || info.duration == Duration.zero
+            ? null
+            : sourceTime(info.duration!));
+    final elapsed = info.position;
+    var position = elapsed == null ? null : sourceTime(elapsed);
+    if (elapsed == Duration.zero &&
+        (_lastPosition ?? Duration.zero) > transcode.start) {
+      position = _lastPosition;
+    }
+    if (position != null && length != null && position > length) {
+      position = length;
+    }
+    return (position: position, duration: length);
+  }
+
+  Future<CastServer> _startLocalStream(
+    CastPlaybackSpeed speed,
+    Duration position,
+    CastTranscodeResolution resolution,
+  ) => CastServer.start(
+    media: _media,
+    page: '',
+    title: _title,
+    host: device.host,
+    mime: _server.originalContentType,
+    transcode: speed == CastPlaybackSpeed.normal
+        ? null
+        : (start: position, rate: speed.rate, resolution: resolution),
+  );
+
+  Future<void> _replaceLocalStream(
+    CastPlaybackSpeed speed,
+    Duration position,
+    Duration previousPosition,
+    bool paused, {
+    CastTranscodeResolution? resolution,
+  }) async {
+    if (!active) return;
+    if (speed != CastPlaybackSpeed.normal && _lastDuration == null) {
+      _lastDuration = (await videoFormat)?.duration;
+    }
+    final end = _lastDuration;
+    // The encoder needs at least one frame even when seeking to the end.
+    if (end != null && position >= end) {
+      position = end > const Duration(seconds: 1)
+          ? end - const Duration(seconds: 1)
+          : Duration.zero;
+    }
+    if (!active) return;
+    final previous = _server;
+    final nextResolution = resolution ?? _transcodeResolution;
+    final CastServer next;
+    try {
+      next = await _startLocalStream(speed, position, nextResolution);
+    } catch (_) {
+      if (speed == CastPlaybackSpeed.normal) rethrow;
+      throw CastTranscodeFailed('电脑无法生成倍速视频');
+    }
+    var installed = false;
+    try {
+      if (!active) return;
+      try {
+        await _playServer(next, _title, position, paused);
+      } catch (_) {
+        if (active) await _restoreServer(previous, previousPosition, paused);
+        rethrow;
+      }
+      _server = next;
+      installed = true;
+      _playbackSpeed = speed;
+      _transcodeResolution = nextResolution;
+      _lastPosition = position;
+      _lastTransport = paused ? 'PAUSED_PLAYBACK' : 'PLAYING';
+      _endChecks = 0;
+      _sawPlayback = false;
+      _handledEnd = false;
+    } finally {
+      await (installed ? previous : next).close().catchError((Object _) {});
+    }
+  }
+
+  Future<void> _playServer(
+    CastServer server,
+    String title,
+    Duration? position,
+    bool paused, {
+    CastPlaybackSpeed speed = CastPlaybackSpeed.normal,
+  }) async {
+    var failure = '电视未接收电脑转码地址';
+    try {
+      await _setMedia(server, title);
+      failure = '电视未接受电脑转码的播放指令';
+      await _controller.play(
+        from: server.transcode == null ? position : null,
+        speed: speed,
+      );
+      if (server.transcode != null) {
+        failure = '电视未开始读取电脑转码视频';
+        await server.waitForTranscodeClient();
+      }
+      if (paused) {
+        failure = '电视加载转码视频后未能恢复暂停';
+        await _pauseAfterPlay();
+      }
+    } catch (_) {
+      if (server.transcode != null) throw CastTranscodeFailed(failure);
+      rethrow;
+    }
+  }
+
+  Future<void> _restoreServer(
+    CastServer previous,
+    Duration? position,
+    bool paused,
+  ) async {
+    CastServer? replacement;
+    try {
+      if (previous.transcode case final transcode? when position != null) {
+        replacement = await _startLocalStream(
+          _playbackSpeed,
+          position,
+          transcode.resolution,
+        );
+      }
+      await _playServer(
+        replacement ?? previous,
+        _title,
+        position,
+        paused,
+        speed: _rendererSpeed,
+      );
+      if (replacement != null) {
+        _server = replacement;
+        replacement = null;
+        await previous.close();
+      }
+    } catch (_) {
+      // Recovery is best-effort if the TV has gone offline.
+    } finally {
+      await replacement?.close().catchError((Object _) {});
+    }
+  }
 
   Future<void> refreshPlaylist() async {
     final previous = _playlist;
@@ -799,11 +1131,11 @@ class CastSession extends ChangeNotifier {
       _media = item.path;
       _videoFormat = null;
       _title = item.name;
-      _mime = null;
       list.currentIndex = index;
       _lastPosition = resume;
       _lastDuration = null;
       _lastTransport = null;
+      _playbackSpeed = CastPlaybackSpeed.normal;
       _endChecks = 0;
       _sawPlayback = false;
       _handledEnd = false;
@@ -814,13 +1146,11 @@ class CastSession extends ChangeNotifier {
       }
     } catch (_) {
       if (changingRenderer && next != null && !naturalEnd) {
-        try {
-          await _setMedia(previous, _title, mime: _mime);
-          await _controller.play(from: _lastPosition);
-          if (_lastTransport == 'PAUSED_PLAYBACK') await _controller.pause();
-        } catch (_) {
-          // The original source remains available for another attempt.
-        }
+        await _restoreServer(
+          previous,
+          _lastPosition,
+          _lastTransport == 'PAUSED_PLAYBACK',
+        );
       }
       _playlistError = naturalEnd ? '无法自动切换视频，请手动选择' : '无法切换视频，请重试';
       rethrow;
@@ -878,13 +1208,10 @@ class CastSession extends ChangeNotifier {
     Duration? position,
     bool paused,
   ) async {
-    await controller.setMedia(url: url, title: title, mime: _mediaMime);
+    await controller.setMedia(url: url, title: title, mime: _server.contentType);
     await controller.play(from: position);
     if (paused) await controller.pause();
   }
-
-  String get _mediaMime =>
-      _mime ?? CastServer.contentTypeFor(CastManager._nameOf(_server.playUrl));
 
   Future<void> _switchDevice(CastDevice device) async {
     if (switching) throw StateError('正在切换投屏，请稍后重试');
@@ -906,7 +1233,7 @@ class CastSession extends ChangeNotifier {
         await controller.setMedia(
           url: url,
           title: title,
-          mime: _mediaMime,
+          mime: server.contentType,
         );
         accepted = true;
         await controller.play(from: position);
@@ -921,6 +1248,7 @@ class CastSession extends ChangeNotifier {
       _lastPosition = position;
       _lastTransport = paused ? 'PAUSED_PLAYBACK' : 'PLAYING';
       _endChecks = 0;
+      _playbackSpeed = CastPlaybackSpeed.normal;
       _sawPlayback = false;
       _handledEnd = false;
       await _releaseCastDevice(previousController, previousServer, stop: true);
@@ -973,19 +1301,21 @@ class CastSession extends ChangeNotifier {
     }
   }
 
-  Future<void> _setMedia(CastServer server, String title, {String? mime}) =>
+  Future<void> _setMedia(CastServer server, String title) =>
       _controller.setMedia(
         url: server.playUrl,
         title: title,
-        mime: mime ?? CastServer.contentTypeFor(
-          Uri.parse(server.playUrl).pathSegments.last,
-        ),
+        mime: server.contentType,
       );
 
   Future<Duration?> _readPosition() async {
     if (_handledEnd) return _lastPosition;
     try {
-      final position = await _controller.position();
+      final info = await _sourcePositionInfo(_server);
+      final position = info.position;
+      if (info.duration case final duration? when duration > Duration.zero) {
+        _lastDuration = duration;
+      }
       if (position != null &&
           (position > Duration.zero || _lastPosition == null)) {
         return _lastPosition = position;
@@ -1086,7 +1416,7 @@ class CastManager {
       await controller.setMedia(
         url: server.playUrl,
         title: title,
-        mime: mime ?? CastServer.contentTypeFor(_nameOf(server.playUrl)),
+        mime: server.contentType,
       );
       await controller.play(from: position);
     } catch (error) {
@@ -1106,7 +1436,7 @@ class CastManager {
       playlist: playlist,
       resumePosition: resumePosition,
       savePosition: savePosition,
-    ).._mime = mime;
+    );
     _session = session;
     unawaited(_saveDevice(device));
     return session;
@@ -1160,5 +1490,4 @@ class CastManager {
     return File('${base.path}${Platform.pathSeparator}cast-device.json');
   }
 
-  static String _nameOf(String url) => Uri.parse(url).pathSegments.last;
 }
