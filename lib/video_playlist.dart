@@ -31,6 +31,7 @@ class VideoPlaylist {
 
   final List<VideoPlaylistItem> items;
   int currentIndex;
+  Future<bool> Function(String path)? verifyMedia;
   VideoPlaylistMode mode = VideoPlaylistMode.sequential;
   List<int> _shuffled = const [];
 

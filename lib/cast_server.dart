@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'cast_preparation.dart';
 import 'cast_video_format.dart';
 import 'desktop_paths.dart';
 
@@ -62,11 +63,33 @@ String _seconds(Duration duration) =>
 
 class _CastEncoder {
   _CastEncoder(this._process) : _chunks = StreamIterator(_process.stdout) {
-    unawaited(_process.stderr.drain<void>());
+    // stdout is the MPEG-TS stream. Read only FFmpeg's machine-readable
+    // speed field on stderr and keep draining the pipe if logging changes.
+    _process.stderr
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .transform(const LineSplitter())
+        .listen(_onProgress, onError: (Object _) => _speed = null);
   }
 
   final Process _process;
   final StreamIterator<List<int>> _chunks;
+  final _sampleAge = Stopwatch();
+  double? _speed;
+
+  double? get speed =>
+      _sampleAge.elapsed < const Duration(seconds: 3) ? _speed : null;
+
+  void _onProgress(String line) {
+    if (!line.startsWith('speed=')) return;
+    final value = line.substring('speed='.length).trim();
+    final speed = value.endsWith('x')
+        ? double.tryParse(value.substring(0, value.length - 1))
+        : null;
+    _speed = speed != null && speed.isFinite && speed > 0 ? speed : null;
+    _sampleAge
+      ..reset()
+      ..start();
+  }
 
   static Future<_CastEncoder> start(
     String media,
@@ -132,8 +155,12 @@ class _CastEncoder {
       if (outputDuration != null) ...['-t', _seconds(outputDuration)],
       if (outputOffset != null) ...['-output_ts_offset', _seconds(outputOffset)],
       if (outputFile != null) ...[
+        '-progress', 'pipe:1', '-nostats',
         '-movflags', '+faststart', '-f', 'mp4', outputFile.path,
       ] else ...[
+        if (!settings.copyVideo) ...[
+          '-stats_period', '0.25', '-progress', 'pipe:2', '-nostats',
+        ],
         '-muxdelay', '0.35', '-pcr_period', '20', '-f', 'mpegts', 'pipe:1',
       ],
     ]);
@@ -203,6 +230,7 @@ class CastServer {
   final _indexedReads = <Future<void>>{};
   late final _transcodeStarted = Completer<void>();
   _CastEncoder? _preparedEncoder;
+  _CastEncoder? _streamingEncoder;
   File? _indexedFile;
   int _timeSeekRequests = 0;
   int _transcodeRequests = 0;
@@ -224,6 +252,7 @@ class CastServer {
     CastTranscode? transcode,
     Duration? position,
     bool indexCopy = false,
+    CastPreparation? preparation,
   }) async {
     final tracks = page.isEmpty && media.toLowerCase().endsWith('.mkv')
         ? await probeCastLocalTracks(media)
@@ -241,6 +270,7 @@ class CastServer {
       transcode: settings,
       localTracks: tracks,
       indexCopy: indexCopy,
+      preparation: preparation,
     );
   }
 
@@ -281,8 +311,11 @@ class CastServer {
     CastTranscode? transcode,
     CastLocalTracks? localTracks,
     bool indexCopy = false,
+    CastPreparation? preparation,
   }) async {
+    preparation?.check();
     final localAddress = await _resolveLocalAddress(host);
+    preparation?.check();
     final server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
     final instance = CastServer._(
       server,
@@ -302,7 +335,7 @@ class CastServer {
       try {
         final codec = localTracks?.videoCodec;
         if (indexCopy && transcode.copyVideo && (codec == 'h264' || codec == 'hevc')) {
-          instance._indexedFile = await instance._writeIndexedFile(transcode);
+          instance._indexedFile = await instance._writeIndexedFile(transcode, preparation);
         } else {
           instance._preparedEncoder = await instance._startEncoder(transcode);
         }
@@ -345,10 +378,12 @@ class CastServer {
 
   CastTimeSeek? get remoteSeek => _remoteSeek;
   bool get transcodeReachedEnd => _transcodeReachedEnd;
+  double? get transcodeSpeed => _streamingEncoder?.speed;
+  Duration? get sourceDuration => transcode?.sourceDuration ?? _localTracks?.duration;
 
   Duration? get resourceDuration {
     final settings = transcode;
-    final length = settings?.sourceDuration ?? _localTracks?.duration;
+    final length = sourceDuration;
     if (length == null || settings == null) return length;
     return length > settings.start ? settings.streamTime(length) : null;
   }
@@ -374,6 +409,7 @@ class CastServer {
     Duration? position,
     bool remux = false,
     bool indexCopy = false,
+    CastPreparation? preparation,
   }) async {
     final tracks = _localTracks ??
         (remux ? await probeCastLocalTracks(_media) : null);
@@ -383,7 +419,7 @@ class CastServer {
       position,
       remux: remux,
     );
-    return _forMedia(host, settings, tracks, indexCopy: indexCopy);
+    return _forMedia(host, settings, tracks, indexCopy: indexCopy, preparation: preparation);
   }
 
   Future<CastServer> transcodeFrom(String host, CastTranscode settings) =>
@@ -394,6 +430,7 @@ class CastServer {
     CastTranscode? settings,
     CastLocalTracks? tracks, {
     bool indexCopy = false,
+    CastPreparation? preparation,
   }) => _start(
     media: _media,
     page: _page,
@@ -405,6 +442,7 @@ class CastServer {
     transcode: settings,
     localTracks: tracks,
     indexCopy: indexCopy,
+    preparation: preparation,
   );
 
   Future<void> close() async {
@@ -424,23 +462,68 @@ class CastServer {
     }
   }
 
-  Future<File> _writeIndexedFile(CastTranscode settings) async {
+  Future<File> _writeIndexedFile(CastTranscode settings, CastPreparation? preparation) async {
+    final phase = preparation?.accepted == true ? '电视已接收视频，正在准备兼容文件' : '正在准备兼容文件';
+    preparation?.report('$phase…');
     final directory = await Directory.systemTemp.createTemp('lightly-cast-');
     final output = File.fromUri(directory.uri.resolve('video.mp4'));
     try {
+      final free = availableCastSpace(directory);
+      if (free != null && free < 32 * 1024 * 1024) {
+        throw const CastPreparationException('临时目录可用空间不足，请释放空间后重试');
+      }
+      preparation?.check();
       final process = await _CastEncoder._startProcess(
         _media,
         settings,
         audioStream: _localTracks?.audioStream,
         outputFile: output,
       );
-      unawaited(process.stdout.drain<void>());
+      preparation?.watch(process);
+      final duration = _localTracks?.duration;
+      final remaining = duration == null ? 0 : (duration - settings.start).inMicroseconds;
+      final progress = Stopwatch()..start();
+      var lastTime = -1;
+      var lastPercent = -1;
+      String? failure;
+      final timer = Timer.periodic(const Duration(seconds: 5), (_) {
+        if (progress.elapsed >= const Duration(seconds: 90)) {
+          failure = '生成兼容文件长时间没有进展，请重试';
+        } else if ((availableCastSpace(directory) ?? (1 << 40)) < 16 * 1024 * 1024) {
+          failure = '临时目录可用空间不足，请释放空间后重试';
+        }
+        if (failure != null) process.kill();
+      });
+      final reader = process.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .listen((line) {
+            if (!line.startsWith('out_time_us=')) return;
+            final time = int.tryParse(line.substring('out_time_us='.length));
+            if (time == null || time <= lastTime) return;
+            lastTime = time;
+            progress.reset();
+            if (remaining <= 0 || preparation?.canCancel != true) return;
+            final percent = (time * 100 ~/ remaining).clamp(0, 99);
+            if (lastPercent != percent) {
+              lastPercent = percent;
+              preparation!.report('$phase $percent%');
+            }
+          });
       unawaited(process.stderr.drain<void>());
-      final status = await process.exitCode;
-      if (status != 0 || await output.length() == 0) {
-        throw StateError('无法生成可定位的投屏文件');
+      try {
+        final status = await process.exitCode;
+        preparation?.check();
+        if (failure != null) throw CastPreparationException(failure!);
+        if (status != 0 || await output.length() == 0) {
+          throw const CastPreparationException('无法生成兼容文件，请检查磁盘空间和视频格式');
+        }
+        return output;
+      } finally {
+        timer.cancel();
+        preparation?.watch(null);
+        await reader.cancel();
       }
-      return output;
     } catch (_) {
       await _deleteIndexedFile(output);
       rethrow;
@@ -674,6 +757,7 @@ class CastServer {
   }
 
   void _releaseEncoder(_CastEncoder encoder) {
+    if (identical(_streamingEncoder, encoder)) _streamingEncoder = null;
     if (_encoders.remove(encoder)) encoder.stop();
   }
 
@@ -776,6 +860,7 @@ class CastServer {
     }
     final seekRequest = offset == null ? null : ++_timeSeekRequests;
     final transcodeRequest = ++_transcodeRequests;
+    _streamingEncoder = null;
     _transcodeReachedEnd = false;
     var encoder = _preparedEncoder;
     _preparedEncoder = null;
@@ -790,6 +875,7 @@ class CastServer {
       outputDuration: limit,
     );
     try {
+      if (transcodeRequest == _transcodeRequests) _streamingEncoder = encoder;
       response.add(encoder.firstChunk);
       await response.flush();
       if (offset != null && seekRequest == _timeSeekRequests) {

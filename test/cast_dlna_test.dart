@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:clock/clock.dart' show Clock, withClock;
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:clear_download/cast_preparation.dart';
 import 'package:clear_download/cast_server.dart' show CastTranscodeResolution;
 import 'package:clear_download/dlna_cast.dart';
 import 'package:clear_download/video_playback_records.dart';
@@ -19,6 +21,7 @@ void main() {
     <friendlyName>&#23458;&#21381;&#30005;&#35270;</friendlyName>
     <manufacturer>Xiaomi</manufacturer>
     <modelName>Mi TV 4A</modelName>
+    <UDN>uuid:local-test-tv</UDN>
     <serviceList>
       <service>
         <serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType>
@@ -37,6 +40,404 @@ void main() {
     </serviceList>
   </device>
 </root>''';
+
+  group('renderer lifecycle', () {
+    const source = 'https://video.example.test/movie.mp4?v=1&lang=zh';
+    final manager = CastManager.instance;
+    late CastDevice device;
+    late String fingerprint;
+    late String address;
+    late String state;
+    late String elapsed;
+    late String xml;
+    late bool offline;
+    late bool rejectPlay;
+    final commands = <String>[];
+
+    setUp(() async {
+      final tv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => tv.close(force: true));
+      addTearDown(() async {
+        manager.defaultResolution = CastTranscodeResolution.source;
+        manager.restoreSpeed = manager.restoreVolume = true;
+        await manager.stop();
+      });
+      xml = description;
+      address = source;
+      fingerprint = await CastManager.mediaFingerprint(source);
+      elapsed = '00:00:23';
+      state = 'PAUSED_PLAYBACK';
+      offline = false;
+      rejectPlay = false;
+      commands.clear();
+      device = parseDeviceDescription(
+        description, 'http://127.0.0.1:${tv.port}/description.xml',
+      )!;
+      tv.listen((request) async {
+        final body = await utf8.decoder.bind(request).join();
+        final action = request.headers.value('SOAPACTION')?.split('#').last.replaceAll('"', '');
+        if (action == null) {
+          request.response.write(xml);
+        } else if (offline) {
+          request.response.statusCode = HttpStatus.serviceUnavailable;
+        } else {
+          commands.add(action);
+          if (action == 'SetAVTransportURI') {
+            address = RegExp(r'<CurrentURI>([^<]+)').firstMatch(body)![1]!.replaceAll('&amp;', '&');
+          }
+          if (action == 'Play') {
+            if (rejectPlay) {
+              request.response.statusCode = HttpStatus.internalServerError;
+            } else {
+              state = 'PLAYING';
+            }
+          }
+          if (action == 'Pause') state = 'PAUSED_PLAYBACK';
+          request.response.write(
+            '<response><CurrentTransportState>$state</CurrentTransportState>'
+            '<TrackURI>${escapeXml(address)}</TrackURI><CurrentVolume>37</CurrentVolume>'
+            '<TrackDuration>00:02:00</TrackDuration><RelTime>$elapsed</RelTime></response>',
+          );
+        }
+        await request.response.close();
+      });
+    });
+
+    Future<CastSession?> rejoin() => manager.rejoinDirect(
+      device: CastDevice.fromJson(device.toJson())!,
+      title: 'Movie',
+      mediaFingerprint: fingerprint,
+    );
+
+    Future<CastSession> relay() => manager.start(
+      device: device, media: source, title: 'Movie', webVideo: true, page: '',
+    );
+
+    Future<void> read(CastSession session) async {
+      session.invalidatePoll();
+      await session.checkRenderer();
+    }
+
+    test('MKV download previews read sequentially and recover without recasting', () async {
+      final folder = await Directory.systemTemp.createTemp('cast-preview-');
+      addTearDown(() => folder.delete(recursive: true));
+      final file = File.fromUri(folder.uri.resolve('sample.mkv'));
+      final sample = await Process.run('ffmpeg', [
+        '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25',
+        '-t', '2', '-c:v', 'libx264', '-preset', 'ultrafast', file.path,
+      ]);
+      expect(sample.exitCode, 0, reason: '${sample.stderr}');
+      final bytes = await file.readAsBytes();
+      final preview = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => preview.close(force: true));
+      final ranges = <String?>[];
+      var ready = false;
+      preview.listen((request) async {
+        final range = request.headers.value(HttpHeaders.rangeHeader);
+        ranges.add(range);
+        if (!ready || range != null) {
+          request.response.statusCode = HttpStatus.serviceUnavailable;
+        } else {
+          request.response.contentLength = bytes.length;
+          request.response.add(bytes);
+        }
+        await request.response.close();
+      });
+      final session = await manager.start(
+        device: device,
+        media: 'http://127.0.0.1:${preview.port}/preview/http-test/fixture',
+        page: '',
+        title: '第1期 上.MKV',
+      );
+      final playing = session.mediaUrl;
+      commands.clear();
+      var now = DateTime(2026);
+      await withClock(Clock(() => now), () async {
+        final first = session.videoFormat;
+        expect(session.videoFormat, same(first));
+        expect(await first, isNull);
+        now = now.add(const Duration(seconds: 9));
+        expect(session.videoFormat, same(first));
+        expect(ranges, [null]);
+        ready = true;
+        now = now.add(const Duration(seconds: 1));
+        final retry = session.videoFormat;
+        expect(session.videoFormat, same(retry));
+        final info = await retry;
+        expect((info?.width, info?.height, info?.fps), (320, 180, 25.0));
+        expect(info?.bitrate, greaterThan(0));
+        expect(info?.totalBitrate, isTrue);
+        now = now.add(const Duration(hours: 1));
+        session.retryVideoFormat();
+        expect(session.videoFormat, same(retry));
+        expect(ranges, [null, null]);
+      });
+      expect(session.mediaUrl, playing);
+      expect(commands, everyElement(startsWith('Get')));
+    }, skip: Platform.environment['LIGHTLY_TEST_TRANSCODE'] != '1');
+
+    test('download preview has a retry limit and permits a manual retry', () async {
+      final preview = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => preview.close(force: true));
+      final ranges = <String?>[];
+      preview.listen((request) async {
+        ranges.add(request.headers.value(HttpHeaders.rangeHeader));
+        request.response.statusCode = HttpStatus.serviceUnavailable;
+        await request.response.close();
+      });
+      final session = await manager.start(
+        device: device,
+        media: 'http://127.0.0.1:${preview.port}/preview/http-test/fixture',
+        page: '',
+        title: 'movie.mp4',
+      );
+      var now = DateTime(2026);
+      await withClock(Clock(() => now), () async {
+        for (var i = 0; i < 6; i++) {
+          expect(await session.videoFormat, isNull);
+          now = now.add(const Duration(minutes: 10));
+        }
+        expect(ranges, List.filled(4, 'bytes=0-'));
+        session.retryVideoFormat();
+        final retry = session.videoFormat;
+        session.retryVideoFormat();
+        expect(session.videoFormat, same(retry));
+        expect(await retry, isNull);
+        expect(ranges, hasLength(5));
+      });
+    }, skip: Platform.environment['LIGHTLY_TEST_TRANSCODE'] != '1');
+
+    test('reattaches read-only to a paused direct stream and verifies each command', () async {
+      expect(fingerprint, isNot(contains(source)));
+      elapsed = '00:02:00';
+      final session = (await rejoin())!;
+      expect(session.webMode, WebCastMode.direct);
+      expect(session.mediaUrl, source);
+      expect(session.cachedSourcePosition, const Duration(minutes: 2));
+      expect(session.diagnostics.transport, 'PAUSED_PLAYBACK');
+      expect(session.diagnostics.latencyMs, isNonNegative);
+      expect(await rejoin(), isNull);
+      await read(session);
+      await read(session);
+      expect(manager.session, same(session));
+      expect(commands, everyElement(startsWith('Get')));
+      address = '$source&different=1';
+      await expectLater(session.resume(), throwsStateError);
+      await manager.stop(expected: session);
+      expect(commands, everyElement(startsWith('Get')));
+    });
+
+    test('detaching an abandoned rejoin is silent and ignores subsequent sessions', () async {
+      final abandoned = (await rejoin())!;
+      await manager.detach(expected: abandoned);
+      expect(manager.session, isNull);
+      expect(abandoned.active, isFalse);
+      final current = (await rejoin())!;
+      await manager.detach(expected: abandoned);
+      expect(manager.session, same(current));
+      expect(commands, everyElement(startsWith('Get')));
+    });
+
+    test('unbound standalone remote stays available at the end of playback', () async {
+      final session = await relay();
+      await read(session);
+      state = 'STOPPED';
+      elapsed = '00:02:00';
+      await read(session);
+      await read(session);
+      expect(session.reachedEnd, isTrue);
+      expect(session.active, isTrue);
+      expect(manager.session, same(session));
+      await session.resume();
+      expect(session.reachedEnd, isFalse);
+      expect(state, 'PLAYING');
+    });
+
+    test('refuses changed or unidentifiable devices, media and stopped playback', () async {
+      xml = description.replaceAll('uuid:local-test-tv', 'uuid:other-tv');
+      expect(await rejoin(), isNull);
+      xml = description.replaceAll('<UDN>uuid:local-test-tv</UDN>', '');
+      expect(await rejoin(), isNull);
+      expect(commands, isEmpty);
+      xml = description;
+      address = '';
+      expect(await rejoin(), isNull);
+      address = source.replaceAll('lang=zh', 'lang=en');
+      expect(await rejoin(), isNull);
+      address = source;
+      state = 'STOPPED';
+      expect(await rejoin(), isNull);
+      expect(commands, everyElement(startsWith('Get')));
+      expect(manager.session, isNull);
+    });
+
+    test('relay detects another controller, tolerating a single stale URI', () async {
+      final session = await relay();
+      final endings = <CastEndReason>[];
+      session.onEnded = endings.add;
+      await read(session);
+      final ours = address;
+      commands.clear();
+      address = source;
+      await read(session);
+      address = ours;
+      await read(session);
+      expect(endings, isEmpty);
+      address = source;
+      elapsed = '00:01:05';
+      await read(session);
+      await read(session);
+      expect(endings, [CastEndReason.replaced]);
+      expect(session.active, isFalse);
+      expect(session.cachedSourcePosition, const Duration(seconds: 23));
+      expect(manager.session, isNull);
+      expect(commands, everyElement(startsWith('Get')));
+    });
+
+    test('changed local media cannot be paused or trigger an unwanted next episode', () async {
+      final directory = await Directory.systemTemp.createTemp('lightly-cast-switch-');
+      addTearDown(() => directory.delete(recursive: true));
+      final first = await File.fromUri(directory.uri.resolve('1.mp4')).writeAsBytes([1]);
+      await File.fromUri(directory.uri.resolve('2.mp4')).writeAsBytes([2]);
+      final session = await manager.start(
+        device: device, media: first.path, title: '1.mp4', page: '',
+        playlist: await VideoPlaylist.load(first.path),
+      );
+      elapsed = '00:01:59';
+      await read(session);
+      commands.clear();
+      final endings = <CastEndReason>[];
+      session.onEnded = endings.add;
+      address = Uri.parse(address).replace(host: 'other.example.test').toString();
+      await expectLater(session.pause(), throwsStateError);
+      await expectLater(session.setVolume(90), throwsStateError);
+      state = 'STOPPED';
+      await read(session);
+      await read(session);
+      expect(endings, [CastEndReason.replaced]);
+      expect(session.playlist!.currentIndex, 0);
+      expect(commands, everyElement(startsWith('Get')));
+    });
+
+    for (final scenario in ['missing', 'changed', 'rejected', 'success']) {
+      test('bound auto-advance handles $scenario once and releases failed casts', () async {
+        final directory = await Directory.systemTemp.createTemp('lightly-cast-end-');
+        addTearDown(() => directory.delete(recursive: true));
+        final first = await File.fromUri(directory.uri.resolve('1.mp4')).writeAsBytes([1]);
+        final second = await File.fromUri(directory.uri.resolve('2.mp4')).writeAsBytes([2]);
+        final playlist = (await VideoPlaylist.load(first.path))!;
+        var checks = 0;
+        playlist.verifyMedia = (_) async {
+          checks++;
+          return scenario != 'changed';
+        };
+        final session = await manager.start(
+          device: device, media: first.path, title: '1.mp4', page: '', playlist: playlist,
+        );
+        final endings = <CastEndReason>[];
+        session.onEnded = endings.add;
+        await read(session);
+        commands.clear();
+        if (scenario == 'missing') await second.delete();
+        rejectPlay = scenario == 'rejected';
+        state = 'STOPPED';
+        elapsed = '00:02:00';
+        await read(session);
+        await read(session);
+        await read(session);
+        await read(session);
+        expect(checks, scenario == 'missing' ? 0 : 1);
+        final sent = scenario == 'success' || scenario == 'rejected';
+        expect(commands.where((c) => c == 'Play'), hasLength(sent ? 1 : 0));
+        expect(commands, isNot(contains('Stop')));
+        if (scenario == 'success') {
+          expect(endings, isEmpty);
+          expect(session.media, second.path);
+          expect(session.active, isTrue);
+          expect(manager.session, same(session));
+        } else {
+          expect(endings, [CastEndReason.nextUnavailable]);
+          expect(session.playlistError, contains(switch (scenario) {
+            'missing' => '文件不存在',
+            'changed' => '文件已变更',
+            _ => '电视未接受',
+          }));
+          expect(session.active, isFalse);
+          expect(session.switching, isFalse);
+          expect(manager.session, isNull);
+        }
+      });
+    }
+
+    test('web cast completes without an open remote or playlist', () async {
+      final session = await relay();
+      final finished = Completer<CastEndReason>();
+      session.onEnded = finished.complete;
+      await read(session);
+      elapsed = '00:02:00';
+      state = 'STOPPED';
+      expect(await finished.future.timeout(const Duration(seconds: 7)), CastEndReason.completed);
+      expect(manager.session, isNull);
+      expect(commands, isNot(contains('Stop')));
+    });
+
+    test('renderer stop preserves position without sending another Stop', () async {
+      final session = await relay();
+      final endings = <CastEndReason>[];
+      session.onEnded = endings.add;
+      await read(session);
+      state = 'STOPPED';
+      await read(session);
+      await read(session);
+      expect(endings, [CastEndReason.stopped]);
+      expect(session.cachedSourcePosition, const Duration(seconds: 23));
+      expect(commands, isNot(contains('Stop')));
+    });
+
+    test('read-only recovery survives brief outages and releases on sustained loss', () async {
+      final session = (await rejoin())!;
+      final endings = <CastEndReason>[];
+      session.onEnded = endings.add;
+      offline = true;
+      await read(session);
+      expect(session.diagnostics.consecutiveFailures, 1);
+      expect(session.diagnostics.reconnecting, isTrue);
+      offline = false;
+      await read(session);
+      expect(session.diagnostics.consecutiveFailures, 0);
+      expect(session.diagnostics.lastResponse, isNotNull);
+      expect(session.diagnostics.reconnecting, isFalse);
+      expect(endings, isEmpty);
+      offline = true;
+      await read(session);
+      await withClock(Clock.fixed(DateTime.now().add(const Duration(minutes: 2))),
+          () => read(session));
+      expect(endings, [CastEndReason.disconnected]);
+      expect(manager.session, isNull);
+      expect(commands, everyElement(startsWith('Get')));
+    });
+
+    test('explicit resolution overrides defaults and restore switches are independent', () async {
+      manager.defaultResolution = CastTranscodeResolution.compatible;
+      manager.restoreSpeed = false;
+      manager.restoreVolume = false;
+      const settings = (speed: CastPlaybackSpeed.fast, volume: 13);
+      final first = await manager.start(
+        device: device, media: source, title: 'Movie', page: '', initialSettings: settings,
+      );
+      expect(first.transcodeResolution, CastTranscodeResolution.compatible);
+      expect(first.playbackSpeed, CastPlaybackSpeed.normal);
+      expect(commands, isNot(contains('SetVolume')));
+      manager.restoreVolume = true;
+      final second = await manager.start(
+        device: device, media: source, title: 'Movie', page: '', initialSettings: settings,
+        initialResolution: CastTranscodeResolution.source,
+      );
+      expect(second.transcodeResolution, CastTranscodeResolution.source);
+      expect(second.cachedVolume, 13);
+      expect(commands.where((action) => action == 'SetVolume'), hasLength(1));
+    });
+  });
 
   test('web cast switches the TV address and restores a rejected route', () async {
     final tv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -241,6 +642,270 @@ void main() {
 
   test('formats a clock position for AVTransport', () {
     expect(escapeXml('a&b<c>"d"'), 'a&amp;b&lt;c&gt;&quot;d&quot;');
+  });
+
+  test('cancelling a queued cast leaves the active session intact', () async {
+    final renderer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => renderer.close(force: true));
+    final commands = <String>[];
+    renderer.listen((request) async {
+      commands.add(request.headers.value('SOAPACTION')!.split('#').last.replaceAll('"', ''));
+      await request.drain<void>();
+      request.response.write('<response><RelTime>00:01:00</RelTime></response>');
+      await request.response.close();
+    });
+    final device = parseDeviceDescription(
+      description,
+      'http://127.0.0.1:${renderer.port}/description.xml',
+    )!;
+    final manager = CastManager.instance;
+    addTearDown(manager.stop);
+    const media = 'https://example.invalid/clip.mp4';
+    final current = await manager.start(device: device, media: media, page: '', title: 'A');
+    late CastPreparation request;
+    request = CastPreparation((stage) {
+      if (stage.contains('正在检查视频格式')) request.cancel();
+    });
+    await expectLater(
+      manager.start(
+        device: device,
+        media: media,
+        page: '',
+        title: 'B',
+        resumeActiveMedia: true,
+        preparation: request,
+      ),
+      throwsA(isA<CastPreparationException>()),
+    );
+    expect(manager.session, same(current));
+    expect(current.active, isTrue);
+    expect(commands, isNot(contains('Stop')));
+    final waiting = CastPreparation((_) {});
+    final pending = waiting.waitForClient(Completer<void>().future);
+    waiting.cancel();
+    await expectLater(pending, throwsA(isA<CastPreparationException>()));
+  });
+
+  test('picker hands off before volume and Stop does not wait for GetVolume', () async {
+    final renderer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => renderer.close(force: true));
+    final setting = Completer<void>();
+    final release = Completer<void>();
+    final stopped = Completer<void>();
+    final queried = Completer<void>();
+    final releaseQuery = Completer<void>();
+    final manager = CastManager.instance;
+    addTearDown(() async {
+      if (!release.isCompleted) release.complete();
+      if (!releaseQuery.isCompleted) releaseQuery.complete();
+      await manager.stop();
+    });
+    renderer.listen((request) async {
+      final action = request.headers.value('SOAPACTION')!.split('#').last.replaceAll('"', '');
+      await request.drain<void>();
+      if (action == 'SetVolume') {
+        setting.complete();
+        await release.future;
+      }
+      if (action == 'GetVolume') {
+        queried.complete();
+        await releaseQuery.future;
+      }
+      if (action == 'Stop') stopped.complete();
+      request.response.write('<response><RelTime>00:00:45</RelTime>'
+          '<CurrentVolume>78</CurrentVolume></response>');
+      await request.response.close();
+    });
+    int? lastPosition;
+    int? lastVolume;
+    final start = manager.start(
+      device: parseDeviceDescription(description, 'http://127.0.0.1:${renderer.port}/description.xml')!,
+      media: 'https://example.invalid/clip.mp4',
+      title: 'clip',
+      page: '',
+      preparation: CastPreparation((_) {}),
+      initialSettings: (speed: CastPlaybackSpeed.normal, volume: 44),
+      savePlayback: (_, position, settings) {
+        lastPosition = position;
+        lastVolume = settings.volume;
+      },
+    );
+    await setting.future.timeout(const Duration(seconds: 5));
+    final session = await start.timeout(const Duration(seconds: 1));
+    expect(session.restoringSettings, isTrue);
+    release.complete();
+    await session.settingsReady;
+    expect(session.restoringSettings, isFalse);
+    final finish = manager.stop(expected: session);
+    await queried.future.timeout(const Duration(seconds: 1));
+    await stopped.future.timeout(const Duration(seconds: 1));
+    await finish.timeout(const Duration(seconds: 1));
+    expect(lastVolume, 44);
+    expect(lastPosition, 45000);
+    releaseQuery.complete();
+  });
+
+  test('recasting can cancel or resume while the TV withholds GetVolume', () async {
+    final renderer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => renderer.close(force: true));
+    final requested = Completer<void>();
+    final release = Completer<void>();
+    final commands = <String>[];
+    renderer.listen((request) async {
+      final action = request.headers.value('SOAPACTION')!.split('#').last.replaceAll('"', '');
+      await request.drain<void>();
+      commands.add(action);
+      if (action == 'GetVolume') {
+        if (!requested.isCompleted) requested.complete();
+        await release.future;
+      }
+      request.response.write('<response><RelTime>00:00:25</RelTime>'
+          '<TrackDuration>00:05:00</TrackDuration><CurrentVolume>52</CurrentVolume>'
+          '<CurrentTransportState>PLAYING</CurrentTransportState></response>');
+      await request.response.close();
+    });
+    final directory = Directory.systemTemp.createTempSync('lightly-recast-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final file = File.fromUri(directory.uri.resolve('sample.mp4'))..createSync();
+    final device = parseDeviceDescription(
+      description,
+      'http://127.0.0.1:${renderer.port}/description.xml',
+    )!;
+    final manager = CastManager.instance;
+    addTearDown(() async {
+      if (!release.isCompleted) release.complete();
+      await manager.stop();
+    });
+    Future<CastSession> start([CastPreparation? preparation]) => manager.start(
+      device: device,
+      media: file.path,
+      page: '',
+      title: 'sample',
+      resumeActiveMedia: true,
+      preparation: preparation,
+    );
+    final original = await start();
+    final stages = <String>[];
+    final preparation = CastPreparation(stages.add);
+    final first = start(preparation);
+    await requested.future.timeout(const Duration(seconds: 2));
+    expect(stages.last, contains('当前投屏进度'));
+    preparation.cancel();
+    await expectLater(
+      first.timeout(const Duration(seconds: 1)),
+      throwsA(isA<CastPreparationException>()),
+    );
+    expect(manager.session, same(original));
+    expect(original.active, isTrue);
+    expect(commands, isNot(contains('Stop')));
+
+    final replay = await start(CastPreparation((_) {})).timeout(const Duration(seconds: 3));
+    expect(manager.session, same(replay));
+    expect(replay.cachedSourcePosition, const Duration(seconds: 25));
+    expect(original.active, isFalse);
+    expect(commands.where((command) => command == 'Stop'), hasLength(1));
+    expect(release.isCompleted, isFalse);
+  });
+
+  test('episode changes verify files and keep duration tied to the playing video', () async {
+    final directory = Directory.systemTemp.createTempSync('lightly-episode-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final first = File.fromUri(directory.uri.resolve('1.mp4'))..createSync();
+    final second = File.fromUri(directory.uri.resolve('2.mp4'))..createSync();
+    final playlist = (await VideoPlaylist.load(first.path))!;
+    final checked = <String>[];
+    var allow = false;
+    playlist.verifyMedia = (path) async {
+      checked.add(path);
+      return allow;
+    };
+    final renderer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => renderer.close(force: true));
+    var switches = 0;
+    renderer.listen((request) async {
+      final action = request.headers.value('SOAPACTION')!.split('#').last.replaceAll('"', '');
+      await request.drain<void>();
+      if (action == 'SetAVTransportURI') switches++;
+      final duration = switches == 1 ? '00:10:00' : '00:02:00';
+      request.response.write('<response><TrackDuration>$duration</TrackDuration>'
+          '<CurrentTransportState>PLAYING</CurrentTransportState>'
+          '<RelTime>00:00:10</RelTime></response>');
+      await request.response.close();
+    });
+    final manager = CastManager.instance;
+    addTearDown(manager.stop);
+    final session = await manager.start(
+      device: parseDeviceDescription(
+        description,
+        'http://127.0.0.1:${renderer.port}/description.xml',
+      )!,
+      media: first.path,
+      page: '',
+      title: '1.mp4',
+      playlist: playlist,
+    );
+    await session.positionInfo();
+    expect(session.cachedSourceDuration, const Duration(minutes: 10));
+    File.fromUri(directory.uri.resolve('3.mp4')).createSync();
+    await session.refreshPlaylist();
+    expect(session.playlist!.items, hasLength(3));
+    await session.playPlaylistItem(1);
+    expect(checked, [second.path]);
+    expect(session.playlistError, '文件已变更，请从播放记录重新确认');
+    expect(session.active, isTrue);
+    expect(session.switching, isFalse);
+    expect(session.media, first.path);
+    expect(session.cachedSourceDuration, const Duration(minutes: 10));
+    expect(switches, 1);
+    allow = true;
+    await session.playPlaylistItem(1);
+    expect(checked, [second.path, second.path]);
+    expect(session.playlistError, isNull);
+    expect(session.media, second.path);
+    expect(session.cachedSourceDuration, isNull);
+    await session.positionInfo();
+    expect(session.cachedSourceDuration, const Duration(minutes: 2));
+    expect(switches, 2);
+  });
+
+  test('a TV rejecting volume can retry without restarting playback', () async {
+    final renderer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => renderer.close(force: true));
+    var plays = 0;
+    var attempts = 0;
+    renderer.listen((request) async {
+      final action = request.headers.value('SOAPACTION')!.split('#').last.replaceAll('"', '');
+      await request.drain<void>();
+      if (action == 'Play') plays++;
+      if (action == 'SetVolume' && ++attempts == 1) {
+        request.response.statusCode = HttpStatus.internalServerError;
+      }
+      request.response.write('<response><CurrentVolume>44</CurrentVolume></response>');
+      await request.response.close();
+    });
+    final manager = CastManager.instance;
+    addTearDown(manager.stop);
+    final stages = <String>[];
+    final session = await manager.start(
+      device: parseDeviceDescription(
+        description,
+        'http://127.0.0.1:${renderer.port}/description.xml',
+      )!,
+      media: 'https://example.invalid/clip.mp4',
+      title: 'A',
+      page: '',
+      preparation: CastPreparation(stages.add),
+      initialSettings: (speed: CastPlaybackSpeed.normal, volume: 44),
+    );
+    expect(session.restoringSettings, isTrue);
+    await session.settingsReady;
+    expect(session.restoringSettings, isFalse);
+    expect(session.restoreWarning, contains('音量 44%'));
+    expect(session.active, isTrue);
+    await session.retryRestore();
+    expect(session.restoreWarning, isNull);
+    expect(attempts, 2);
+    expect(plays, 1);
   });
 
   test('confirms the player position before starting a local cast session', () async {
@@ -1108,8 +1773,9 @@ void main() {
         }
         if (action == 'GetPositionInfo' &&
             clock == '00:00:59' &&
-            !sampledNearEnd.isCompleted)
+            !sampledNearEnd.isCompleted) {
           sampledNearEnd.complete();
+        }
         response.write(
           '<response><CurrentTransportState>$transport</CurrentTransportState>'
           '<CurrentSpeed>${playedSpeeds.lastOrNull ?? '1'}</CurrentSpeed>'
@@ -1179,8 +1845,9 @@ void main() {
     await sampledNearEnd.future.timeout(const Duration(seconds: 5));
     final advanced = Completer<void>();
     void checkEpisode() {
-      if (session.media == files.last.path && !advanced.isCompleted)
+      if (session.media == files.last.path && !advanced.isCompleted) {
         advanced.complete();
+      }
     }
 
     session.addListener(checkEpisode);

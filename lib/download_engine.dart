@@ -247,12 +247,14 @@ class DownloadEngine {
 
   Future<String> add(
     String source, {
+    String? submissionId,
     String? directory,
     int connections = 8,
     String? sha256,
     String? filename,
   }) async {
     final options = <String, String>{
+      if (submissionId != null) 'submissionId': submissionId,
       if (directory != null) 'dir': directory,
       'split': '${connections.clamp(1, DownloadSettings.maxTaskConnections)}',
       if (sha256 != null && sha256.isNotEmpty) 'sha256': sha256,
@@ -267,6 +269,7 @@ class DownloadEngine {
 
   Future<String> addDouyinVideo(
     String source, {
+    String? submissionId,
     required String directory,
     required int connections,
     required String title,
@@ -276,6 +279,7 @@ class DownloadEngine {
             {
               'dir': directory,
               'split': '${connections.clamp(1, DownloadSettings.maxTaskConnections)}',
+              if (submissionId != null) 'submissionId': submissionId,
               'douyinTitle': title,
             },
           ])
@@ -283,6 +287,7 @@ class DownloadEngine {
 
   Future<String> addBilibiliVideo(
     String source, {
+    String? submissionId,
     required String directory,
     required int connections,
     required String title,
@@ -294,6 +299,7 @@ class DownloadEngine {
             {
               'dir': directory,
               'split': '${connections.clamp(1, DownloadSettings.maxTaskConnections)}',
+              if (submissionId != null) 'submissionId': submissionId,
               'bilibiliTitle': title,
               if (audio != null) 'bilibiliAudio': audio,
               if (audioBackups.isNotEmpty) 'bilibiliAudioBackups': audioBackups,
@@ -323,6 +329,7 @@ class DownloadEngine {
 
   Future<String> addQuarkFile(
     String source, {
+    String? submissionId,
     required String directory,
     required int connections,
     required QuarkShareSession? session,
@@ -333,6 +340,7 @@ class DownloadEngine {
             {
               'dir': directory,
               'split': '${connections.clamp(1, DownloadSettings.maxTaskConnections)}',
+              if (submissionId != null) 'submissionId': submissionId,
             },
             _quarkFileInfo(session, file),
           ])
@@ -340,6 +348,7 @@ class DownloadEngine {
 
   Future<String> addCloudShareFile(
     String source, {
+    String? submissionId,
     required String directory,
     required int connections,
     required String passcode,
@@ -350,6 +359,7 @@ class DownloadEngine {
             {
               'dir': directory,
               'split': '${connections.clamp(1, DownloadSettings.maxTaskConnections)}',
+              if (submissionId != null) 'submissionId': submissionId,
             },
             _cloudShareFile(file, passcode),
           ])
@@ -433,14 +443,34 @@ class DownloadEngine {
     return [...active, ...waiting];
   }
 
+  // Unknown IDs are queried individually to distinguish a missing task from
+  // an older engine that has no batch endpoint.
+  Future<Map<String, Map<String, dynamic>>> httpProgress(List<String> ids) async {
+    if (ids.isEmpty || _ready == null) return const {};
+    final updates = await call('tellHttpProgress', [ids]) as List;
+    return {
+      for (final update in updates.whereType<Map<String, dynamic>>())
+        update['gid'] as String: update,
+    };
+  }
+
   Future<Map<String, dynamic>> status(String gid) async {
     try {
       if (gid.startsWith('amule-')) return await _amule.status(gid);
       if (gid.startsWith('ed2k-')) throw const DownloadTaskNotFound();
-      return Map<String, dynamic>.from(await call('tellStatus', [gid]));
+      return Map<String, dynamic>.from(
+        await call('tellStatus', [gid, if (gid.startsWith('http-')) 'summary']),
+      );
     } on Ed2kTaskMissing {
       throw const DownloadTaskNotFound();
     }
+  }
+
+  Future<Map<String, dynamic>> diagnostics(String gid) async =>
+      Map<String, dynamic>.from(await call('tellStatus', [gid]));
+
+  Future<void> removeHttpFiles(String gid) async {
+    await call('removeHttpFiles', [gid]);
   }
 
   Future<Uri> previewUri(String gid) async {

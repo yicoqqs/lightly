@@ -2,8 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:clock/clock.dart';
+import 'package:cryptography/cryptography.dart' show Sha256;
 import 'package:flutter/foundation.dart';
 
+import 'cast_preparation.dart';
 import 'cast_server.dart';
 import 'cast_video_format.dart';
 import 'video_playlist.dart';
@@ -17,6 +20,7 @@ class CastDevice {
     required this.location,
     required this.controlUrl,
     required this.serviceType,
+    this.udn,
     this.renderingControlUrl,
     this.renderingControlType,
   });
@@ -27,6 +31,7 @@ class CastDevice {
   final Uri location;
   final Uri controlUrl;
   final String serviceType;
+  final String? udn;
   final Uri? renderingControlUrl;
   final String? renderingControlType;
 
@@ -39,6 +44,7 @@ class CastDevice {
     'location': location.toString(),
     'controlUrl': controlUrl.toString(),
     'serviceType': serviceType,
+    if (udn != null) 'udn': udn,
     'renderingControlUrl': renderingControlUrl?.toString(),
     'renderingControlType': renderingControlType,
   };
@@ -56,9 +62,11 @@ class CastDevice {
       serviceType:
           json['serviceType'] as String? ??
           'urn:schemas-upnp-org:service:AVTransport:1',
-      renderingControlUrl: Uri.tryParse(
-        json['renderingControlUrl'] as String? ?? '',
-      ),
+      udn: json['udn'] as String?,
+      renderingControlUrl: switch (json['renderingControlUrl']) {
+        String url when url.isNotEmpty => Uri.tryParse(url),
+        _ => null,
+      },
       renderingControlType: json['renderingControlType'] as String?,
     );
   }
@@ -318,6 +326,7 @@ CastDevice? parseDeviceDescription(String xml, String location) {
   final name = _unescape(_tag(xml, 'friendlyName'))?.trim();
   return CastDevice(
     name: name == null || name.isEmpty ? base.host : name,
+    udn: _unescape(_tag(xml, 'UDN'))?.trim(),
     model: _unescape(_tag(xml, 'modelName')) ?? '',
     manufacturer: _unescape(_tag(xml, 'manufacturer')) ?? '',
     location: base,
@@ -496,15 +505,19 @@ class DlnaController {
     Duration position, {
     Uri? expectedTrack,
     Duration? previousPosition,
+    CastPreparation? preparation,
   }) async {
     final target = Duration(seconds: position.inSeconds);
     try {
+      preparation?.check();
       await seek(target);
       for (var attempt = 0; attempt < 4; attempt++) {
         if (attempt > 0) {
           await Future<void>.delayed(const Duration(milliseconds: 350));
         }
+        preparation?.check();
         final info = await positionInfo();
+        preparation?.check();
         final track = info.track;
         if (expectedTrack != null &&
             track != null &&
@@ -531,13 +544,20 @@ class DlnaController {
     CastServer server,
     Duration position, {
     bool retryWhileLoading = false,
+    CastPreparation? preparation,
   }) async {
     await Future<void>.delayed(const Duration(milliseconds: 700));
+    preparation?.check();
     final track = Uri.parse(server.playUrl);
-    var actual = await _seekAndReadPosition(position, expectedTrack: track);
+    var actual = await _seekAndReadPosition(
+      position, expectedTrack: track, preparation: preparation,
+    );
     if (actual == null && retryWhileLoading) {
       await Future<void>.delayed(const Duration(milliseconds: 350));
-      actual = await _seekAndReadPosition(position, expectedTrack: track);
+      preparation?.check();
+      actual = await _seekAndReadPosition(
+        position, expectedTrack: track, preparation: preparation,
+      );
     }
     if (actual == null) throw const _CastPositionNotConfirmed();
     return actual;
@@ -743,6 +763,17 @@ Future<void> _releaseCastDevice(
 
 enum WebCastMode { original, direct }
 
+/// Only events observed on the renderer. User-initiated Stop has its own flow.
+enum CastEndReason { completed, stopped, replaced, disconnected, nextUnavailable }
+
+typedef CastDiagnostics = ({
+  String transport,
+  int consecutiveFailures,
+  DateTime? lastResponse,
+  bool reconnecting,
+  int? latencyMs,
+});
+
 Uri? _webMediaUri(String media) {
   final uri = Uri.tryParse(media);
   return uri != null &&
@@ -815,6 +846,41 @@ class _CastStreamClock {
   }
 }
 
+// The remote, playlist and checkpoint timers often fire in the same frame.
+// Share only periodic reads. Commands and the final checkpoint read directly.
+class _PollReading<T> {
+  Future<T>? _reading;
+  final _age = clock.stopwatch();
+
+  Future<T> read(Future<T> Function() query) {
+    final pending = _reading;
+    if (pending != null && (!_age.isRunning || _age.elapsedMilliseconds < 400)) {
+      return pending;
+    }
+    _age
+      ..stop()
+      ..reset();
+    return _reading = query().whenComplete(_age.start);
+  }
+}
+
+class _CastPoll {
+  final position = _PollReading<CastPositionInfo>();
+  final transport = _PollReading<String>();
+  final volume = _PollReading<int?>();
+}
+
+extension CastSessionPolling on CastSession {
+  static final _readings = Expando<_CastPoll>();
+  _CastPoll get _poll => _readings[this] ??= _CastPoll();
+
+  Future<CastPositionInfo> pollPosition() => _poll.position.read(positionInfo);
+  Future<String> pollTransport() => _poll.transport.read(transportState);
+  Future<int?> pollVolume() => _poll.volume.read(getVolume);
+
+  void invalidatePoll() => _readings[this] = null;
+}
+
 /// One active cast: the local media server plus the renderer session.
 class CastSession extends ChangeNotifier {
   CastSession._(
@@ -825,6 +891,8 @@ class CastSession extends ChangeNotifier {
     required String title,
     required Duration? position,
     required bool webVideo,
+    required CastTranscodeResolution resolution,
+    String? rejoinedState,
     Future<void> Function()? disposeMedia,
     VideoPlaylist? playlist,
     int Function(String)? resumePosition,
@@ -834,18 +902,22 @@ class CastSession extends ChangeNotifier {
        _media = media,
        _title = title,
        _lastPosition = position,
-       _webMode = webVideo ? WebCastMode.original : null,
+       _transcodeResolution = resolution,
+       _webMode = rejoinedState != null
+           ? WebCastMode.direct
+           : webVideo ? WebCastMode.original : null,
        _directUrl = webVideo ? _directMediaUrl(media, page) : null,
        _disposeMedia = disposeMedia,
        _resumePosition = resumePosition,
        _savePlayback = savePlayback,
        _onPlaybackStarted = onPlaybackStarted {
-    _setTransportState('PLAYING');
-    if (playlist != null) {
-      _endWatch = Timer.periodic(const Duration(seconds: 2), (_) {
-        unawaited(_checkEnd());
-      });
-    }
+    _setTransportState(rejoinedState ?? 'PLAYING');
+    _sawPlayback = rejoinedState != null;
+    _pausedByApp = rejoinedState == 'PAUSED_PLAYBACK';
+    _rejoined = rejoinedState != null;
+    _endWatch = Timer.periodic(const Duration(seconds: 2), (_) {
+      unawaited(checkRenderer());
+    });
     if (savePlayback != null) {
       _progressWatch = Timer.periodic(const Duration(seconds: 5), (_) {
         unawaited(_savePeriodicProgress());
@@ -864,6 +936,9 @@ class CastSession extends ChangeNotifier {
   final String? _directUrl;
   WebCastMode? _webMode;
   Future<CastVideoFormat?>? _videoFormat;
+  DateTime? _formatFailedAt;
+  int _formatRetries = 0;
+  static const _previewRetrySeconds = [10, 60, 180];
   String _media;
   String _title;
   Duration? _lastPosition;
@@ -878,11 +953,11 @@ class CastSession extends ChangeNotifier {
   String? _lastTransport;
   final _streamClock = _CastStreamClock();
   CastPlaybackSpeed _playbackSpeed = CastPlaybackSpeed.normal;
-  CastTranscodeResolution _transcodeResolution =
-      CastTranscodeResolution.source;
+  CastTranscodeResolution _transcodeResolution;
   Timer? _endWatch;
   Timer? _progressWatch;
-  ({int? positionMs, CastPlaybackSettings settings})? _lastSavedPlayback;
+  ({int? positionMs, Duration? duration, CastPlaybackSettings settings})?
+      _lastSavedPlayback;
   Future<void>? _pendingChange;
   bool _closing = false;
   bool _checkingEnd = false;
@@ -893,12 +968,33 @@ class CastSession extends ChangeNotifier {
   bool _handledEnd = false;
   String? _pendingEpisodeTitle;
   String? _playlistError;
+  int _failures = 0;
+  DateTime? _lostAt;
+  DateTime? _lastResponse;
+  int? _latencyMs;
+  int _stoppedChecks = 0;
+  int? _foreignSample;
+  int _trackSample = 0;
+  bool _anotherTrack = false;
+  bool _lastTrackVerified = false;
+  bool _rejoined = false;
+
+  void Function(CastEndReason reason)? onEnded;
+  int? get cachedVolume => _lastVolume;
+  CastDiagnostics get diagnostics => (
+    transport: _lastTransport ?? '',
+    consecutiveFailures: _failures,
+    lastResponse: _lastResponse,
+    reconnecting: _failures > 0 || _anotherTrack,
+    latencyMs: _latencyMs,
+  );
 
   CastDevice get device => _controller.device;
   String get mediaUrl => _webMode == WebCastMode.direct ? _directUrl! : _server.playUrl;
   String get media => _media;
   String get title => _title;
   Duration? get cachedSourcePosition => _cachedPlaybackPosition();
+  Duration? get cachedSourceDuration => _lastDuration ?? _server.sourceDuration;
   bool get active => !_closing;
   bool get switching => _pendingChange != null;
   String? get pendingEpisodeTitle => _pendingEpisodeTitle;
@@ -916,23 +1012,56 @@ class CastSession extends ChangeNotifier {
   bool get transcodesAudioOnly => _server.copiesVideo && !_server.copiesAudio;
   bool get transcodesVideo => usesSoftwareSpeed && !_server.copiesVideo;
   CastTranscode? get streamTranscode => _server.transcode;
+  double? get transcodeSpeed => transcodesVideo ? _server.transcodeSpeed : null;
   CastTranscodeResolution get transcodeResolution => _transcodeResolution;
 
   Future<CastVideoFormat?> get videoFormat {
-    final remote = _webMediaUri(_media) != null;
-    return _videoFormat ??= probeCastVideo(
-      remote ? _server.inspectionUrl : _media,
-      remote: remote,
-    );
+    final cached = _videoFormat;
+    final failedAt = _formatFailedAt;
+    if (cached != null && (failedAt == null || !active)) return cached;
+    final uri = _webMediaUri(_media);
+    final preview = _webMode == null && uri != null &&
+        uri.host == '127.0.0.1' && uri.path.startsWith('/preview/');
+    // Only retry while the preview details are being read. A renderer poll
+    // or a rebuild must not start another process on every tick.
+    if (cached != null && failedAt != null) {
+      if (!preview || _formatRetries >= _previewRetrySeconds.length ||
+          clock.now().difference(failedAt).inSeconds < _previewRetrySeconds[_formatRetries]) {
+        return cached;
+      }
+      _formatRetries++;
+    }
+    _formatFailedAt = null;
+    final name = _title.toLowerCase();
+    late final Future<CastVideoFormat?> probe;
+    probe = probeCastVideo(
+      uri != null ? _server.inspectionUrl : _media,
+      remote: uri != null,
+      sequential: preview && (name.endsWith('.mkv') || name.endsWith('.webm')),
+    ).then((format) {
+      if (identical(_videoFormat, probe) && !hasCastVideoDetails(format)) {
+        _formatFailedAt = clock.now();
+      }
+      return format;
+    });
+    return _videoFormat = probe;
+  }
+
+  void retryVideoFormat() {
+    if (!active || _formatFailedAt == null) return;
+    _videoFormat = null;
+    _formatFailedAt = null;
   }
 
   Future<void> pause() async {
+    await _checkControl(confirm: !switching);
     await _controller.pause();
     _pausedByApp = true;
     _setTransportState('PAUSED_PLAYBACK');
   }
 
   void _setTransportState(String state, {int? sample}) {
+    if (sample == null) invalidatePoll();
     _lastTransportSample = sample ?? ++_pollSequence;
     _lastTransport = state;
     if (state == 'PLAYING') _pausedByApp = false;
@@ -957,7 +1086,46 @@ class CastSession extends ChangeNotifier {
     }
   }
 
-  Future<void> resume() => _playAtSpeed(_rendererSpeed);
+  Future<void> resume() async {
+    await _checkControl(confirm: true);
+    await _playAtSpeed(_rendererSpeed);
+  }
+
+  /// An old URI may be reported briefly after switching. Recheck before a
+  /// command instead of acting on another controller's media.
+  Future<void> _checkControl({bool confirm = false}) async {
+    if (!active) throw StateError('投屏已结束');
+    if (_anotherTrack || _failures != 0 || _rejoined ||
+        (confirm && _lastTrackVerified)) {
+      final expected = mediaUrl;
+      final track = (await _controller.positionInfo().timeout(
+        const Duration(seconds: 2),
+      )).track;
+      if (!active || expected != mediaUrl) throw StateError('投屏已变更');
+      final matches = _matchesTrack(track);
+      if (matches == false) _anotherTrack = true;
+      if (matches != true) {
+        throw StateError('无法确认电视正在播放此视频，请重新连接');
+      }
+      _anotherTrack = false;
+      _foreignSample = null;
+    }
+  }
+
+  bool? _matchesTrack(Uri? track) {
+    if (track == null || track.host.isEmpty ||
+        (track.scheme != 'http' && track.scheme != 'https')) {
+      return null;
+    }
+    final expected = Uri.parse(mediaUrl);
+    if (track == expected) return true;
+    // A TV can report the current HLS segment instead of the playlist.
+    if (_webMode == WebCastMode.direct) return false;
+    final segments = track.pathSegments;
+    return track.origin == expected.origin &&
+        segments.length >= 3 && segments[0] == 'cast' &&
+        segments[1] == expected.pathSegments[1] && segments[2] == 'proxy';
+  }
 
   CastPlaybackSpeed get _rendererSpeed =>
       transcodesVideo ? CastPlaybackSpeed.normal : _playbackSpeed;
@@ -969,7 +1137,67 @@ class CastSession extends ChangeNotifier {
     _endChecks = 0;
   }
 
-  Future<void> setPlaybackSpeed(CastPlaybackSpeed speed) => _changePlaybackSpeed(speed);
+  CastPlaybackSpeed? _failedSpeed;
+  int? _failedVolume;
+
+  String? get restoreWarning {
+    final failures = [
+      if (_failedSpeed != null) '倍速 ${_failedSpeed!.label}',
+      if (_failedVolume != null) '音量 $_failedVolume%',
+    ];
+    return failures.isEmpty ? null : '未能恢复${failures.join('、')}';
+  }
+
+  int _restoreRevision = 0;
+  bool _restoring = false;
+  bool get restoringSettings => _restoring;
+  Future<void> _settingsReady = Future.value();
+  Future<void> get settingsReady => _settingsReady;
+
+  void _invalidateRestore() {
+    _restoreRevision++;
+    _restoring = false;
+    _failedVolume = null;
+    _failedSpeed = null;
+  }
+
+  Future<void> restoreSettings(CastPlaybackSettings settings, {Duration? position}) async {
+    final revision = ++_restoreRevision;
+    bool current() => active && revision == _restoreRevision;
+    _restoring = true;
+    try {
+      try {
+        await _changePlaybackSpeed(settings.speed, startPosition: position);
+        if (!current()) return;
+        _failedSpeed = _playbackSpeed == settings.speed ? null : settings.speed;
+      } catch (_) {
+        if (!current()) return;
+        _failedSpeed = settings.speed;
+      }
+      if (settings.volume case final volume? when device.renderingControlUrl != null) {
+        try {
+          await _setVolume(volume);
+        } catch (_) {
+          if (current()) _failedVolume = volume;
+        }
+      }
+    } finally {
+      if (current()) {
+        _restoring = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> retryRestore() async {
+    if (_failedSpeed case final speed?) await setPlaybackSpeed(speed);
+    if (_failedVolume case final volume?) await setVolume(volume);
+  }
+
+  Future<void> setPlaybackSpeed(CastPlaybackSpeed speed) async {
+    await _changePlaybackSpeed(speed);
+    if (_playbackSpeed == speed) _failedSpeed = null;
+  }
 
   Future<void> _changePlaybackSpeed(
     CastPlaybackSpeed speed, {
@@ -990,6 +1218,7 @@ class CastSession extends ChangeNotifier {
         _readPaused(_controller, _lastTransport == 'PAUSED_PLAYBACK'),
       ).wait;
       if (!active) return;
+      await _checkControl();
       final position = current ?? Duration.zero;
       final tryOriginal = transcodesVideo;
       var restoreOnError = false;
@@ -1020,6 +1249,7 @@ class CastSession extends ChangeNotifier {
         restoreOnError: restoreOnError,
       );
     } finally {
+      invalidatePoll();
       _pendingChange = null;
       change.complete();
       if (active && _playbackSpeed == speed) savePlaybackProgress();
@@ -1034,9 +1264,11 @@ class CastSession extends ChangeNotifier {
     }
     final server = _server;
     final mode = _webMode;
+    await _checkControl(confirm: true);
     await _controller.seek(position);
     if (identical(server, _server) && mode == _webMode && !switching) {
       _positionRevision++;
+      invalidatePoll();
       _lastPosition = position;
       return position;
     }
@@ -1074,6 +1306,7 @@ class CastSession extends ChangeNotifier {
       ).wait;
       final previousPosition = current ?? Duration.zero;
       if (!active) return null;
+      await _checkControl();
       final seekOriginal = _server.canSeekBytes;
       final settings = _server.transcode;
       if (seekOriginal &&
@@ -1105,6 +1338,7 @@ class CastSession extends ChangeNotifier {
       );
       return active ? _lastPosition : null;
     } finally {
+      invalidatePoll();
       _pendingChange = null;
       change.complete();
       notifyListeners();
@@ -1152,14 +1386,29 @@ class CastSession extends ChangeNotifier {
   }
 
   Future<void> setVolume(int level) async {
+    if (_restoring) {
+      _restoreRevision++;
+      _restoring = false;
+    }
+    await _setVolume(level);
+  }
+
+  Future<void> _setVolume(int level) async {
+    if (!active) return;
+    final revision = _restoreRevision;
     final controller = _controller;
     if (controller.device.renderingControlUrl == null) return;
     final sample = ++_pollSequence;
     final volume = level.clamp(0, 100);
+    await _checkControl(confirm: true);
+    if (!active || !identical(controller, _controller)) return;
     await controller.setVolume(volume);
+    if (!active || revision != _restoreRevision || !identical(controller, _controller)) return;
+    invalidatePoll();
     if (identical(controller, _controller) && sample > _lastVolumeSample) {
       _lastVolumeSample = sample;
       _lastVolume = volume;
+      _failedVolume = null;
       if (active) savePlaybackProgress();
     }
   }
@@ -1167,7 +1416,9 @@ class CastSession extends ChangeNotifier {
   Future<int?> getVolume() async {
     final controller = _controller;
     final sample = ++_pollSequence;
+    final revision = _restoreRevision;
     final volume = await controller.getVolume();
+    if (!active || revision != _restoreRevision || _restoring) return null;
     if (volume != null && volume >= 0 && volume <= 100 &&
         identical(controller, _controller) && sample > _lastVolumeSample) {
       _lastVolumeSample = sample;
@@ -1176,12 +1427,27 @@ class CastSession extends ChangeNotifier {
     return volume;
   }
 
-  Future<void> _sampleVolume() async {
+  Future<void> _sampleVolume({bool periodic = false}) async {
     try {
-      await getVolume();
+      await (periodic ? pollVolume() : getVolume());
     } catch (_) {
       // Some renderers don't support GetVolume.
     }
+  }
+
+  static const _positionDeadline = Duration(milliseconds: 350);
+  static const _volumeDeadline = Duration(milliseconds: 250);
+
+  Future<void> _sampleForResume() async {
+    // These reads are best effort. A slow RenderingControl service must not
+    // prevent picking up at the last confirmed position.
+    final volume = _sampleVolume().timeout(_volumeDeadline, onTimeout: () {});
+    try {
+      await positionInfo().timeout(_positionDeadline);
+    } catch (_) {
+      // positionInfo only updates the cache for the same media and revision.
+    }
+    await volume;
   }
 
   Future<CastPositionInfo> positionInfo() async {
@@ -1231,11 +1497,18 @@ class CastSession extends ChangeNotifier {
 
   Future<CastPositionInfo> _sourcePositionInfo(CastServer server) async {
     final requestedSeek = server.remoteSeek;
+    final expected = mediaUrl;
+    final sample = ++_pollSequence;
     final info = await _controller.positionInfo();
     final transcode = server.transcode;
-    final track = info.track;
-    if (_webMode == null && track != null && track.hasScheme &&
-        track.path != Uri.parse(server.playUrl).path) {
+    final matches = _matchesTrack(info.track);
+    if (sample > _trackSample && expected == mediaUrl && identical(server, _server)) {
+      _trackSample = sample;
+      _lastTrackVerified = matches == true;
+      if (matches != null) _anotherTrack = !matches;
+      if (matches == true) _foreignSample = null;
+    }
+    if (matches == false || _anotherTrack) {
       // The TV may still be reporting the previous URL just after switching.
       return (
         position: _lastPosition ?? transcode?.start,
@@ -1339,9 +1612,7 @@ class CastSession extends ChangeNotifier {
     bool restoreOnError = false,
   }) async {
     if (!active) return;
-    if (_lastDuration == null) {
-      _lastDuration = (await videoFormat)?.duration;
-    }
+    _lastDuration ??= (await videoFormat)?.duration;
     position = _encoderStart(position, _lastDuration);
     if (!active) return;
     final previous = _server;
@@ -1531,9 +1802,12 @@ class CastSession extends ChangeNotifier {
         switching ||
         !identical(server, _server) ||
         refreshed == null ||
-        listEquals(previous.items, refreshed.items))
+        listEquals(previous.items, refreshed.items)) {
       return;
-    _playlist = refreshed..setMode(previous.mode);
+    }
+    _playlist = refreshed
+      ..verifyMedia = previous.verifyMedia
+      ..setMode(previous.mode);
     notifyListeners();
   }
 
@@ -1570,7 +1844,6 @@ class CastSession extends ChangeNotifier {
     }
     final change = Completer<void>();
     _pendingChange = change.future;
-    _positionRevision++;
     _playlistError = null;
     final item = list.items[index];
     _pendingEpisodeTitle = item.name;
@@ -1580,8 +1853,18 @@ class CastSession extends ChangeNotifier {
     var changingRenderer = false;
     try {
       if (!await File(item.path).exists()) {
-        throw const FileSystemException('视频文件不存在');
+        if (!naturalEnd) throw const FileSystemException('视频文件不存在');
+        _playlistError = '下一集文件不存在，请检查文件位置';
+        return;
       }
+      final verify = list.verifyMedia;
+      if (verify != null && !await verify(item.path)) {
+        _playlistError = '文件已变更，请从播放记录重新确认';
+        return;
+      }
+      if (!active) return;
+      _invalidateRestore();
+      _positionRevision++;
       final previousPosition = naturalEnd ? null : await _readPosition();
       final resume = naturalEnd && index == list.currentIndex
           ? Duration.zero
@@ -1596,8 +1879,9 @@ class CastSession extends ChangeNotifier {
       );
       next = original;
       if (!active) return;
+      await _checkControl();
       changingRenderer = true;
-      Future<CastVideoFormat?>? format;
+      CastVideoFormat? format;
       Duration? duration;
       Duration? resumedAt;
       try {
@@ -1610,8 +1894,8 @@ class CastSession extends ChangeNotifier {
           verifySpeed: speed != CastPlaybackSpeed.normal,
         );
       } on CastPlaybackSpeedUnsupported {
-        format = probeCastVideo(item.path, remote: false);
-        duration = (await format)?.duration;
+        format = await probeCastVideo(item.path, remote: false);
+        duration = format?.duration;
         if (!active) return;
         final start = _encoderStart(resume, duration);
         next = await original.transcodeFrom(
@@ -1635,7 +1919,9 @@ class CastSession extends ChangeNotifier {
       _server = next;
       next = null;
       _media = item.path;
-      _videoFormat = format;
+      _videoFormat = hasCastVideoDetails(format) ? Future.value(format) : null;
+      _formatFailedAt = null;
+      _formatRetries = 0;
       _title = item.name;
       list.currentIndex = index;
       _lastPosition = resumedAt;
@@ -1653,7 +1939,7 @@ class CastSession extends ChangeNotifier {
       } catch (_) {
         // The TV already switched to the new source.
       }
-    } catch (_) {
+    } catch (error) {
       if (active && changingRenderer && next != null && !naturalEnd) {
         await _restoreServer(
           previous,
@@ -1661,13 +1947,18 @@ class CastSession extends ChangeNotifier {
           _lastTransport == 'PAUSED_PLAYBACK',
         );
       }
-      _playlistError = naturalEnd ? '无法自动切换视频，请手动选择' : '无法切换视频，请重试';
+      _playlistError = !naturalEnd
+          ? '无法切换视频，请重试'
+          : error is _DlnaCommandRejected
+          ? '电视未接受下一集的播放请求'
+          : '无法自动切换视频，请手动选择';
       rethrow;
     } finally {
       try {
         await next?.close();
       } finally {
         _pendingEpisodeTitle = null;
+        invalidatePoll();
         _pendingChange = null;
         change.complete();
         notifyListeners();
@@ -1692,6 +1983,7 @@ class CastSession extends ChangeNotifier {
         _readPaused(controller, _lastTransport == 'PAUSED_PLAYBACK'),
       ).wait;
       if (!active) return;
+      await _checkControl();
       try {
         await _playAddress(controller, nextUrl, position, paused);
       } catch (_) {
@@ -1703,9 +1995,11 @@ class CastSession extends ChangeNotifier {
         rethrow;
       }
       _webMode = mode;
+      _rejoined = false;
       _lastPosition = position;
       _setTransportState(paused ? 'PAUSED_PLAYBACK' : 'PLAYING');
     } finally {
+      invalidatePoll();
       _pendingChange = null;
       change.complete();
       notifyListeners();
@@ -1725,6 +2019,7 @@ class CastSession extends ChangeNotifier {
 
   Future<void> _switchDevice(CastDevice device) async {
     if (switching) throw StateError('正在切换投屏，请稍后重试');
+    _invalidateRestore();
     final change = Completer<void>();
     _pendingChange = change.future;
     notifyListeners();
@@ -1735,6 +2030,7 @@ class CastSession extends ChangeNotifier {
         _readPosition(),
         _readPaused(previousController, _lastTransport == 'PAUSED_PLAYBACK'),
       ).wait;
+      await _checkControl();
       final server = await previousServer.forDevice(
         device.host,
         position: position,
@@ -1759,7 +2055,21 @@ class CastSession extends ChangeNotifier {
         rethrow;
       }
 
+      // The other TV may have changed tracks while this one was buffering.
+      var stopPrevious = true;
+      try {
+        await _checkControl(confirm: true);
+      } catch (_) {
+        stopPrevious = false;
+      }
       _controller = controller;
+      _rejoined = false;
+      _anotherTrack = _lastTrackVerified = false;
+      _foreignSample = null;
+      _lostAt = null;
+      _stoppedChecks = _failures = 0;
+      _lastResponse = null;
+      _latencyMs = null;
       _lastVolume = null;
       _server = server;
       _lastPosition = server.transcode?.start ?? position;
@@ -1769,49 +2079,83 @@ class CastSession extends ChangeNotifier {
       _setPlaybackSpeed(CastPlaybackSpeed.normal);
       _sawPlayback = false;
       _handledEnd = false;
-      await _releaseCastDevice(previousController, previousServer, stop: true);
+      await _releaseCastDevice(previousController, previousServer, stop: stopPrevious);
     } finally {
+      invalidatePoll();
       _pendingChange = null;
       change.complete();
       notifyListeners();
     }
   }
 
-  Future<void> _checkEnd() async {
+  /// Independent of the remote tab. A failed poll never restarts a stream.
+  Future<void> checkRenderer() async {
     if (!active || switching || _checkingEnd) return;
     _checkingEnd = true;
     final server = _server;
+    final mode = _webMode;
+    final revision = _positionRevision;
     try {
-      final state = await transportState();
-      if (!active || switching || !identical(server, _server)) return;
+      final timer = clock.stopwatch()..start();
+      const deadline = Duration(seconds: 4);
+      final (state, info) = await (
+        pollTransport().timeout(deadline).onError((Object _, StackTrace _) => ''),
+        pollPosition().timeout(deadline).then<CastPositionInfo?>(
+          (info) => info, onError: (Object _, StackTrace _) => null,
+        ),
+      ).wait;
+      if (!active || switching || !identical(server, _server) ||
+          mode != _webMode || revision != _positionRevision) {
+        return;
+      }
+      final now = clock.now();
+      if (state.isEmpty && info == null) {
+        _streamClock.setPlaying(false);
+        _stoppedChecks = _endChecks = 0;
+        _latencyMs = null;
+        _lostAt ??= now;
+        _failures++;
+        if (now.difference(_lostAt!) >= const Duration(minutes: 1)) {
+          await _endFromRenderer(CastEndReason.disconnected);
+        } else {
+          notifyListeners();
+        }
+        return;
+      }
+      _failures = 0;
+      _lostAt = null;
+      _lastResponse = now;
+      _latencyMs = timer.elapsedMilliseconds;
+      if (_anotherTrack) {
+        // Two independent observations distinguish a takeover from the old
+        // URI some TVs still report immediately after a stream change.
+        _stoppedChecks = _endChecks = 0;
+        _streamClock.setPlaying(false);
+        if (info != null && _foreignSample != null && _foreignSample != _trackSample) {
+          await _endFromRenderer(CastEndReason.replaced);
+        } else {
+          if (info != null) _foreignSample = _trackSample;
+          notifyListeners();
+        }
+        return;
+      }
+      notifyListeners();
+      if (!active || switching || _lastTransport != state) return;
+      final stopped = state == 'STOPPED' || state == 'NO_MEDIA_PRESENT';
+      if (stopped) {
+        _stoppedChecks++;
+      } else {
+        _stoppedChecks = 0;
+      }
       if (state == 'PLAYING') {
         _endChecks = 0;
         _sawPlayback = true;
         _handledEnd = false;
-        await positionInfo();
         return;
       }
       final paused = state == 'PAUSED_PLAYBACK';
       final streamedToEnd = server.transcodeReachedEnd;
-      if ((state != 'STOPPED' && !paused) ||
-          _pausedByApp ||
-          _handledEnd ||
-          (!_sawPlayback && !streamedToEnd)) {
-        _endChecks = 0;
-        return;
-      }
-
-      CastPositionInfo? info;
-      try {
-        info = await positionInfo();
-      } catch (_) {
-        // Some renderers reset or stop reporting their position at EOF.
-      }
-      if (!active ||
-          switching ||
-          !identical(server, _server) ||
-          _lastTransport != state ||
-          _pausedByApp) {
+      if (_handledEnd || (!stopped && (!paused || _pausedByApp))) {
         _endChecks = 0;
         return;
       }
@@ -1830,11 +2174,16 @@ class CastSession extends ChangeNotifier {
           : useEstimate
           ? const Duration(seconds: 2)
           : Duration.zero;
-      if (position == null ||
+      if ((!_sawPlayback && !streamedToEnd) ||
+          position == null ||
           duration == null ||
           position <= Duration.zero ||
           position < duration - tolerance) {
         _endChecks = 0;
+        // Loading can temporarily look like STOPPED before the first frame.
+        if (_stoppedChecks >= (_sawPlayback ? 2 : 5)) {
+          await _endFromRenderer(CastEndReason.stopped);
+        }
         return;
       }
       if (++_endChecks < 2) return;
@@ -1842,15 +2191,49 @@ class CastSession extends ChangeNotifier {
       _lastPosition = Duration.zero;
       _persistPlayback(Duration.zero);
       if (playlist?.nextOnEnd case final next?) {
-        await _changeEpisode(next, naturalEnd: true);
+        try {
+          await _changeEpisode(next, naturalEnd: true);
+        } finally {
+          // Both a declined file check and an exception leave the finished
+          // episode active. Release it once, after the switch has unwound.
+          if (onEnded != null && active && _handledEnd && identical(server, _server)) {
+            await _endFromRenderer(
+              _anotherTrack ? CastEndReason.replaced : CastEndReason.nextUnavailable,
+            );
+          }
+        }
       } else {
-        notifyListeners();
+        await _endFromRenderer(CastEndReason.completed);
       }
     } catch (_) {
       _endChecks = 0;
     } finally {
       _checkingEnd = false;
     }
+  }
+
+  Future<void> _endFromRenderer(CastEndReason reason) {
+    // The standalone route and non-Windows tabs don't own a close callback.
+    // Preserve their existing replay/close controls until the user leaves.
+    if (onEnded == null) {
+      notifyListeners();
+      return Future.value();
+    }
+    final manager = CastManager.instance;
+    final server = _server;
+    final mode = _webMode;
+    return manager._changeSession(() async {
+      if (onEnded == null || !identical(manager.session, this) || !active || switching ||
+          !identical(server, _server) || mode != _webMode) {
+        return;
+      }
+      manager._session = null;
+      try {
+        await _finish(stopRenderer: false);
+      } finally {
+        onEnded?.call(reason);
+      }
+    });
   }
 
   Future<void> _setMedia(CastServer server, String title) =>
@@ -1874,7 +2257,11 @@ class CastSession extends ChangeNotifier {
     try {
       final server = _server;
       final seek = server.remoteSeek;
+      final revision = _positionRevision;
       final info = await _sourcePositionInfo(server);
+      if (!identical(server, _server) || revision != _positionRevision) {
+        return _cachedPlaybackPosition();
+      }
       if (info.duration case final duration? when duration > Duration.zero) {
         _lastDuration = duration;
       }
@@ -1916,11 +2303,11 @@ class CastSession extends ChangeNotifier {
     final revision = _positionRevision;
     try {
       final (info, state, _) = await (
-        positionInfo(),
+        pollPosition(),
         usesSoftwareSpeed
-            ? transportState().onError((Object _, StackTrace _) => '')
+            ? pollTransport().onError((Object _, StackTrace _) => '')
             : Future.value(''),
-        _sampleVolume(),
+        _sampleVolume(periodic: true),
       ).wait;
       if (!active ||
           switching ||
@@ -1950,6 +2337,7 @@ class CastSession extends ChangeNotifier {
     if (save == null) return;
     final playback = (
       positionMs: position?.inMilliseconds ?? _lastSavedPlayback?.positionMs,
+      duration: cachedSourceDuration,
       settings: _playbackSettings,
     );
     if (playback == _lastSavedPlayback) return;
@@ -1961,24 +2349,43 @@ class CastSession extends ChangeNotifier {
     }
   }
 
-  Future<Duration?> _finish({required bool readPosition}) async {
+  Future<int?> _finalVolume() async {
+    if (_savePlayback == null || device.renderingControlUrl == null) return null;
+    try {
+      final value = await _controller.getVolume().timeout(_volumeDeadline);
+      return value != null && value >= 0 && value <= 100 ? value : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<Duration?> _finish({bool stopRenderer = true}) async {
     _closing = true;
+    _invalidateRestore();
     _endWatch?.cancel();
     _progressWatch?.cancel();
     notifyListeners();
     await _pendingChange;
-    final (position, _) = await (
-      readPosition || playlist != null || _savePlayback != null
-          ? _readPosition()
-          : Future<Duration?>.value(),
-      _savePlayback == null ? Future<void>.value() : _sampleVolume(),
-    ).wait;
-    _persistPlayback(position);
-    try {
-      await _controller.stop();
-    } catch (_) {
-      // The TV may already be offline or playing something else.
+    // Volume is optional and may never be reported. Issue Stop as soon as
+    // position is known, even while the final volume sample is outstanding.
+    var position = _cachedPlaybackPosition();
+    if (stopRenderer) {
+      final volume = _finalVolume();
+      final requireMatch = _rejoined || _failures != 0 || _lastTrackVerified;
+      _lastTrackVerified = false;
+      position = await _readPosition().timeout(
+        _positionDeadline, onTimeout: _cachedPlaybackPosition,
+      );
+      if (!_anotherTrack && (!requireMatch || _lastTrackVerified)) {
+        try {
+          await _controller.stop();
+        } catch (_) {
+          // The TV may already be offline.
+        }
+        _lastVolume = await volume ?? _lastVolume;
+      }
     }
+    _persistPlayback(position);
     await _controller.dispose();
     try {
       await _server.close();
@@ -1994,6 +2401,10 @@ class CastManager {
   CastManager._();
 
   static final CastManager instance = CastManager._();
+
+  CastTranscodeResolution defaultResolution = CastTranscodeResolution.source;
+  bool restoreSpeed = true;
+  bool restoreVolume = true;
 
   CastSession? _session;
   CastSession? get session => _session;
@@ -2021,6 +2432,74 @@ class CastManager {
     }
   }
 
+  static Future<String> mediaFingerprint(String url) async {
+    final normalized = Uri.parse(url).toString();
+    final digest = await Sha256().hash(utf8.encode(normalized));
+    return base64Url.encode(digest.bytes);
+  }
+
+  /// Recover control of an already playing direct URL, never start a new cast.
+  /// Do the reads outside the lifecycle queue so Stop/new playback takes priority.
+  Future<CastSession?> rejoinDirect({
+    required CastDevice device,
+    required String mediaFingerprint,
+    required String title,
+  }) async {
+    final lifecycle = _lifecycle;
+    final udn = device.udn;
+    if (_session != null || udn == null || udn.isEmpty) return null;
+    await lifecycle;
+    if (!identical(lifecycle, _lifecycle) || _session != null) return null;
+    const deadline = Duration(seconds: 3);
+    final live = await describeDevice(device.location.toString(), timeout: deadline)
+        .timeout(deadline, onTimeout: () => null);
+    if (live == null || live != device || live.udn != udn ||
+        !identical(lifecycle, _lifecycle)) {
+      return null;
+    }
+
+    final controller = DlnaController(live);
+    CastServer? server;
+    var attached = false;
+    try {
+      final timer = clock.stopwatch()..start();
+      final (state, info) = await (
+        controller.transportState(),
+        controller.positionInfo(),
+      ).wait.timeout(deadline);
+      if (state != 'PLAYING' && state != 'PAUSED_PLAYBACK') return null;
+      final url = _directMediaUrl(info.track?.toString() ?? '', '');
+      if (url == null || await CastManager.mediaFingerprint(url) != mediaFingerprint ||
+          !identical(lifecycle, _lifecycle)) {
+        return null;
+      }
+      timer.stop();
+      // Keep the same standby relay as a regular direct session so the user
+      // can still switch modes. This does not contact the source or the TV.
+      server = await CastServer.start(
+        media: url, page: '', title: title, host: live.host,
+      );
+      if (!identical(lifecycle, _lifecycle) || _session != null) return null;
+      final session = CastSession._(
+        controller, server,
+        media: url, page: '', title: title, position: info.position,
+        webVideo: true, rejoinedState: state, resolution: defaultResolution,
+      )
+        .._lastDuration = info.duration
+        .._lastResponse = clock.now()
+        .._latencyMs = timer.elapsedMilliseconds;
+      attached = true;
+      return _session = session;
+    } catch (_) {
+      return null;
+    } finally {
+      if (!attached) {
+        await controller.dispose();
+        await server?.close();
+      }
+    }
+  }
+
   Future<CastSession> start({
     required CastDevice device,
     required String media,
@@ -2034,23 +2513,37 @@ class CastManager {
     bool webVideo = false,
     VideoPlaylist? playlist,
     int Function(String path)? resumePosition,
-    void Function(String path, int? positionMs, CastPlaybackSettings settings)?
-        savePlayback,
+    void Function(String path, int? positionMs, CastPlaybackSettings settings)? savePlayback,
     void Function(String media, String title, {int? positionMs})? onPlaybackStarted,
     CastPlaybackSettings? initialSettings,
+    CastTranscodeResolution? initialResolution,
     bool resumeActiveMedia = false,
+    CastPreparation? preparation,
   }) => _changeSession(() async {
+    preparation?.report('正在检查视频格式…');
     final current = _session;
-    final resumeCurrent = resumeActiveMedia && current != null &&
+    final resumeCurrent =
+        resumeActiveMedia &&
+        current != null &&
         (current.media == media ||
-            (File(current.media).isAbsolute && File(media).isAbsolute &&
+            (File(current.media).isAbsolute &&
+                File(media).isAbsolute &&
                 videoPathKey(current.media) == videoPathKey(media)));
     var startPosition = position;
     var settings = initialSettings;
     if (resumeCurrent) {
-      _session = null;
-      startPosition = await current._finish(readPosition: true) ?? position;
+      // Keep the current session usable if preparing its replacement fails.
+      preparation?.check();
+      if (current._pendingChange case final pending?) {
+        preparation?.report('正在等待当前投屏操作完成…');
+        await (preparation?.waitFor(pending) ?? pending);
+      }
+      preparation?.report('正在读取当前投屏进度…');
+      final sample = current._sampleForResume();
+      await (preparation?.waitFor(sample) ?? sample);
+      startPosition = current.cachedSourcePosition ?? position;
       settings = current._playbackSettings;
+      preparation?.report('正在检查视频格式…');
     }
     var server = await CastServer.start(
       media: media,
@@ -2062,35 +2555,55 @@ class CastManager {
       upstreamProxy: upstreamProxy,
       position: startPosition,
       indexCopy: !webVideo && page.isEmpty && (startPosition?.inSeconds ?? 0) > 0,
+      preparation: preparation,
     );
     final controller = DlnaController(device);
     var accepted = false;
     var resumedAt = server.transcode?.start ?? startPosition;
-    final confirmPosition = !webVideo && page.isEmpty &&
-        server.transcode == null && startPosition != null && startPosition.inSeconds > 0;
+    final confirmPosition =
+        !webVideo &&
+        page.isEmpty &&
+        server.transcode == null &&
+        startPosition != null &&
+        startPosition.inSeconds > 0;
 
     Future<void> playServer({Duration? from}) async {
+      preparation?.report(accepted ? '正在发送兼容视频…' : '正在连接 ${device.name}…');
       await controller.setServerMedia(server, title);
       accepted = true;
+      preparation?.accepted = true;
+      preparation?.check();
       await controller.play(from: from);
-      if (server.transcode != null) await server.waitForTranscodeClient();
+      preparation?.report('电视已接收，正在确认播放…');
+      if (server.transcode != null) {
+        final connected = server.waitForTranscodeClient();
+        await (preparation?.waitForClient(connected) ?? connected);
+      }
     }
 
     try {
+      preparation?.check();
       final previous = _session;
       if (previous != null) {
         _session = null;
-        await previous._finish(readPosition: false);
+        await previous._finish();
       }
-      await playServer(from: server.transcode == null && !confirmPosition ? startPosition : null);
+      await playServer(
+        from: server.transcode == null && !confirmPosition ? startPosition : null,
+      );
       if (confirmPosition) {
+        final time =
+            '${startPosition.inMinutes}:${startPosition.inSeconds.remainder(60).toString().padLeft(2, '0')}';
+        preparation?.report('电视已接收，正在恢复到 $time…');
         try {
           resumedAt = await controller._confirmStartPosition(
             server,
             startPosition,
             retryWhileLoading: true,
+            preparation: preparation,
           );
         } on _CastPositionNotConfirmed {
+          preparation?.report('电视未确认进度，正在检查兼容模式…');
           final original = server;
           try {
             server = await original.forDevice(
@@ -2098,7 +2611,10 @@ class CastManager {
               position: startPosition,
               remux: true,
               indexCopy: true,
+              preparation: preparation,
             );
+          } on CastPreparationException {
+            rethrow;
           } catch (_) {
             throw CastTranscodeFailed('无法从当前进度开始投屏');
           }
@@ -2110,8 +2626,10 @@ class CastManager {
           }
         }
       }
+      preparation?.commit();
     } catch (_) {
       await _releaseCastDevice(controller, server, stop: accepted);
+      preparation?.check();
       rethrow;
     }
     final session = CastSession._(
@@ -2123,6 +2641,7 @@ class CastManager {
       position: resumedAt,
       disposeMedia: disposeMedia,
       webVideo: webVideo,
+      resolution: initialResolution ?? defaultResolution,
       playlist: playlist,
       resumePosition: resumePosition,
       savePlayback: savePlayback,
@@ -2130,19 +2649,17 @@ class CastManager {
     );
     _session = session;
     session._notifyPlaybackStarted();
-    if (settings case final settings?) {
-      try {
-        await session._changePlaybackSpeed(settings.speed, startPosition: startPosition ?? resumedAt);
-      } catch (error) {
-        debugPrint('无法恢复投屏倍速：$error');
-      }
-      if (settings.volume case final volume?) {
-        try {
-          await session.setVolume(volume);
-        } catch (error) {
-          debugPrint('无法恢复投屏音量：$error');
-        }
-      }
+    if (settings != null && (restoreSpeed || restoreVolume)) {
+      session._settingsReady = session.restoreSettings(
+        (
+          speed: restoreSpeed ? settings.speed : CastPlaybackSpeed.normal,
+          volume: restoreVolume ? settings.volume : null,
+        ),
+        position: startPosition ?? resumedAt,
+      );
+      // A picker can hand off to the remote immediately. Headless callers
+      // retain their previous contract of waiting for the settings.
+      if (preparation == null) await session.settingsReady;
     }
     unawaited(_saveDevice(device));
     return session;
@@ -2169,7 +2686,15 @@ class CastManager {
       return null;
     }
     _session = null;
-    return session._finish(readPosition: true);
+    return session._finish();
+  });
+
+  /// A direct rejoin finished after its window disappeared. Leave the TV
+  /// playing and avoid disturbing any replacement session.
+  Future<void> detach({required CastSession expected}) => _changeSession(() async {
+    if (!identical(_session, expected)) return;
+    _session = null;
+    await expected._finish(stopRenderer: false);
   });
 
   Future<void> _saveDevice(CastDevice device) async {

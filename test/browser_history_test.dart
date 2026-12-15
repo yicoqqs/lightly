@@ -19,6 +19,56 @@ class _TestHistory extends BrowserHistory {
 }
 
 void main() {
+  test('bad rows are isolated and clearing the repaired file also resets its backup', () async {
+    final directory = Directory.systemTemp.createTempSync('lightly-history-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    const broken = '[{"url":"incomplete"},{"title":"good","url":"https://example.test","time":"2026-01-01"}]';
+    final file = File.fromUri(directory.uri.resolve('history.json'))..writeAsStringSync(broken);
+    final history = BrowserHistory(file: file);
+    addTearDown(history.dispose);
+    await history.record((title: 'new', url: 'https://new.test', time: DateTime(2026, 12)));
+    expect(history.visits.map((visit) => visit.title), ['new', 'good']);
+    expect(history.recoveryNotice, contains('跳过 1 条'));
+    expect(directory.listSync().whereType<File>().singleWhere(
+      (entry) => entry.path.startsWith('${file.path}.damaged-'),
+    ).readAsStringSync(), broken);
+    await history.clear();
+    file.writeAsStringSync('[');
+    history.refresh();
+    expect(history.visits, isEmpty);
+    await history.record((title: 'after', url: 'https://retry.test', time: DateTime(2026, 12)));
+    expect(history.visits.single.title, 'after');
+  });
+  test('queued writes stay ordered and a clear cannot revive older entries', () async {
+    final directory = Directory.systemTemp.createTempSync('lightly_queue_');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final file = File.fromUri(directory.uri.resolve('history.json'));
+    final history = BrowserHistory(file: file);
+    final other = BrowserHistory(file: file);
+    addTearDown(history.dispose);
+    addTearDown(other.dispose);
+    final first = (url: 'https://example.com', title: 'a', time: DateTime(2026));
+    final last = (url: 'https://example.org', title: 'b', time: DateTime(2026, 2));
+    final writes = [
+      history.record(first),
+      history.updateTitle(first, 'new'),
+      history.clear(),
+      history.record(last),
+    ];
+    await history.flush();
+    await Future.wait(writes);
+    await other.refreshIfChanged();
+    expect(other.visits, [last]);
+    await history.updateTitle(last, 'changed');
+    await other.refreshIfChanged();
+    expect(other.visits.single.title, 'changed');
+    final removal = history.remove(last);
+    await history.flush();
+    expect((await removal)?.title, 'changed');
+    await other.refreshIfChanged();
+    expect(other.visits, isEmpty);
+  });
+
   test(
     'Windows sharing a history file preserve visits and deletions',
     () async {

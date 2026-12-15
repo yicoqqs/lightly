@@ -851,7 +851,18 @@
   };
   window.__clearDownloadPlayer = attach;
   attach();
-  const observer = new MutationObserver(attach);
+  // A feed scroll often triggers dozens of DOM changes in the same frame.
+  // Media and fullscreen events below still attach immediately.
+  let attachScheduled = false;
+  const scheduleAttach = () => {
+    if (attachScheduled) return;
+    attachScheduled = true;
+    requestAnimationFrame(() => {
+      attachScheduled = false;
+      attach();
+    });
+  };
+  const observer = new MutationObserver(scheduleAttach);
   observer.observe(document.documentElement, douyin
       ? {childList:true, subtree:true, attributeFilter:['data-e2e', 'data-e2e-vid']}
       : {childList:true, subtree:true});
@@ -862,7 +873,7 @@
   document.addEventListener('ended', attach, true);
   document.addEventListener('emptied', attach, true);
   document.addEventListener('fullscreenchange', attach);
-  window.addEventListener('scroll', attach, true);
+  window.addEventListener('scroll', scheduleAttach, {capture: true, passive: true});
   if (douyin) {
     window.addEventListener('popstate', attach);
   }

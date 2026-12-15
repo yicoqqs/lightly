@@ -14,6 +14,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'completed_files_fixture.dart';
+
 class _RealHttpOverrides extends HttpOverrides {}
 
 void main() {
@@ -1080,10 +1082,14 @@ void main() {
       chosenDirectory.createSync();
       addTearDown(chosenDirectory.deleteSync);
     }
+    useFixtureRecycleBin(chosenDirectory);
+    final output = File.fromUri(chosenDirectory.uri.resolve('saved.zip'))
+      ..writeAsStringSync('completed');
+    addTearDown(output.deleteSync);
     final history = TaskHistoryStore.memory();
     final engine = FakeDownloadEngine()
       ..currentStatus = 'complete'
-      ..outputPath = File.fromUri(chosenDirectory.uri.resolve('saved.zip')).path;
+      ..outputPath = output.path;
     await tester.pumpWidget(
       MaterialApp(
         theme: ThemeData(splashFactory: InkRipple.splashFactory),
@@ -1109,6 +1115,7 @@ void main() {
     expect(history.load().single['state'], 'complete');
     expect(history.load().single['completedAt'], isA<int>());
     expect(history.load().single['downloadDirectory'], chosenDirectory.path);
+    expect(history.load().single['completedFiles'], {output.path: fixtureStamp(output)});
 
     Future<void> expectCompletedFile() async {
       await tester.tap(find.text('已完成').first);
@@ -1238,6 +1245,7 @@ void main() {
         return file..writeAsStringSync('test fixture');
       }
 
+      useFixtureRecycleBin(directory);
       final report = fixture('Projects/report.zip');
       final clip = fixture('Projects/Media/clip.mp4');
       final archive = fixture('Projects Archive/archive.zip');
@@ -1254,6 +1262,7 @@ void main() {
           for (final file in [report, clip, ...keptFiles])
             {
               'filename': file.uri.pathSegments.last,
+              'completedFiles': {file.path: fixtureStamp(file)},
               'outputPath': Platform.isLinux && file == clip
                   ? 'Projects/Media/clip.mp4'
                   : file.path,
@@ -1361,6 +1370,7 @@ void main() {
         return file..writeAsStringSync('test fixture');
       }
 
+      useFixtureRecycleBin(directory);
       final report = fixture('Projects/report.zip');
       final clip = fixture('Projects/Media/clip.mp4');
       final archive = fixture('Projects Archive/archive.zip');
@@ -1374,6 +1384,7 @@ void main() {
           for (final file in [report, clip, export, ...keptFiles])
             {
               'filename': file.uri.pathSegments.last,
+              'completedFiles': {file.path: fixtureStamp(file)},
               'outputPath': file.path,
               if (file == standalone) 'downloadDirectory': file.parent.path,
               'state': 'complete',
@@ -1498,7 +1509,7 @@ void main() {
         tester.widget<CheckboxListTile>(find.byType(CheckboxListTile)).value,
         isFalse,
       );
-      await tester.tap(find.widgetWithText(FilledButton, '删除'));
+      await tester.tap(find.widgetWithText(FilledButton, '仅移除任务'));
       await tester.pumpAndSettle();
       expect(history.load(), isEmpty);
     },
@@ -1771,6 +1782,7 @@ class FakeDownloadEngine extends DownloadEngine {
   @override
   Future<String> add(
     String source, {
+    String? submissionId,
     String? directory,
     String? filename,
     int connections = 8,
@@ -1795,6 +1807,7 @@ class FakeDownloadEngine extends DownloadEngine {
   @override
   Future<String> addDouyinVideo(
     String source, {
+    String? submissionId,
     required String directory,
     required int connections,
     required String title,

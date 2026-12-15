@@ -14,21 +14,41 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _RemoteSession extends Fake implements CastSession {
-  _RemoteSession(this.playlist, {this.webMode});
+  _RemoteSession(this.playlist, {this.webMode, this.hasVolume = false});
 
   @override
   final VideoPlaylist? playlist;
   final changes = ChangeNotifier();
 
   @override
-  final device = CastDevice(
+  late final device = CastDevice(
     name: '测试电视',
     model: '',
     manufacturer: '',
     location: Uri.http('localhost', '/description'),
     controlUrl: Uri.http('localhost', '/control'),
     serviceType: 'urn:schemas-upnp-org:service:AVTransport:1',
+    renderingControlUrl: hasVolume ? Uri.http('localhost', '/volume') : null,
   );
+  final bool hasVolume;
+  int transportReads = 0;
+  int positionReads = 0;
+  int volumeReads = 0;
+  Completer<void>? pendingVolume;
+  Completer<void>? pendingResume;
+  int? sentVolume;
+
+  @override
+  Future<void> setVolume(int level) async {
+    sentVolume = level;
+    await pendingVolume?.future;
+  }
+
+  @override
+  Future<int?> getVolume() async {
+    volumeReads++;
+    return 56;
+  }
 
   @override
   bool active = true;
@@ -40,6 +60,10 @@ class _RemoteSession extends Fake implements CastSession {
   bool reachedEnd = false;
   @override
   String? get playlistError => null;
+  @override
+  String? get restoreWarning => null;
+  @override
+  bool get restoringSettings => false;
   @override
   String get title => playlist?.items[playlist!.currentIndex].name ?? '测试网页视频';
   @override
@@ -63,6 +87,8 @@ class _RemoteSession extends Fake implements CastSession {
   @override
   bool get transcodesVideo => usesSoftwareSpeed;
   @override
+  double? transcodeSpeed;
+  @override
   CastTranscode? get streamTranscode => transcodesVideo
       ? CastTranscode(
           start: Duration.zero,
@@ -83,8 +109,8 @@ class _RemoteSession extends Fake implements CastSession {
   @override
   CastTranscodeResolution transcodeResolution =
       CastTranscodeResolution.source;
-  @override
-  final Future<CastVideoFormat?> videoFormat = Future.value((
+  int formatReads = 0;
+  Future<CastVideoFormat?> _videoFormat = Future.value((
     width: 1920,
     height: 1080,
     fps: 29.97,
@@ -92,6 +118,18 @@ class _RemoteSession extends Fake implements CastSession {
     totalBitrate: false,
     duration: const Duration(minutes: 1),
   ));
+
+  final retryFormat = Completer<CastVideoFormat?>();
+  @override
+  Future<CastVideoFormat?> get videoFormat {
+    formatReads++;
+    return _videoFormat;
+  }
+
+  @override
+  void retryVideoFormat() {
+    _videoFormat = retryFormat.future;
+  }
 
   @override
   Future<void> setWebMode(WebCastMode mode) async {
@@ -123,6 +161,7 @@ class _RemoteSession extends Fake implements CastSession {
   Future<void> refreshPlaylist() async {}
   @override
   Future<String> transportState() async {
+    transportReads++;
     final pending = nextTransport;
     nextTransport = null;
     if (pending != null) return pending.future;
@@ -136,11 +175,13 @@ class _RemoteSession extends Fake implements CastSession {
 
   @override
   Future<void> resume() async {
+    await pendingResume?.future;
     paused = false;
   }
 
   @override
   Future<CastPositionInfo> positionInfo() async {
+    positionReads++;
     final deferred = nextPosition;
     nextPosition = null;
     if (deferred != null) return deferred.future;
@@ -178,21 +219,341 @@ class _RemoteSession extends Fake implements CastSession {
   }
 }
 
+Future<VideoPlaylist> _twoEpisodes(WidgetTester tester) async {
+  final directory = Directory.systemTemp.createTempSync('cast-remote-');
+  addTearDown(() => directory.deleteSync(recursive: true));
+  final first = File.fromUri(directory.uri.resolve('第1集.mp4'))..createSync();
+  File.fromUri(directory.uri.resolve('第2集.mp4')).createSync();
+  final playlist = await tester.runAsync(() => VideoPlaylist.load(first.path));
+  return playlist!;
+}
+
 void main() {
+  testWidgets('Stop does not wait for a pending volume adjustment', (tester) async {
+    final volume = Completer<void>();
+    final session = _RemoteSession(null, hasVolume: true)..pendingVolume = volume;
+    addTearDown(session.changes.dispose);
+    var stops = 0;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: CastRemotePage(
+          session: session,
+          onStop: () async {
+            stops++;
+            session.active = false;
+            session.changes.notifyListeners();
+          },
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final slider = find.byWidgetPredicate((w) => w is Slider && w.max == 100);
+    await tester.ensureVisible(slider);
+    await tester.tapAt(tester.getCenter(slider) + const Offset(35, 0));
+    await tester.pump();
+    expect(session.sentVolume, isNotNull);
+    expect(find.text('正在调整电视音量…'), findsOneWidget);
+    await tester.tap(find.text('停止投屏'));
+    await tester.pump();
+    expect(stops, 1);
+    expect(volume.isCompleted, isFalse);
+    volume.completeError(StateError('late error'));
+    await tester.pumpAndSettle();
+    expect(stops, 1);
+    expect(find.text('投屏已结束'), findsOneWidget);
+    expect(find.text('重试'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Stop still waits for an outstanding Play request', (tester) async {
+    final play = Completer<void>();
+    final session = _RemoteSession(null)
+      ..paused = true
+      ..pendingResume = play;
+    addTearDown(session.changes.dispose);
+    var stops = 0;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: CastRemotePage(
+          session: session,
+          onStop: () async {
+            stops++;
+          },
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pump();
+    await tester.tap(find.text('停止投屏'));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(stops, 0);
+    play.complete();
+    await tester.pumpAndSettle();
+    expect(session.paused, isFalse);
+    expect(stops, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('remote distinguishes encoder speed from playback and missing progress', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 720));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final session = _RemoteSession(null)
+      ..usesSoftwareSpeed = true
+      ..playbackSpeed = CastPlaybackSpeed.doubleSpeed;
+    addTearDown(session.changes.dispose);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: CastRemotePage(session: session, onStop: () async {})),
+    ));
+    await tester.pumpAndSettle();
+    Future<void> poll() async {
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+    }
+    expect(find.textContaining('转码速度'), findsNothing);
+    session.transcodeSpeed = 0.87;
+    await poll();
+    expect(find.text('转码速度 0.87×'), findsOneWidget);
+    session.paused = true;
+    await poll();
+    expect(find.textContaining('转码速度'), findsNothing);
+    session
+      ..paused = false
+      ..transcodeSpeed = null
+      ..positionAvailable = false;
+    await poll();
+    await poll();
+    expect(find.textContaining('转码速度'), findsNothing);
+    expect(find.text('电视未返回进度，正在重试'), findsOneWidget);
+    expect(find.text('电视暂未响应'), findsNothing);
+    session.online = false;
+    await poll();
+    await poll();
+    expect(find.text('电视暂未响应'), findsOneWidget);
+    expect(find.textContaining('同一局域网'), findsOneWidget);
+    session
+      ..online = true
+      ..positionAvailable = true;
+    await tester.tap(find.text('重试状态'));
+    await tester.pumpAndSettle();
+    expect(find.text('正在投屏 · 播放中'), findsOneWidget);
+    expect(find.textContaining('同一局域网'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('polls share a pending read and expire 400 ms after it completes', (
+    tester,
+  ) async {
+    final response = Completer<String>();
+    final session = _RemoteSession(null)..nextTransport = response;
+    addTearDown(session.changes.dispose);
+    final first = session.pollTransport();
+    await tester.pump(const Duration(seconds: 1));
+    final second = session.pollTransport();
+    expect(session.transportReads, 1);
+    response.complete('PLAYING');
+    expect(await Future.wait([first, second]), ['PLAYING', 'PLAYING']);
+
+    session.paused = true;
+    await tester.pump(const Duration(milliseconds: 399));
+    expect(await session.pollTransport(), 'PLAYING');
+    expect(session.transportReads, 1);
+    await tester.pump(const Duration(milliseconds: 2));
+    expect(await session.pollTransport(), 'PAUSED_PLAYBACK');
+    expect(session.transportReads, 2);
+  });
+
+  testWidgets('invalidating a poll refreshes all readings despite a late response', (
+    tester,
+  ) async {
+    final response = Completer<CastPositionInfo>();
+    final session = _RemoteSession(null, hasVolume: true)..nextPosition = response;
+    addTearDown(session.changes.dispose);
+    final oldPosition = session.pollPosition();
+    expect(await session.pollTransport(), 'PLAYING');
+    expect(await session.pollVolume(), 56);
+    expect(await session.pollVolume(), 56);
+    expect(session.volumeReads, 1);
+
+    const target = Duration(seconds: 20);
+    session
+      ..lastSeek = target
+      ..paused = true
+      ..invalidatePoll();
+    final current = await session.pollPosition();
+    expect(current.position, target);
+    expect(await session.pollTransport(), 'PAUSED_PLAYBACK');
+    expect(await session.pollVolume(), 56);
+    response.complete((
+      position: Duration.zero,
+      duration: const Duration(minutes: 1),
+      televisionPosition: null,
+      televisionDuration: null,
+      estimated: false,
+    ));
+    expect((await oldPosition).position, Duration.zero);
+    expect((await session.pollPosition()).position, target);
+    expect(session.positionReads, 2);
+    expect(session.transportReads, 2);
+    expect(session.volumeReads, 2);
+  });
+
+  for (final size in const [Size(800, 600), Size(1000, 600), Size(260, 480)]) {
+    testWidgets(
+      'remote keeps stop visible and actionable at ${size.width} × ${size.height}',
+      (tester) async {
+        await tester.binding.setSurfaceSize(size);
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final session = _RemoteSession(await _twoEpisodes(tester), hasVolume: true)
+          ..usesSoftwareSpeed = true
+          ..playbackSpeed = CastPlaybackSpeed.doubleSpeed;
+        addTearDown(session.changes.dispose);
+        var stops = 0;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              appBar: AppBar(title: const Text('投屏遥控')),
+              body: MediaQuery(
+                data: MediaQueryData(
+                  size: size,
+                  textScaler: TextScaler.linear(size.width < 300 ? 1.3 : 1),
+                ),
+                child: CastRemotePage(
+                  session: session,
+                  onStop: () async {
+                    stops++;
+                    session.active = false;
+                    session.changes.notifyListeners();
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('56%'), findsOneWidget);
+        final stop = find.ancestor(
+          of: find.text('停止投屏'),
+          matching: find.bySubtype<FilledButton>(),
+        );
+        expect(stop.hitTestable(), findsOneWidget);
+        final button = tester.getRect(stop);
+        final remote = tester.getRect(find.byType(CastRemotePage));
+        expect(button.intersect(remote), button);
+        final details = find.text('投屏详情');
+        if (size.width == 1000) {
+          expect(tester.getRect(details).left, greaterThan(button.right));
+          expect(find.text('分辨率 1920 × 1080'), findsOneWidget);
+          expect(find.textContaining('播放列表 · 1/2').hitTestable(), findsOneWidget);
+        } else {
+          expect(find.text('分辨率 1920 × 1080'), findsNothing);
+          expect(session.formatReads, 0);
+          await tester.ensureVisible(details);
+          await tester.pumpAndSettle();
+          await tester.tap(details);
+          await tester.pumpAndSettle();
+          expect(find.text('分辨率 1920 × 1080'), findsOneWidget);
+          expect(tester.getRect(stop), button);
+        }
+        await tester.tap(stop);
+        await tester.pumpAndSettle();
+        expect(stops, 1);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
+  testWidgets('source detail retry restores metrics without moving playback', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 600));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final session = _RemoteSession(null).._videoFormat = Future.value(null);
+    addTearDown(session.changes.dispose);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: CastRemotePage(session: session, onStop: () async {})),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('暂时无法读取视频参数'), findsOneWidget);
+    expect(find.text('分辨率 暂不可用'), findsNothing);
+    await tester.tap(find.text('重新读取'));
+    await tester.pump();
+    expect(find.text('正在读取源视频信息…'), findsOneWidget);
+    expect(find.text('重新读取'), findsNothing);
+    session.retryFormat.complete((
+      width: 3840, height: 2160, fps: 59.94006, bitrate: 9894436.0,
+      totalBitrate: true, duration: const Duration(seconds: 5417),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('分辨率 3840 × 2160'), findsOneWidget);
+    expect(find.text('帧率 59.94 fps'), findsOneWidget);
+    expect(find.text('总码率 9.89 Mbps'), findsOneWidget);
+    expect(session.seeks, isEmpty);
+    expect(session.paused, isFalse);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('hidden remote stops polling and ignores playback keys', (tester) async {
+    final session = _RemoteSession(null);
+    addTearDown(session.changes.dispose);
+    final selected = ValueNotifier(false);
+    addTearDown(selected.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ValueListenableBuilder<bool>(
+            valueListenable: selected,
+            builder: (_, visible, _) => Offstage(
+              offstage: !visible,
+              child: CastRemotePage(
+                session: session,
+                isSelected: visible,
+                onStop: () async {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect((session.transportReads, session.positionReads), (0, 0));
+    expect(session.formatReads, 0);
+    selected.value = true;
+    // Check the selection callback before the next periodic refresh.
+    await tester.pump();
+    await tester.pump();
+    expect((session.transportReads, session.positionReads), (1, 1));
+
+    selected.value = false;
+    await tester.pumpAndSettle();
+    session.changes.notifyListeners();
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump(const Duration(seconds: 5));
+    expect(session.paused, isFalse);
+    expect(session.seeks, isEmpty);
+    expect((session.transportReads, session.positionReads), (1, 1));
+
+    selected.value = true;
+    await tester.pump();
+    await tester.pump();
+    expect((session.transportReads, session.positionReads), (2, 2));
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pumpAndSettle();
+    expect(session.seeks, [const Duration(seconds: 5)]);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets(
     'cast playlist selects episodes and applies the remote playback mode',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(800, 760));
       addTearDown(() => tester.binding.setSurfaceSize(null));
-      final directory = Directory.systemTemp.createTempSync('cast-remote-');
-      addTearDown(() => directory.deleteSync(recursive: true));
-      final first = File.fromUri(directory.uri.resolve('第1集.mp4'))
-        ..createSync();
-      File.fromUri(directory.uri.resolve('第2集.mp4')).createSync();
-      final playlist = await tester.runAsync(
-        () => VideoPlaylist.load(first.path),
-      );
-      final session = _RemoteSession(playlist!);
+      final playlist = await _twoEpisodes(tester);
+      final session = _RemoteSession(playlist);
       await tester.pumpWidget(
         MaterialApp(
           theme: ThemeData(splashFactory: NoSplash.splashFactory),

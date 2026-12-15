@@ -39,12 +39,15 @@ String resetLocalBrowserFiles(
       'openInNewTab': true,
     },
     'browser-history.json': <Object>[],
+    'browser-history.json.bak': <Object>[],
     'browser-settings.json': {
       'homeUrl': null,
       'openHomeInNewTabs': false,
       'recordHistory': true,
     },
     'bookmarks-bar.json': false,
+    'cast-settings.json': <String, Object?>{},
+    'cast-resume.json': <String, Object?>{},
     'settings.json': downloadSettings,
   };
   for (final entry in defaults.entries) {

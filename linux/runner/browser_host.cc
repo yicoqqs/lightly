@@ -736,7 +736,7 @@ class Surface {
   static void HandleFile(FlMethodChannel*, FlMethodCall* call, gpointer user_data) {
     auto* self = static_cast<Surface*>(user_data);
     const std::string method = fl_method_call_get_name(call);
-    if (method != "folder" && method != "torrent" && method != "subtitle" &&
+    if (method != "folder" && method != "torrent" && method != "subtitle" && method != "pickPlaybackFile" &&
         method != "transferFolder" && method != "transferFiles") {
       fl_method_call_respond_not_implemented(call, nullptr);
       return;
@@ -747,10 +747,12 @@ class Surface {
     }
     const bool folder = method == "folder" || method == "transferFolder";
     const bool subtitle = method == "subtitle";
+    const bool video = method == "pickPlaybackFile";
     const bool transfer_files = method == "transferFiles";
     auto* chooser = gtk_file_chooser_native_new(
         method == "transferFolder" ? "选择文件夹" : transfer_files ? "选择要发送的文件" :
-            folder ? "选择下载目录" : subtitle ? "打开字幕文件" : "打开种子文件", self->window_,
+            folder ? "选择下载目录" : video ? "重新定位视频" :
+            subtitle ? "打开字幕文件" : "打开种子文件", self->window_,
         folder ? GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER : GTK_FILE_CHOOSER_ACTION_OPEN,
         "选择", "取消");
     if (folder) {
@@ -763,8 +765,10 @@ class Surface {
       gtk_file_chooser_set_select_multiple(GTK_FILE_CHOOSER(chooser), TRUE);
     } else {
       auto* filter = gtk_file_filter_new();
-      gtk_file_filter_set_name(filter, subtitle ? "字幕文件" : "*.torrent");
-      if (subtitle) {
+      gtk_file_filter_set_name(filter, video ? "视频文件" : subtitle ? "字幕文件" : "*.torrent");
+      if (video) {
+        gtk_file_filter_add_mime_type(filter, "video/*");
+      } else if (subtitle) {
         for (const char* pattern : {"*.srt", "*.ass", "*.ssa", "*.vtt"}) {
           gtk_file_filter_add_pattern(filter, pattern);
         }

@@ -11,6 +11,12 @@ typedef CastVideoFormat = ({
   Duration? duration,
 });
 
+bool hasCastVideoDetails(CastVideoFormat? format) =>
+    format != null &&
+    ((format.width != null && format.height != null) ||
+        format.fps != null ||
+        format.bitrate != null);
+
 class CastLocalTracks {
   const CastLocalTracks(
     this.audioStream,
@@ -36,14 +42,23 @@ class CastLocalTracks {
 Future<CastVideoFormat?> probeCastVideo(
   String source, {
   required bool remote,
+  bool sequential = false,
 }) async {
   final json = await _probeCastMedia(source, [
+    // A Matroska preview can describe its tracks before the end index has
+    // downloaded. Don't ask the downloader to jump away from playback for it.
+    if (remote && sequential) ...['-seekable', '0'],
     '-select_streams', 'v',
     '-show_entries',
     'stream=width,height,avg_frame_rate,r_frame_rate,bit_rate:'
         'stream_disposition=attached_pic:format=bit_rate,duration',
   ], remote: remote);
-  return json == null ? null : parseCastVideoFormat(json);
+  if (json == null) return null;
+  try {
+    return parseCastVideoFormat(json);
+  } on FormatException {
+    return null;
+  }
 }
 
 Future<CastLocalTracks?> probeCastLocalTracks(String source) async {

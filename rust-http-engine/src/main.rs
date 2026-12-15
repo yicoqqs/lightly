@@ -12,6 +12,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -305,6 +306,10 @@ fn percent_decode(value: &str) -> String {
 }
 
 fn save(task: &Task, state_dir: &Path) -> Result<(), String> {
+    // Workers from an invalidated generation may still be winding down.
+    if task.status == "removed" {
+        return Ok(());
+    }
     let file = state_dir.join(format!("{}.json", task.gid));
     let temp = state_dir.join(format!("{}.tmp", task.gid));
     fs::write(&temp, serde_json::to_vec(task).map_err(|e| e.to_string())?)
@@ -313,9 +318,10 @@ fn save(task: &Task, state_dir: &Path) -> Result<(), String> {
     fs::rename(temp, file).map_err(|e| e.to_string())
 }
 
-fn status(task: &Task) -> Value {
+fn summary(task: &Task) -> Value {
     json!({
         "gid": task.gid, "status": task.status, "dir": task.dir,
+        "submissionId": task.gid.strip_prefix("http-r-"),
         "totalLength": task.total.to_string(),
         "completedLength": task.completed.to_string(),
         "downloadSpeed": task.speed.to_string(),
@@ -328,18 +334,23 @@ fn status(task: &Task) -> Value {
         "provider": if task.source.starts_with("baidu-cloud:") { Some("baidu") } else if task.douyin_video { Some("douyin") } else if task.bilibili_video { Some("bilibili") } else if task.cloud_file.is_some() { cloud_share::provider(&task.source).map(cloud_share::Provider::key) } else { task.quark_file.as_ref().map(|_| "quark") },
         "expectedSha256": task.expected_sha256,
         "integrityStatus": task.integrity_status,
-        "addressStats": address_report(task),
-        "connectionDiagnostics": task.diagnostics.values().map(|d| {
+        "files": [{"path": task.output_path, "uris": [{"uri": task.source}]}]
+    })
+}
+
+fn status(task: &Task) -> Value {
+    let mut report = summary(task);
+    report["addressStats"] = Value::Array(address_report(task));
+    report["recentRequests"] = json!(task.recent_requests);
+    report["connectionDiagnostics"] = Value::Array(task.diagnostics.values().map(|d| {
             let mut value = serde_json::to_value(d).unwrap_or_default();
             value["requestAgeMs"] = json!(d.started.elapsed().as_millis() as u64);
             value["averageConnectionBps"] = json!((d.bytes as f64 / d.started.elapsed().as_secs_f64().max(0.001)) as u64);
             value["idleMs"] = json!(d.last_data.elapsed().as_millis() as u64);
             value["phaseAgeMs"] = json!(d.phase_started.elapsed().as_millis() as u64);
             value
-        }).collect::<Vec<_>>(),
-        "recentRequests": task.recent_requests,
-        "files": [{"path": task.output_path, "uris": [{"uri": task.source}]}]
-    })
+        }).collect());
+    report
 }
 
 #[derive(Clone, Copy)]
@@ -638,11 +649,19 @@ fn download_segment_once(
     } else if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .open(&part_path)
-        .map_err(|e| e.to_string())?;
+    let mut file = {
+        let _guard = io_lock.read().map_err(|e| e.to_string())?;
+        let current = task.lock().map_err(|e| e.to_string())?;
+        if current.status != "active" || current.generation != generation {
+            return Ok(SegmentOutcome::Finished);
+        }
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&part_path)
+            .map_err(|e| e.to_string())?
+    };
     file.seek(SeekFrom::Start(segment.start + segment.done))
         .map_err(|e| e.to_string())?;
     let mut buffer = vec![0_u8; buffer_size];
@@ -897,6 +916,18 @@ fn elastic_block_size(
     } else {
         base
     }
+}
+
+// If a file was removed or truncated between checkpoints (including an
+// interrupted delete), no saved byte range can be assumed to still exist.
+fn check_partial_ranges(segments: &mut [Segment], file_len: u64) -> u64 {
+    if segments.iter().any(|s| s.done > 0 && s.start.saturating_add(s.done) > file_len) {
+        for segment in segments {
+            segment.done = 0;
+        }
+        return 0;
+    }
+    segments.iter().map(|segment| segment.done).sum()
 }
 
 // A persisted segment's completed prefix stays on disk. Adjacent missing
@@ -1164,6 +1195,12 @@ fn run_inner(
         t.segments = prepared.segments;
         t.preview_request = None;
         if t.range_supported {
+            let len = match fs::metadata(&t.part_path) {
+                Ok(meta) => meta.len(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(err) => return Err(err.to_string()),
+            };
+            t.completed = check_partial_ranges(&mut t.segments, len);
             rebuild_range_gaps(&mut t.segments);
         }
         // Without ranges, resuming requires a clean restart.
@@ -1202,7 +1239,15 @@ fn run_inner(
         (count, Arc::new(Mutex::new(pending)), startup)
     };
     let mut workers = Vec::new();
-    for _ in 0..count {
+    for i in 0..count {
+        // Reserve one lane per task. Extra workers share a process-wide budget.
+        let permit = if i == 0 {
+            None
+        } else if let Some(permit) = WorkerPermit::try_claim() {
+            Some(permit)
+        } else {
+            break;
+        };
         let shared = task.clone();
         let http = http.clone();
         let queue = queue.clone();
@@ -1210,6 +1255,7 @@ fn run_inner(
         let quark_download = quark_download.clone();
         let douyin_cdn = douyin_cdn.clone();
         let worker = thread::Builder::new().spawn(move || loop {
+            let _permit = &permit;
             let index = {
                 let mut pending = queue.lock().map_err(|e| e.to_string())?;
                 let mut t = shared.lock().map_err(|e| e.to_string())?;
@@ -1354,7 +1400,7 @@ fn run_inner(
         t.integrity_status = "SHA256 已通过".into();
     }
     if let Some(files) = &dash {
-        fs::rename(&files.output, &t.output_path).map_err(|e| e.to_string())?;
+        publish_download(&files.output, Path::new(&t.output_path))?;
         let _ = fs::remove_file(&t.part_path);
         if let Ok(metadata) = fs::metadata(&t.output_path) {
             t.total = metadata.len();
@@ -1362,14 +1408,149 @@ fn run_inner(
         }
         t.integrity_status.clear();
     } else {
-        fs::rename(&t.part_path, &t.output_path).map_err(|e| e.to_string())?;
+        publish_download(Path::new(&t.part_path), Path::new(&t.output_path))?;
     }
     t.status = "complete".to_string();
     t.speed = 0;
     save(&t, state_dir)
 }
 
+// The name chosen when the task was created may have been taken since then.
+// Publish in one non-replacing operation, including for muxed videos.
+fn publish_download(source: &Path, target: &Path) -> Result<(), String> {
+    publish_new(source, target).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            format!("已有同名文件，请移走后重试：{}", target.display())
+        } else {
+            format!("无法保存下载文件 {}：{error}", target.display())
+        }
+    })
+}
+
+#[cfg(windows)]
+fn publish_new(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileW(existing: *const u16, destination: *const u16) -> i32;
+    }
+    let wide = |path: &Path| path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let absolute = |path: &Path| -> std::io::Result<PathBuf> {
+        let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(fs::canonicalize(parent)?.join(name))
+    };
+    let from = wide(&absolute(source)?);
+    let to = wide(&absolute(target)?);
+    // SAFETY: Both terminated UTF-16 buffers live through this synchronous call.
+    // MoveFileW has no replace flag, and supports FAT/exFAT as well as NTFS.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn publish_new(source: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let from = CString::new(source.as_os_str().as_bytes())?;
+        let to = CString::new(target.as_os_str().as_bytes())?;
+        // SAFETY: Both file names are valid C strings throughout the call.
+        #[cfg(target_os = "linux")]
+        let rc = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD, from.as_ptr(),
+                libc::AT_FDCWD, to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if !matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) {
+            return Err(error);
+        }
+    }
+    // Older systems can still publish atomically using a same-volume link.
+    fs::hard_link(source, target)?;
+    let _ = fs::remove_file(source);
+    Ok(())
+}
+
 const MAX_DOWNLOAD_TASKS: usize = 50;
+
+// Additional lanes are returned on normal exit, errors, thread creation failure or panic.
+static EXTRA_WORKERS: AtomicUsize = AtomicUsize::new(0);
+struct WorkerPermit;
+
+impl WorkerPermit {
+    fn try_claim() -> Option<Self> {
+        let limit = if cfg!(windows) { MAX_HTTP_CONNECTIONS - 1 } else { 255 };
+        if EXTRA_WORKERS.fetch_add(1, Ordering::Relaxed) < limit {
+            Some(Self)
+        } else {
+            EXTRA_WORKERS.fetch_sub(1, Ordering::Relaxed);
+            None
+        }
+    }
+}
+
+impl Drop for WorkerPermit {
+    fn drop(&mut self) {
+        EXTRA_WORKERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn remove_if_present(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("无法删除 {}：{error}", path.display())),
+    }
+}
+
+fn remove_http_task(
+    tasks: &mut HashMap<String, Shared>,
+    state_dir: &Path,
+    gid: &str,
+    delete_files: bool,
+) -> Result<(), String> {
+    let shared = tasks.get(gid).ok_or("任务不存在")?.clone();
+    let lock = shared.lock().map_err(|e| e.to_string())?.io_lock.clone();
+    // Use the same lock order as the writer. A worker waiting for an HTTP
+    // response must recheck its generation before creating the part file.
+    let _guard = lock.write().map_err(|e| e.to_string())?;
+    let mut task = shared.lock().map_err(|e| e.to_string())?;
+    let part = Path::new(&task.dir).join(format!("{gid}.clear-part"));
+    if !gid.starts_with("http-") || !gid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || task.gid != gid || (delete_files && Path::new(&task.part_path) != part)
+    {
+        return Err("任务分片路径与下载目录不匹配".into());
+    }
+    if task.status == "active" || task.status == "waiting" {
+        task.status = "paused".into();
+        task.speed = 0;
+        task.generation += 1;
+        task.active_connections = 0;
+        archive_interrupted(&mut task);
+        save(&task, state_dir)?;
+    }
+    if delete_files {
+        // Only the owned partial belongs to this RPC. The UI may still show
+        // "active" after publication. Final files require a verified identity.
+        remove_if_present(&part)?;
+    }
+    remove_if_present(&state_dir.join(format!("{gid}.json")))?;
+    task.status = "removed".into();
+    tasks.remove(gid);
+    Ok(())
+}
 
 struct DownloadQueue {
     limit: usize,
@@ -1692,14 +1873,29 @@ fn rpc(
                 return Err("SHA256 必须为 64 位十六进制字符串".into());
             }
             fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            let gid = format!(
+            let gid = if let Some(id) = options.get("submissionId").and_then(Value::as_str) {
+                if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    return Err("无效的提交编号".into());
+                }
+                let gid = format!("http-r-{id}");
+                if let Some(existing) = tasks.get(&gid) {
+                    let existing = existing.lock().map_err(|e| e.to_string())?;
+                    if existing.source != source || existing.dir != dir {
+                        return Err("此提交编号已用于其他下载".into());
+                    }
+                    return Ok(json!(gid));
+                }
+                gid
+            } else {
+                format!(
                 "http-{:x}-{:x}",
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_err(|e| e.to_string())?
                     .as_nanos(),
                 std::process::id()
-            );
+                )
+            };
             let name = if let Some(title) = douyin_title {
                 let title: String = title.chars().take(70).collect();
                 format!("抖音-{}.mp4", sanitize_filename(&title))
@@ -1805,12 +2001,39 @@ fn rpc(
             tasks.insert(gid.clone(), Arc::new(Mutex::new(task)));
             Ok(json!(gid))
         }
+        "tellHttpProgress" => {
+            let ids = params.first().and_then(Value::as_array).ok_or("缺少任务列表")?;
+            let mut queued = Vec::new();
+            bt.queue_state(&mut queued);
+            for shared in tasks.values() {
+                let task = shared.lock().map_err(|e| e.to_string())?;
+                if task.status == "waiting" {
+                    queued.push((task.queue_order, task.gid.clone()));
+                }
+            }
+            queued.sort_unstable_by_key(|row| row.0);
+            let positions: HashMap<_, _> = queued.into_iter().enumerate()
+                .map(|(index, (_, gid))| (gid, index + 1))
+                .collect();
+            let mut updates = Vec::with_capacity(ids.len());
+            for id in ids.iter().filter_map(Value::as_str) {
+                if let Some(shared) = tasks.get(id) {
+                    let task = shared.lock().map_err(|e| e.to_string())?;
+                    let mut update = summary(&task);
+                    if let Some(position) = positions.get(id) {
+                        update["queuePosition"] = json!(position);
+                    }
+                    updates.push(update);
+                }
+            }
+            Ok(Value::Array(updates))
+        }
         "tellActive" => {
             let mut result: Vec<Value> = tasks
                 .values()
                 .filter_map(|t| {
                     let t = t.lock().ok()?;
-                    (t.status == "active").then(|| status(&t))
+                    (t.status == "active").then(|| summary(&t))
                 })
                 .collect();
             result.extend(
@@ -1827,8 +2050,8 @@ fn rpc(
                 .filter_map(|t| {
                     let t = t.lock().ok()?;
                     match t.status.as_str() {
-                        "waiting" => Some((t.queue_order, status(&t))),
-                        "paused" => Some((u64::MAX, status(&t))),
+                        "waiting" => Some((t.queue_order, summary(&t))),
+                        "paused" => Some((u64::MAX, summary(&t))),
                         _ => None,
                     }
                 })
@@ -1868,7 +2091,11 @@ fn rpc(
                 .ok_or("任务不存在")?
                 .lock()
                 .map_err(|e| e.to_string())?;
-            Ok(status(&task))
+            if params.get(1).and_then(Value::as_str) == Some("summary") {
+                Ok(summary(&task))
+            } else {
+                Ok(status(&task))
+            }
         }
         "changeConnections" => {
             let gid = params
@@ -1900,7 +2127,12 @@ fn rpc(
             }
             Ok(json!(count))
         }
-        "pause" | "unpause" | "remove" => {
+        "remove" | "removeHttpFiles" => {
+            let gid = params.first().and_then(Value::as_str).ok_or("缺少任务 ID")?;
+            remove_http_task(tasks, state_dir, gid, method == "removeHttpFiles")?;
+            Ok(json!(gid))
+        }
+        "pause" | "unpause" => {
             let gid = params
                 .first()
                 .and_then(Value::as_str)
@@ -1915,12 +2147,6 @@ fn rpc(
                     t.active_connections = 0;
                     archive_interrupted(&mut t);
                 }
-            } else if method == "remove" {
-                t.status = "removed".to_string();
-                t.speed = 0;
-                t.generation += 1;
-                t.active_connections = 0;
-                archive_interrupted(&mut t);
             } else if t.status == "paused" || t.status == "error" {
                 t.status = "waiting".to_string();
                 t.queue_order = queue.next_order();
@@ -2040,6 +2266,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         if let Ok(bytes) = fs::read(&path) {
             if let Ok(mut task) = serde_json::from_slice::<Task>(&bytes) {
+                if task.status == "removed" {
+                    continue;
+                }
                 task.http_limit = http_limit.clone();
                 queue.last_order = queue.last_order.max(task.queue_order);
                 if task.status == "active" {
@@ -2188,7 +2417,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         d.peak_speed = d.peak_speed.max(d.speed);
                         d.previous_bytes = d.bytes;
                     }
-                    let _ = save(&t, &state_dir);
+                    if t.status == "active" {
+                        let _ = save(&t, &state_dir);
+                    }
                 }
             }
             last_tick = Instant::now();
@@ -2244,6 +2475,45 @@ mod diagnostic_tests {
     }
 
     #[test]
+    fn publishing_never_overwrites_a_late_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "lightly-publish-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let part = dir.join("http-test.clear-part");
+        let output = dir.join("已存在.mp4");
+        fs::write(&part, b"download").unwrap();
+        fs::write(&output, b"existing").unwrap();
+        assert!(publish_download(&part, &output).unwrap_err().contains("同名文件"));
+        assert_eq!(fs::read(&output).unwrap(), b"existing");
+        assert_eq!(fs::read(&part).unwrap(), b"download");
+        fs::remove_file(&output).unwrap();
+        publish_download(&part, &output).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"download");
+        assert!(!part.exists());
+        fs::remove_file(output).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_or_truncated_partial_restarts_all_ranges() {
+        let mut segments = vec![
+            Segment { start: 0, end: 49, done: 12 },
+            Segment { start: 50, end: 99, done: 8 },
+        ];
+        assert_eq!(check_partial_ranges(&mut segments, 58), 20);
+        assert_eq!(check_partial_ranges(&mut segments, 57), 0);
+        rebuild_range_gaps(&mut segments);
+        assert_eq!(segments.len(), 1);
+        assert_eq!((segments[0].start, segments[0].end, segments[0].done), (0, 99, 0));
+        segments[0].done = 90;
+        assert_eq!(check_partial_ranges(&mut segments, 0), 0);
+        assert_eq!(segments[0].done, 0);
+    }
+
+    #[test]
     fn legacy_task_loads_and_diagnostics_are_transient() {
         let mut task: Task = serde_json::from_value(json!({
             "gid":"http-test", "source":"https://example.invalid/private", "dir":"test",
@@ -2278,6 +2548,10 @@ mod diagnostic_tests {
                 last_data: Instant::now(),
             },
         );
+        let compact = summary(&task);
+        for key in ["connectionDiagnostics", "recentRequests", "addressStats"] {
+            assert!(compact.get(key).is_none());
+        }
         let snapshot = status(&task);
         assert_eq!(snapshot["connectionDiagnostics"][0]["speed"], 2048);
         assert_eq!(snapshot["connectionDiagnostics"][0]["http_status"], 206);

@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
@@ -9,8 +11,50 @@ import 'bookmark_store.dart';
 import 'browser_list_search.dart';
 import 'desktop_paths.dart';
 import 'native_dialog.dart';
+import 'recoverable_history.dart';
 
 typedef BrowserVisit = ({String url, String title, DateTime time});
+
+enum _Action { record, title, remove, restore, clear, refresh }
+
+class _HistoryChange {
+  const _HistoryChange(this.action, {this.visit, this.title, this.cutoff});
+  final _Action action;
+  final BrowserVisit? visit;
+  final String? title;
+  final DateTime? cutoff;
+
+  ({bool changed, BrowserVisit? removed}) apply(List<BrowserVisit> latest) {
+    const unchanged = (changed: false, removed: null);
+    int find() => latest.indexWhere(
+      (item) => item.url == visit!.url && item.time.isAtSameMomentAs(visit!.time),
+    );
+    switch (action) {
+      case _Action.refresh:
+        return unchanged;
+      case _Action.record:
+        latest.insert(0, visit!);
+      case _Action.title:
+        final index = find();
+        if (index < 0 || latest[index].title == title) return unchanged;
+        latest[index] = (url: visit!.url, title: title!, time: latest[index].time);
+      case _Action.remove:
+        final index = find();
+        if (index < 0) return unchanged;
+        return (changed: true, removed: latest.removeAt(index));
+      case _Action.restore:
+        if (find() >= 0) return unchanged;
+        final index = latest.indexWhere((item) => item.time.isBefore(visit!.time));
+        latest.insert(index < 0 ? latest.length : index, visit!);
+      case _Action.clear:
+        final before = latest.length;
+        latest.removeWhere((item) => cutoff == null || !item.time.isBefore(cutoff!));
+        if (latest.length == before) return unchanged;
+    }
+    if (latest.length > 5000) latest.length = 5000;
+    return (changed: true, removed: null);
+  }
+}
 
 class BrowserHistory extends ChangeNotifier {
   BrowserHistory({File? file}) : _file = file;
@@ -19,117 +63,160 @@ class BrowserHistory extends ChangeNotifier {
 
   final File? _file;
   List<BrowserVisit>? _visits;
+  String? recoveryNotice;
 
   static File? _profileFile() {
     final local = desktopDataPath;
-    return local == null
-        ? null
-        : File('$local/browser-history.json');
+    return local == null ? null : File('$local/browser-history.json');
   }
 
   List<BrowserVisit> get visits => _visits ??= List.unmodifiable(_read());
 
+  bool _disposed = false;
+  final _pending = <(_HistoryChange, Completer<BrowserVisit?>)>[];
+  Future<void>? _writing;
+  (DateTime, int)? _version;
+
+  static (DateTime, int) _stamp(FileStat stat) => (stat.modified, stat.size);
+
   List<BrowserVisit> _read() {
     final file = _file;
     if (file == null) return [...?_visits];
-    if (!file.existsSync()) return [];
-    final records = jsonDecode(file.readAsStringSync()) as List;
-    return [
-      for (final item in records)
-        (
-          url: item['url'] as String,
-          title: item['title'] as String,
-          time: DateTime.parse(item['time'] as String).toLocal(),
-        ),
-    ];
+    _version = _stamp(file.statSync());
+    final result = _readFile(file);
+    recoveryNotice ??= result.warning;
+    return result.rows;
   }
 
-  void refresh() {
-    _publish(_read());
+  static HistoryRead<BrowserVisit> _readFile(File file) =>
+      readHistory<BrowserVisit>(file, (item) {
+        if (item case {
+          'url': final String url,
+          'title': final String title,
+          'time': final String time,
+        }) {
+          final date = DateTime.tryParse(time);
+          if (url.isNotEmpty && date != null) {
+            return (url: url, title: title, time: date.toLocal());
+          }
+        }
+        return null;
+      });
+
+  void refresh() => _publish(_read());
+
+  Future<void> refreshIfChanged() async {
+    // A history tab can render immediately while the initial file loads.
+    _visits ??= const [];
+    final file = _file;
+    if (file == null || _writing != null) return;
+    final current = _stamp(await file.stat());
+    if (_disposed || _writing != null || current == _version) return;
+    await _update(const _HistoryChange(_Action.refresh));
   }
 
   void _publish(List<BrowserVisit> latest) {
-    if (listEquals(_visits, latest)) return;
+    if (_disposed || listEquals(_visits, latest)) return;
     _visits = List.unmodifiable(latest);
     notifyListeners();
   }
 
-  Future<void> record(BrowserVisit visit) async {
-    _update((latest) {
-      latest.insert(0, visit);
-      if (latest.length > 5000) latest.removeLast();
-      return true;
-    });
+  Future<void> record(BrowserVisit visit) =>
+      _update(_HistoryChange(_Action.record, visit: visit));
+
+  Future<void> updateTitle(BrowserVisit visit, String title) =>
+      _update(_HistoryChange(_Action.title, visit: visit, title: title));
+
+  Future<BrowserVisit?> remove(BrowserVisit visit) =>
+      _update(_HistoryChange(_Action.remove, visit: visit));
+
+  Future<void> restore(BrowserVisit visit) =>
+      _update(_HistoryChange(_Action.restore, visit: visit));
+
+  Future<void> clear({Duration? range}) => _update(
+    _HistoryChange(
+      _Action.clear,
+      cutoff: range == null ? null : DateTime.now().subtract(range),
+    ),
+  );
+
+  Future<void> flush() async {
+    await _writing;
   }
 
-  Future<void> updateTitle(BrowserVisit visit, String title) async {
-    _update((latest) {
-      final index = latest.indexWhere((record) => _sameVisit(record, visit));
-      if (index == -1 || latest[index].title == title) return false;
-      latest[index] = (url: visit.url, title: title, time: latest[index].time);
-      return true;
-    });
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
   }
 
-  bool _sameVisit(BrowserVisit a, BrowserVisit b) =>
-      a.url == b.url && a.time.isAtSameMomentAs(b.time);
-
-  Future<BrowserVisit?> remove(BrowserVisit visit) async {
-    BrowserVisit? removed;
-    _update((latest) {
-      final index = latest.indexWhere((record) => _sameVisit(record, visit));
-      if (index == -1) return false;
-      removed = latest.removeAt(index);
-      return true;
-    });
-    return removed;
-  }
-
-  Future<void> restore(BrowserVisit visit) async {
-    _update((latest) {
-      if (latest.any((record) => _sameVisit(record, visit))) return false;
-      final index = latest.indexWhere(
-        (record) => record.time.isBefore(visit.time),
-      );
-      latest.insert(index == -1 ? latest.length : index, visit);
-      if (latest.length > 5000) latest.removeLast();
-      return true;
-    });
-  }
-
-  Future<void> clear({Duration? range}) async {
-    final cutoff = range == null ? null : DateTime.now().subtract(range);
-    _update((latest) {
-      final before = latest.length;
-      latest.removeWhere(
-        (visit) => cutoff == null || !visit.time.isBefore(cutoff),
-      );
-      return before != latest.length;
-    });
-  }
-
-  void _update(bool Function(List<BrowserVisit>) mutate) {
-    final file = _file;
-    final latest = withProfileFileWriteLock(file, () {
+  Future<BrowserVisit?> _update(_HistoryChange change) {
+    if (_file == null) {
       final latest = _read();
-      if (mutate(latest) && file != null) _save(file, latest);
-      return latest;
-    });
-    _publish(latest);
+      final result = change.apply(latest);
+      _publish(latest);
+      return Future.value(result.removed);
+    }
+    final result = Completer<BrowserVisit?>();
+    _pending.add((change, result));
+    _writing ??= Future.microtask(_drain);
+    return result.future;
   }
 
-  void _save(File file, List<BrowserVisit> latest) {
+  Future<void> _drain() async {
+    while (_pending.isNotEmpty) {
+      final batch = _pending.toList();
+      _pending.clear();
+      try {
+        final result = await _commit(_file!.path, [for (final item in batch) item.$1]);
+        _version = result.version;
+        final changedNotice = result.warning != null && recoveryNotice == null;
+        recoveryNotice ??= result.warning;
+        if (changedNotice && !_disposed && listEquals(_visits, result.visits)) {
+          notifyListeners();
+        }
+        _publish(result.visits);
+        for (var i = 0; i < batch.length; i++) {
+          batch[i].$2.complete(result.removed[i]);
+        }
+      } catch (error, stack) {
+        for (final item in batch) {
+          item.$2.completeError(error, stack);
+        }
+      }
+    }
+    _writing = null;
+  }
+
+  // Only transfer plain commands. Listeners and pending futures stay on the UI isolate.
+  static Future<
+    ({List<BrowserVisit> visits, List<BrowserVisit?> removed, (DateTime, int) version, String? warning})
+  >
+  _commit(String path, List<_HistoryChange> changes) => Isolate.run(() {
+    final file = File(path);
+    return withProfileFileWriteLock(file, () {
+      final result = _readFile(file);
+      final latest = result.rows;
+      final removed = <BrowserVisit?>[];
+      var dirty = false;
+      for (final change in changes) {
+        final outcome = change.apply(latest);
+        removed.add(outcome.removed);
+        dirty |= outcome.changed;
+      }
+      if (dirty || result.warning != null) {
+        _save(file, latest, damaged: result.warning != null);
+      }
+      return (visits: latest, removed: removed, version: _stamp(file.statSync()), warning: result.warning);
+    });
+  });
+
+  static void _save(File file, List<BrowserVisit> latest, {required bool damaged}) {
     final snapshot = jsonEncode([
       for (final visit in latest)
-        {
-          'url': visit.url,
-          'title': visit.title,
-          'time': visit.time.toUtc().toIso8601String(),
-        },
+        {'url': visit.url, 'title': visit.title, 'time': visit.time.toUtc().toIso8601String()},
     ]);
-    final temporary = File('${file.path}.tmp');
-    temporary.writeAsStringSync(snapshot, flush: true);
-    temporary.renameSync(file.path);
+    writeHistory(file, snapshot, damaged: damaged);
   }
 }
 
@@ -299,6 +386,8 @@ class _BrowserHistoryPageState extends State<BrowserHistoryPage> {
       padding: const EdgeInsets.all(24),
       child: Column(
         children: [
+          if (history.recoveryNotice case final notice?)
+            Text(notice, style: Theme.of(context).textTheme.bodySmall),
           BrowserListSearch(
             controller: widget.searchController,
             focusNode: widget.searchFocus,

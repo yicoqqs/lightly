@@ -8,6 +8,7 @@ project(runner LANGUAGES CXX)
 # Any new source files that you add to the application should be added here.
 add_library(${BINARY_NAME} SHARED
   "browser_passwords.cpp"
+  "cast_window.cpp"
   "cef_browser.cpp"
   "douyin_webview.cpp"
   "flutter_window.cpp"
@@ -20,6 +21,7 @@ add_library(${BINARY_NAME} SHARED
   "Runner.rc"
   "runner.exe.manifest"
 )
+set_source_files_properties("cast_window.cpp" PROPERTIES COMPILE_OPTIONS "/utf-8")
 set_source_files_properties("Runner.rc" PROPERTIES
   OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/app_icon.ico"
 )

@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'bookmark_store.dart';
+import 'browser_history.dart';
 import 'browser_passwords.dart';
 import 'browser_sync_merge.dart';
 import 'browser_sync_state.dart';
@@ -616,6 +617,8 @@ class BrowserSync extends ChangeNotifier {
       _forgetConnection('正在清除本机同步数据和登录会话…');
       await _clearLocalPasswords();
       await _quarkSessions?.clear();
+      // Finish any visits queued before clearingLocalData was set.
+      await BrowserHistory.shared.flush();
       final downloadDefaults = DownloadSettings.defaults().toJson();
       final revision = await compute(_resetBrowserFiles, (directory.path, downloadDefaults));
       browserProfileResets.value = (

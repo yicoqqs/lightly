@@ -62,6 +62,53 @@ std::wstring WideTabTitle(const std::string& title) {
   return result;
 }
 
+// Paths can be reused after a download is moved. Also reject reparse points:
+// the shell must never follow a replacement link during cleanup.
+std::string DownloadFileIdentity(const std::wstring& path) {
+  HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return {};
+  BY_HANDLE_FILE_INFORMATION info{};
+  const bool read = GetFileInformationByHandle(file, &info) != FALSE;
+  CloseHandle(file);
+  if (!read || (info.dwFileAttributes &
+      (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+      (!info.nFileIndexHigh && !info.nFileIndexLow)) return {};
+  std::string stamp = "win1";
+  for (DWORD part : {info.dwVolumeSerialNumber, info.nFileIndexHigh,
+           info.nFileIndexLow, info.ftCreationTime.dwHighDateTime,
+           info.ftCreationTime.dwLowDateTime, info.nFileSizeHigh, info.nFileSizeLow,
+           info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime}) {
+    stamp += "-" + std::to_string(part);
+  }
+  return stamp;
+}
+
+bool RecycleDownload(HWND owner, const std::wstring& path, const std::string& expected) {
+  using Microsoft::WRL::ComPtr;
+  if (expected.empty() || path.size() < 3 || path[1] != L':') return false;
+  const auto root = path.substr(0, 3);
+  SHQUERYRBINFO bin{};
+  bin.cbSize = sizeof(bin);
+  if (GetDriveTypeW(root.c_str()) != DRIVE_FIXED ||
+      FAILED(SHQueryRecycleBinW(root.c_str(), &bin))) return false;
+  ComPtr<IFileOperation> operation;
+  ComPtr<IShellItem> item;
+  if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&operation))) ||
+      FAILED(operation->SetOwnerWindow(owner)) ||
+      FAILED(operation->SetOperationFlags(FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO |
+          FOF_WANTNUKEWARNING | FOF_NOERRORUI | FOF_SILENT | FOFX_EARLYFAILURE)) ||
+      FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) ||
+      FAILED(operation->DeleteItem(item.Get(), nullptr)) ||
+      DownloadFileIdentity(path) != expected ||
+      FAILED(operation->PerformOperations())) return false;
+  BOOL aborted = TRUE;
+  return SUCCEEDED(operation->GetAnyOperationsAborted(&aborted)) && !aborted &&
+         GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+}
+
 flutter::EncodableList TransferPathsFromDrop(HDROP drop) {
   flutter::EncodableList paths;
   if (!drop) return paths;
@@ -77,8 +124,8 @@ flutter::EncodableList TransferPathsFromDrop(HDROP drop) {
   return paths;
 }
 
-HRESULT PickTransferPaths(HWND owner, bool folder, const std::string* initial,
-                          flutter::EncodableList& paths) {
+HRESULT PickLocalPaths(HWND owner, bool folder, bool video, const std::string* initial,
+                       flutter::EncodableList& paths) {
   using Microsoft::WRL::ComPtr;
   if (!IsWindow(owner)) return E_HANDLE;
 
@@ -88,12 +135,22 @@ HRESULT PickTransferPaths(HWND owner, bool folder, const std::string* initial,
   if (FAILED(status)) return status;
   const FILEOPENDIALOGOPTIONS options =
       FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR |
-      (folder ? FOS_PICKFOLDERS : (FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT));
+      (folder ? FOS_PICKFOLDERS : video ? FOS_FILEMUSTEXIST
+                                      : (FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT));
   status = dialog->SetOptions(options);
   if (FAILED(status)) return status;
-  dialog->SetTitle(folder ? L"\u9009\u62E9\u6587\u4EF6\u5939"
-                          : L"\u9009\u62E9\u8981\u53D1\u9001\u7684\u6587\u4EF6");
-  if (folder && initial && !initial->empty()) {
+  if (video) {
+    dialog->SetTitle(L"\u91cd\u65b0\u5b9a\u4f4d\u89c6\u9891");
+    const COMDLG_FILTERSPEC filter = {L"\u89c6\u9891\u6587\u4ef6",
+        L"*.mp4;*.mkv;*.mov;*.avi;*.webm;*.m4v;*.wmv;*.flv;*.mpg;*.mpeg;*.ts;*.m2ts;"
+        L"*.mts;*.3gp;*.asf;*.rm;*.rmvb;*.ogv;*.vob;*.mxf;*.f4v;*.divx"};
+    status = dialog->SetFileTypes(1, &filter);
+    if (FAILED(status)) return status;
+  } else {
+    dialog->SetTitle(folder ? L"\u9009\u62E9\u6587\u4EF6\u5939"
+                            : L"\u9009\u62E9\u8981\u53D1\u9001\u7684\u6587\u4EF6");
+  }
+  if ((folder || video) && initial && !initial->empty()) {
     const auto directory = CefString(*initial).ToWString();
     ComPtr<IShellItem> item;
     if (SUCCEEDED(SHCreateItemFromParsingName(directory.c_str(), nullptr,
@@ -197,6 +254,7 @@ class SiteCookieVisitor final : public CefCookieVisitor {
 };
 
 constexpr UINT_PTR kCefNavigationTimer = 0xC3F;
+constexpr int32_t kCastRemoteTab = -7;
 constexpr UINT kCefNavigationPaintMs = 50;
 constexpr UINT kBookmarkTabIntervalMs = 140;
 constexpr UINT_PTR kBrowserPaneSubclass = 1;
@@ -952,8 +1010,9 @@ class FlutterWindow::DialogWindow final : public Win32Window {
 
 class FlutterWindow::DetachedBrowserWindow final : public Win32Window {
  public:
-  DetachedBrowserWindow(FlutterWindow& owner, FlutterDesktopEngineRef engine)
-      : owner_(owner), engine_(engine) {}
+  DetachedBrowserWindow(FlutterWindow& owner, FlutterDesktopEngineRef engine,
+                        bool mini)
+      : cast_mini(mini), owner_(owner), engine_(engine) {}
   ~DetachedBrowserWindow() override { Destroy(); }
 
   int64_t view_id() const { return FlutterDesktopViewControllerGetViewId(controller_); }
@@ -966,6 +1025,8 @@ class FlutterWindow::DetachedBrowserWindow final : public Win32Window {
   bool quick_transfer_drop = false;
   HWND menu_pane = nullptr;
   bool fullscreen = false;
+  const bool cast_mini;
+  bool hidden_for_cast = false;
 
   void SetFullscreen(bool enter) {
     const auto handle = GetHandle();
@@ -1012,7 +1073,7 @@ class FlutterWindow::DetachedBrowserWindow final : public Win32Window {
     controller_ = FlutterDesktopEngineCreateViewController(engine_, &size);
     if (!controller_) return false;
     SetChildContent(view_handle());
-    DragAcceptFiles(GetHandle(), TRUE);
+    DragAcceptFiles(GetHandle(), !cast_mini);
     SetPropW(GetHandle(), kDetachedBrowserWindow, reinterpret_cast<HANDLE>(this));
     SetWindowSubclass(view_handle(), FlutterViewSubclass, kFlutterViewSubclass, TRUE);
     SetWindowPos(GetHandle(), nullptr, 0, 0, 0, 0,
@@ -1040,6 +1101,12 @@ class FlutterWindow::DetachedBrowserWindow final : public Win32Window {
         owner_.browser_channel_->InvokeMethod("detachedWindowCloseRequested",
             std::make_unique<flutter::EncodableValue>(view_id()));
       }
+      return 0;
+    }
+    if (message == WM_GETMINMAXINFO && cast_mini) {
+      auto* limits = reinterpret_cast<MINMAXINFO*>(lparam);
+      const auto dpi = GetDpiForWindow(hwnd);
+      limits->ptMinTrackSize = {MulDiv(332, dpi, 96), MulDiv(300, dpi, 96)};
       return 0;
     }
     if (message == WM_NCCALCSIZE || message == WM_GETMINMAXINFO) {
@@ -2175,7 +2242,8 @@ std::pair<FlutterWindow*, double> FlutterWindow::TabDropTarget(double x, double 
 }
 
 flutter::EncodableValue FlutterWindow::DetachTab(int32_t id, double x, double y,
-                                                int64_t engine_id, HWND source_view) {
+                                                int64_t engine_id, HWND source_view,
+                                                std::optional<bool> mini_topmost) {
   using flutter::EncodableMap;
   using flutter::EncodableValue;
   if (id == -2 || id < -7 || !source_view ||
@@ -2184,24 +2252,37 @@ flutter::EncodableValue FlutterWindow::DetachTab(int32_t id, double x, double y,
   const auto scale = GetDpiForWindow(source_view) / 96.0;
   POINT point{std::lround(x * scale), std::lround(y * scale)};
   if (!ClientToScreen(source_view, &point)) return EncodableValue(false);
+  const bool mini = mini_topmost.has_value();
+  const auto display = mini ? MonitorFromWindow(GetHandle(), MONITOR_DEFAULTTONEAREST)
+                            : MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
   MONITORINFO monitor{sizeof(monitor)};
-  if (!GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), &monitor)) {
+  if (!GetMonitorInfoW(display, &monitor)) {
     return EncodableValue(false);
   }
   const auto& work = monitor.rcWork;
   const auto engine = FlutterDesktopEngineForId(engine_id);
   if (!engine) return EncodableValue(false);
-  auto window = std::make_unique<DetachedBrowserWindow>(*this, engine);
-  if (!window->Create(private_window_ ? L"\u8F7B - \u9690\u8EAB\u7A97\u53E3" : L"\u8F7B",
-                      {0, 0}, {1000, 700})) return EncodableValue(false);
+  auto window = std::make_unique<DetachedBrowserWindow>(*this, engine, mini);
+  const auto title = mini ? L"\u8F7B - \u6295\u5C4F\u9065\u63A7" :
+      private_window_ ? L"\u8F7B - \u9690\u8EAB\u7A97\u53E3" : L"\u8F7B";
+  const Size logical_size = mini ? Size(394, 680) : Size(1000, 700);
+  if (!window->Create(title, {0, 0}, logical_size)) return EncodableValue(false);
   const auto handle = window->GetHandle();
   const auto view_id = window->view_id();
-  const auto dpi = FlutterDesktopGetDpiForMonitor(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST));
-  const auto width = std::min<LONG>(MulDiv(1000, dpi, 96), work.right - work.left);
-  const auto height = std::min<LONG>(MulDiv(700, dpi, 96), work.bottom - work.top);
-  SetWindowPos(handle, HWND_TOP, std::clamp(point.x - 100, work.left, work.right - width),
-               std::clamp(point.y - 16, work.top, work.bottom - height),
-               width, height, SWP_NOACTIVATE);
+  const auto dpi = FlutterDesktopGetDpiForMonitor(display);
+  const auto padding = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+  const auto sides = mini ? 2 * (GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + padding) : 0;
+  const auto bottom = mini ? GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + padding : 0;
+  const auto width = std::min<LONG>(MulDiv(logical_size.width, dpi, 96) + sides,
+                                    work.right - work.left);
+  const auto height = std::min<LONG>(MulDiv(logical_size.height, dpi, 96) + bottom,
+                                     work.bottom - work.top);
+  const LONG left = mini ? work.right - width - MulDiv(16, dpi, 96) : point.x - 100;
+  const LONG top = mini ? work.top + (work.bottom - work.top - height) / 2 : point.y - 16;
+  if (!SetWindowPos(handle, mini_topmost.value_or(false) ? HWND_TOPMOST : HWND_TOP,
+                    std::clamp(left, work.left, work.right - width),
+                    std::clamp(top, work.top, work.bottom - height),
+                    width, height, SWP_NOACTIVATE)) return EncodableValue(false);
   window->active_tab = id;
   detached_windows_.emplace(view_id, std::move(window));
   if (!AssignDetachedTab(id, view_id)) {
@@ -2240,6 +2321,7 @@ bool FlutterWindow::AssignDetachedTab(int32_t id, int64_t view) {
   if (view != 0 && target == detached_windows_.end()) return false;
   auto* previous = WindowForTab(id);
   auto* next = target == detached_windows_.end() ? nullptr : target->second.get();
+  if (next && next->cast_mini && id != kCastRemoteTab) return false;
   if (previous == next) return true;
   if (const auto browser = browser_tabs_.find(id); browser != browser_tabs_.end()) {
     const auto pane = browser->second.browser->GetHost()->GetWindowHandle();
@@ -2598,6 +2680,13 @@ bool FlutterWindow::ActivateOwnedDialog(HWND owner) {
   return true;
 }
 
+void FlutterWindow::SendCastWindowCommand(const std::string& command) {
+  if (!browser_channel_) return;
+  if (command == "open" || command == "remote") cast_window_.Show();
+  browser_channel_->InvokeMethod("castWindowCommand",
+      std::make_unique<flutter::EncodableValue>(command));
+}
+
 void FlutterWindow::ConfigureBrowserTabs() {
   using flutter::EncodableMap;
   using flutter::EncodableValue;
@@ -2607,6 +2696,58 @@ void FlutterWindow::ConfigureBrowserTabs() {
   browser_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
     const auto* args = call.arguments() ? std::get_if<EncodableMap>(call.arguments()) : nullptr;
     const auto& method = call.method_name();
+    if (method == "castWindowState") {
+      if (!args || !args->contains(EncodableValue("active")) ||
+          !std::holds_alternative<bool>(args->at(EncodableValue("active")))) {
+        result->Error("invalid_cast_state");
+        return;
+      }
+      const auto flag = [&](const char* name) {
+        const auto found = args->find(EncodableValue(name));
+        return found != args->end() && found->second == EncodableValue(true);
+      };
+      const auto text = [&](const char* name) {
+        const auto found = args->find(EncodableValue(name));
+        const auto* value = found == args->end() ? nullptr :
+            std::get_if<std::string>(&found->second);
+        return value && !private_window_ ? WideTabTitle(*value) : std::wstring{};
+      };
+      result->Success(EncodableValue(cast_window_.Update(
+          GetHandle(), flag("active"), flag("preventSleep"), flag("playing"),
+          flag("playlist"), text("device"), text("title"))));
+      return;
+    }
+    if (method == "castHide") {
+      const bool hidden = cast_window_.Hide();
+      if (hidden) {
+        hidden_for_detached_tabs_ = false;
+        if (auto* mini = WindowForTab(kCastRemoteTab); mini && mini->cast_mini) {
+          mini->hidden_for_cast = true;
+          ShowWindow(mini->GetHandle(), SW_HIDE);
+        }
+      }
+      result->Success(EncodableValue(hidden));
+      return;
+    }
+    if (method == "castShow") {
+      if (cast_window_.active()) {
+        cast_window_.Show();
+      } else {
+        ShowWindow(GetHandle(), IsIconic(GetHandle()) ? SW_RESTORE : SW_SHOW);
+        SetForegroundWindow(GetHandle());
+      }
+      result->Success(EncodableValue(IsWindowVisible(GetHandle()) != FALSE));
+      return;
+    }
+    if (method == "castExit") {
+      cast_window_.Reset();
+      if (auto* mini = WindowForTab(kCastRemoteTab); mini && mini->cast_mini) {
+        CloseDetachedWindow(mini->view_id());
+      }
+      cast_exit_pending_ = PostMessageW(GetHandle(), WM_CLOSE, 0, 0) != FALSE;
+      result->Success(EncodableValue(cast_exit_pending_));
+      return;
+    }
     if (method == "openDefaultBrowserSettings") {
       if (const auto error = OpenDefaultBrowserSettings(GetHandle())) {
         result->Error(error);
@@ -2615,7 +2756,7 @@ void FlutterWindow::ConfigureBrowserTabs() {
       }
       return;
     }
-    if (method == "pickQuickTransferPaths") {
+    if (method == "pickQuickTransferPaths" || method == "pickPlaybackFile") {
       if (!args) {
         result->Error("invalid_picker_options");
         return;
@@ -2629,7 +2770,8 @@ void FlutterWindow::ConfigureBrowserTabs() {
       const auto start = args->find(EncodableValue("initial"));
       const auto* initial = start == args->end() ? nullptr : std::get_if<std::string>(&start->second);
       flutter::EncodableList paths;
-      if (FAILED(PickTransferPaths(GetHandle(), *folder, initial, paths))) {
+      if (FAILED(PickLocalPaths(GetHandle(), *folder, method == "pickPlaybackFile",
+                                initial, paths))) {
         result->Error("picker_failed");
         return;
       }
@@ -2696,6 +2838,35 @@ void FlutterWindow::ConfigureBrowserTabs() {
     const auto view_arg = args->find(EncodableValue("viewId"));
     const auto view_id = view_arg == args->end() ? 0 :
         view_arg->second.TryGetLongValue().value_or(0);
+    if (method == "castMini") {
+      const auto create = args->find(EncodableValue("create"));
+      const auto topmost = args->find(EncodableValue("topmost"));
+      if (id != kCastRemoteTab || create == args->end() ||
+          !std::holds_alternative<bool>(create->second) || topmost == args->end() ||
+          !std::holds_alternative<bool>(topmost->second)) {
+        result->Error("invalid_cast_mini");
+        return;
+      }
+      const bool pinned = std::get<bool>(topmost->second);
+      auto* current = WindowForTab(kCastRemoteTab);
+      if (std::get<bool>(create->second)) {
+        const auto engine = args->find(EncodableValue("engineId"));
+        if ((current && current->cast_mini) || engine == args->end() ||
+            !engine->second.TryGetLongValue()) {
+          result->Success();
+          return;
+        }
+        auto mini = DetachTab(id, 0, 0, engine->second.LongValue(), DragSourceView(0), pinned);
+        if (std::holds_alternative<EncodableMap>(mini)) result->Success(mini);
+        else result->Success();
+        return;
+      }
+      result->Success(EncodableValue(
+          current && current->cast_mini && current->view_id() == view_id &&
+          SetWindowPos(current->GetHandle(), pinned ? HWND_TOPMOST : HWND_NOTOPMOST,
+                       0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)));
+      return;
+    }
     if (method == "windowHandle") {
       result->Success(EncodableValue(static_cast<int64_t>(
           reinterpret_cast<intptr_t>(GetHandle()))));
@@ -2878,7 +3049,7 @@ void FlutterWindow::ConfigureBrowserTabs() {
                     local.y * 96.0 / dpi < tab_strip_bounds_.bottom) same_engine = 0;
               }
               for (const auto& [view, window] : detached_windows_) {
-                if (view == view_id || root != window->GetHandle()) continue;
+                if (view == view_id || window->cast_mini || root != window->GetHandle()) continue;
                 auto local = point;
                 if (ScreenToClient(window->view_handle(), &local) && local.y >= 0 &&
                     local.y < MulDiv(42, GetDpiForWindow(window->view_handle()), 96)) {
@@ -3967,6 +4138,31 @@ bool FlutterWindow::OnCreate() {
     if (attached) result->Success();
     else result->Error("process_assignment_failed");
   });
+  flutter::MethodChannel<flutter::EncodableValue> completed_files(
+      flutter_controller_->engine()->messenger(), "clear_download/completed_files",
+      &flutter::StandardMethodCodec::GetInstance());
+  completed_files.SetMethodCallHandler([this](const auto& call, auto result) {
+    const auto* args = call.arguments()
+        ? std::get_if<flutter::EncodableList>(call.arguments()) : nullptr;
+    const auto* path = args && !args->empty()
+        ? std::get_if<std::string>(&args->at(0)) : nullptr;
+    if (!path || path->empty() || path->find('\0') != std::string::npos) {
+      result->Error("invalid_path");
+      return;
+    }
+    const auto wide = CefString(*path).ToWString();
+    if (call.method_name() == "identity") {
+      result->Success(flutter::EncodableValue(DownloadFileIdentity(wide)));
+    } else if (call.method_name() == "recycle") {
+      const auto* expected = args->size() == 2
+          ? std::get_if<std::string>(&args->at(1)) : nullptr;
+      result->Success(flutter::EncodableValue(
+          expected && RecycleDownload(GetHandle(), wide, *expected)));
+    } else {
+      result->NotImplemented();
+    }
+  });
+
   flutter::MethodChannel<flutter::EncodableValue> explorer_channel(
       flutter_controller_->engine()->messenger(), "clear_download/explorer",
       &flutter::StandardMethodCodec::GetInstance());
@@ -4158,6 +4354,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  cast_window_.Reset();
   while (!dialog_windows_.empty()) CloseDialogWindow(dialog_windows_.begin()->first);
   dialog_channel_.reset();
   ClearTabDragTarget();
@@ -4283,6 +4480,40 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   if (message == WM_WINDOWPOSCHANGED) LayoutOwnedDialogs(hwnd);
   if (message == WM_ACTIVATE && LOWORD(wparam) != WA_INACTIVE &&
       ActivateOwnedDialog(hwnd)) return 0;
+  if (message == WM_CLOSE && HasActiveCast() && browser_channel_) {
+    if (!cast_window_.hidden()) {
+      if (!IsWindowVisible(hwnd)) cast_window_.Show();
+      SendCastWindowCommand("close");
+    }
+    return 0;
+  }
+  if (message == WM_CLOSE && hwnd == download_window && browser_windows_.size() > 1) {
+    // System menu closes can be sent directly, skipping main.cpp's queue.
+    // Repost so closing the primary won't destroy a casting secondary engine.
+    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    return 0;
+  }
+  if (message == CastWindow::kTrayMessage) {
+    if (const auto* command = cast_window_.TrayCommand(lparam)) {
+      SendCastWindowCommand(command);
+    }
+    return 0;
+  }
+  if (message == WM_SHOWWINDOW && wparam) {
+    // A file association, a downloads request or an Explorer restart can
+    // reveal the owner without going through the tray's Open action. The
+    // primary window also stays alive while other browser windows are open.
+    if (cast_window_.hidden() || cast_exit_pending_) {
+      cast_exit_pending_ = false;
+      SendCastWindowCommand("shown");
+    }
+    hidden_for_detached_tabs_ = false;
+    if (auto* mini = WindowForTab(kCastRemoteTab);
+        mini && std::exchange(mini->hidden_for_cast, false)) {
+      ShowWindow(mini->GetHandle(), SW_SHOWNA);
+    }
+  }
+  cast_window_.OnMessage(message, wparam);
   if (message == WM_CLOSE && HasDetachedTabs()) {
     hidden_for_detached_tabs_ = true;
     ShowWindow(hwnd, SW_HIDE);
@@ -4320,6 +4551,21 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     return HandleDroppedFiles(hwnd, reinterpret_cast<HDROP>(wparam), nullptr);
   }
   if (message == kActivateWindow) {
+    // Opening a specific file/URL is a separate action. Only a plain launch
+    // should focus the casting engine, which can belong to another window.
+    if (wparam == 0) {
+      auto* owner = HasActiveCast() && !private_window_ ? this : nullptr;
+      for (const auto& [window, candidate] : browser_windows_) {
+        // A normal launch must never reveal a hidden private window.
+        if (!candidate->HasActiveCast() || candidate->private_window_) continue;
+        if (!owner || candidate->cast_window_.hidden()) owner = candidate;
+        if (owner->cast_window_.hidden()) break;
+      }
+      if (owner) {
+        owner->SendCastWindowCommand("remote");
+        return 0;
+      }
+    }
     if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
     else if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);

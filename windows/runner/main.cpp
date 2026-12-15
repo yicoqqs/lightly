@@ -16,7 +16,12 @@ constexpr wchar_t kWindowClass[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
 constexpr wchar_t kWindowTitle[] = L"\u8F7B";
 
 HWND FindExistingWindow() {
-  if (HWND window = ::FindWindowW(kWindowClass, kWindowTitle)) return window;
+  // A detached tab shares the class and can have the same title, but only
+  // the owning Flutter window can handle second-launch messages.
+  HWND window = nullptr;
+  while ((window = ::FindWindowExW(nullptr, window, kWindowClass, kWindowTitle))) {
+    if (!::GetPropW(window, FlutterWindow::kDetachedBrowserWindow)) return window;
+  }
   return ::FindWindowW(kWindowClass, L"\u8F7B\u4E0B\u8F7D");
 }
 
@@ -28,7 +33,7 @@ void FocusExistingWindow(const std::wstring& target, ULONG_PTR copy_data_type) {
       DWORD process_id = 0;
       ::GetWindowThreadProcessId(window, &process_id);
       if (process_id) ::AllowSetForegroundWindow(process_id);
-      ::PostMessageW(window, FlutterWindow::kActivateWindow, 0, 0);
+      ::PostMessageW(window, FlutterWindow::kActivateWindow, target.empty() ? 0 : 1, 0);
       if (!target.empty()) {
         COPYDATASTRUCT data{copy_data_type,
                             static_cast<DWORD>((target.size() + 1) * sizeof(wchar_t)),
@@ -195,14 +200,10 @@ int RunWinMain(HINSTANCE instance, LPWSTR, int, void* sandbox,
         SendMessageW(window.GetHandle(), msg.message, 0, msg.lParam);
         continue;
       }
-      if (msg.message == FlutterWindow::kActivateWindow &&
-          msg.hwnd == window.GetHandle()) {
-        primary_hidden = false;
-      }
       if (msg.hwnd == window.GetHandle() &&
           (msg.message == WM_CLOSE ||
            (msg.message == WM_SYSCOMMAND && (msg.wParam & 0xFFF0) == SC_CLOSE)) &&
-          !secondary_windows.empty()) {
+          !secondary_windows.empty() && !window.HasActiveCast()) {
         primary_hidden = true;
         ShowWindow(window.GetHandle(), SW_HIDE);
         continue;
@@ -221,7 +222,11 @@ int RunWinMain(HINSTANCE instance, LPWSTR, int, void* sandbox,
     if (window.GetHandle() && IsWindowVisible(window.GetHandle())) primary_hidden = false;
     if (secondary_windows.empty() && primary_hidden && window.GetHandle() &&
         !window.HasDetachedTabs()) {
-      DestroyWindow(window.GetHandle());
+      // A detached tab can start a cast after its owner was hidden. Route
+      // the last close through that engine instead of abandoning its session.
+      primary_hidden = false;
+      if (window.HasActiveCast()) PostMessageW(window.GetHandle(), WM_CLOSE, 0, 0);
+      else DestroyWindow(window.GetHandle());
     }
     if (running && IsCefInitialized()) CefDoMessageLoopWork();
   }

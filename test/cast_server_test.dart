@@ -44,6 +44,43 @@ void main() {
     expect(body, bytes.sublist(10, 20));
   });
 
+  test('live encoder exposes FFmpeg speed only while serving video', () async {
+    final directory = await Directory.systemTemp.createTemp('cast-speed-');
+    addTearDown(() => directory.delete(recursive: true));
+    final source = File.fromUri(directory.uri.resolve('video.mp4'));
+    final sample = await Process.run('ffmpeg', [
+      '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=10',
+      '-t', '12', '-c:v', 'libx264', '-preset', 'ultrafast', source.path,
+    ]);
+    expect(sample.exitCode, 0, reason: '${sample.stderr}');
+    final server = await CastServer.start(
+      media: source.path,
+      page: '',
+      title: 'encoder speed',
+      host: '127.0.0.1',
+      transcode: const CastTranscode(
+        start: Duration.zero,
+        rate: 0.75,
+        resolution: CastTranscodeResolution.source,
+      ),
+    );
+    addTearDown(server.close);
+    expect(server.transcodeSpeed, isNull);
+    final client = HttpClient();
+    addTearDown(() => client.close(force: true));
+    final response = await (await client.getUrl(Uri.parse(server.playUrl))).close();
+    expect(response.statusCode, HttpStatus.ok);
+    double? measuredSpeed;
+    await for (final _ in response) {
+      measuredSpeed ??= server.transcodeSpeed;
+    }
+    expect(measuredSpeed, greaterThan(0));
+    await server.close();
+    expect(server.transcodeSpeed, isNull);
+  }, skip: Platform.environment['LIGHTLY_TEST_TRANSCODE'] != '1'
+      ? 'Requires FFmpeg on PATH'
+      : false);
+
   test('4K double-speed transcode serves a live stream without TV seeking', () async {
     final directory = await Directory.systemTemp.createTemp('cast-4k-');
     addTearDown(() => directory.delete(recursive: true));

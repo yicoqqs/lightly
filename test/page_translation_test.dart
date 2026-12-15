@@ -222,7 +222,7 @@ void main() {
             }
             return '{"batch":[],"watching":true}';
           }
-          if (pendingCollection != null) return pendingCollection!.future;
+          if (pendingCollection != null) return pendingCollection.future;
           return Platform.isWindows ? '{"batch":[]}' : '{"texts":[]}';
         }
         if (call.method == 'waitPageTranslation') {
@@ -318,7 +318,7 @@ void main() {
         await tester.tap(translate);
         await tester.pump();
         await tester.tap(find.byTooltip('停止翻译'));
-        pendingCollection!.complete('{"batch":[[0,"An English paragraph."]]}');
+        pendingCollection.complete('{"batch":[[0,"An English paragraph."]]}');
         await tester.pumpAndSettle();
         expect(translate, findsOneWidget);
         expect(localEngineRequested, isFalse);

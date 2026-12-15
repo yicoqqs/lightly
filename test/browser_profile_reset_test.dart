@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:clear_download/browser_profile_reset.dart';
 import 'package:clear_download/browser_settings.dart';
 import 'package:clear_download/browser_sync.dart';
+import 'package:clear_download/cast_preferences.dart';
 import 'package:clear_download/download_engine.dart';
 import 'package:clear_download/download_settings.dart';
 import 'package:clear_download/main.dart';
@@ -31,6 +32,50 @@ class _IdleEngine extends DownloadEngine {
 
 void main() {
   testWidgets(
+    'Clearing local data discards unfinished casts and resets visible cast settings',
+    (tester) async {
+      final directory = Directory.systemTemp.createTempSync('reset-cast-');
+      final sync = BrowserSync(directory)..loaded = true;
+      final resume = File('${directory.path}/cast-resume.json');
+      final prefs = CastPreferences(
+        File('${directory.path}/cast-settings.json'),
+      );
+      addTearDown(() {
+        sync.dispose();
+        prefs.dispose();
+        directory.deleteSync(recursive: true);
+      });
+      resume.writeAsStringSync('{"title":"example.mp4"}');
+      await prefs.setEnabled(CastOption.autoOpenRemote, false);
+      await prefs.setCloseBehavior(CastCloseBehavior.background);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: BrowserSettingsPage(
+              preferences: const BrowserPreferences(),
+              onSave: (_) => true,
+              onOpenHistory: () {},
+              sync: sync,
+              castPreferences: prefs,
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('投屏'));
+      await tester.pumpAndSettle();
+      expect(find.text('后台继续投屏'), findsOneWidget);
+      resetLocalBrowserFiles(directory.path, downloadSettings: {});
+      sync.notifyLocalDataReset();
+      await tester.pumpAndSettle();
+      expect(resume.readAsStringSync(), '{}');
+      expect(prefs.autoOpenRemote, isTrue);
+      expect(prefs.closeBehavior, CastCloseBehavior.ask);
+      expect(find.text('每次询问'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
     'A local clear discards an unsaved homepage draft without changing settings section',
     (tester) async {
       final directory = Directory.systemTemp.createTempSync('reset-settings-');
@@ -53,7 +98,7 @@ void main() {
           ),
         ),
       );
-      final input = find.byType(TextField).first;
+      final input = find.widgetWithText(TextField, '主页网址');
       await tester.enterText(input, 'https://unsaved.test');
       sync.notifyLocalDataReset();
       await tester.pump();
@@ -90,7 +135,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-    await tester.tap(find.text('下载设置').first);
+      await tester.tap(find.text('下载设置').first);
       await tester.pumpAndSettle();
       expect(find.text('D:/old-downloads'), findsOneWidget);
       store.save(DownloadSettings.defaults());

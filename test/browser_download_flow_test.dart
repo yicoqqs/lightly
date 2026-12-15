@@ -73,7 +73,7 @@ class _DialogTestView extends TestFlutterView {
     : super(
         view: tester.view,
         platformDispatcher: tester.platformDispatcher,
-        display: tester.view.display as TestDisplay,
+        display: tester.view.display,
       );
 
   @override
@@ -93,6 +93,7 @@ class _BrowserEngine extends FakeDownloadEngine {
   @override
   Future<String> addBilibiliVideo(
     String source, {
+    String? submissionId,
     required String directory,
     required int connections,
     required String title,

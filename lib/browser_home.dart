@@ -5,7 +5,7 @@ import 'dart:math' show Random;
 import 'dart:typed_data' show BytesBuilder, Endian;
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show ValueListenable, listEquals, setEquals;
+import 'package:flutter/foundation.dart' show ValueListenable, listEquals, mapEquals, setEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
@@ -26,9 +26,15 @@ import 'browser_passwords.dart';
 import 'browser_privacy_settings.dart';
 import 'browser_settings.dart';
 import 'cast_dialog.dart';
+import 'cast_preparation.dart';
+import 'cast_preferences.dart';
+import 'cast_recovery.dart';
+import 'cast_server.dart' show CastTranscodeResolution;
+import 'cast_window_dialogs.dart';
 import 'dlna_cast.dart';
 import 'douyin_video.dart';
 import 'douyin_video_dialog.dart';
+import 'direct_download.dart';
 import 'download_engine.dart';
 import 'hls_video_dialog.dart';
 import 'page_translation.dart';
@@ -37,6 +43,7 @@ import 'quick_transfer_panel.dart';
 import 'task_folder.dart';
 import 'video_download_dialog.dart';
 import 'video_playback_records.dart';
+import 'playback_file_check.dart';
 import 'video_playlist.dart';
 import 'windows_video_player.dart';
 import 'linux_video_player.dart';
@@ -45,6 +52,8 @@ import 'browser_sync.dart';
 import 'quark_session_sync.dart';
 import 'browser_profile_reset.dart';
 import 'native_dialog.dart';
+
+part 'browser_cast_window.dart';
 
 typedef _BookmarkRow = ({String? url, String? folder});
 
@@ -269,7 +278,9 @@ class BrowserHome extends StatefulWidget {
     this.downloadTaskCount,
     this.onBrowserDownload,
     this.onPlayRecordedDownload,
+    this.downloadPlaybackIdentity,
     this.onWindowClose,
+    this.castPreferences,
     this.downloadEngine,
     this.privateBrowser = false,
     this.initialUrl,
@@ -303,6 +314,13 @@ class BrowserHome extends StatefulWidget {
     ) ?? false;
   }
 
+  static VideoPlaybackRecords? playbackRecordsOf(BuildContext context) {
+    final owner = context.findAncestorStateOfType<_BrowserHomeState>();
+    return owner != null && owner._showsVideoPlaybackRecords
+        ? owner._videoPlaybackRecords
+        : null;
+  }
+
   static VideoPlaybackRecording? playbackRecording(
     BuildContext context,
     String media, {
@@ -328,7 +346,21 @@ class BrowserHome extends StatefulWidget {
     BuildContext, {
     Future<void> Function(CastStartDialog)? showCastPicker,
   })? onPlayRecordedDownload;
+  final String? Function(String path)? downloadPlaybackIdentity;
   final Future<void> Function()? onWindowClose;
+  final CastPreferences? castPreferences;
+
+  static Future<void>? showDownloadCastPicker(BuildContext context, CastStartDialog picker) {
+    final owner = context.findAncestorStateOfType<_BrowserHomeState>();
+    if (owner == null || !Platform.isWindows) return null;
+    return owner._showRecordedCastPicker(_BrowserHomeState._downloads, picker);
+  }
+
+  static CastRecovery? castRecoveryFor(BuildContext context, VideoPlaybackRecord? record) {
+    if (record == null) return null;
+    final last = context.findAncestorStateOfType<_BrowserHomeState>()?._casting.resuming;
+    return last?.recordId == record.id ? last : null;
+  }
   final DownloadEngine? Function()? downloadEngine;
   final bool privateBrowser;
   final String? initialUrl;
@@ -425,26 +457,28 @@ class _BrowserHomeState extends State<BrowserHome> with WidgetsBindingObserver {
   }
 
   Future<void> _openHistory({_DetachedBrowserWindow? window}) async {
-    try {
-      _history.refresh();
-    } catch (_) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('无法读取浏览历史')));
-      return;
-    }
+    final refresh = _history.refreshIfChanged();
     _historyOpen = true;
     _openTabInWindow(_historyTab, window);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && _isSelectedTab(_historyTab)) _historySearchFocus.requestFocus();
     });
+    try {
+      await refresh;
+    } catch (_) {
+      if (!mounted || !_isSelectedTab(_historyTab)) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('无法读取浏览历史')));
+    }
   }
 
   Future<void> _recordVisit(BrowserVisit visit, {String? updatedTitle}) async {
     if (widget.privateBrowser ||
         _cloudSync?.clearingLocalData == true ||
-        !_preferences.recordHistory)
+        !_preferences.recordHistory) {
       return;
+    }
     try {
       if (updatedTitle == null) {
         await _history.record(visit);
@@ -583,8 +617,9 @@ class _BrowserHomeState extends State<BrowserHome> with WidgetsBindingObserver {
           ).showSnackBar(const SnackBar(content: Text('这里已收藏此网页')));
           return false;
         }
-        if (bookmarkKey != null && createCopy)
+        if (bookmarkKey != null && createCopy) {
           bookmarkKey = _newBookmarkKey(bookmarkKey);
+        }
         if (requireExisting && !next.containsKey(bookmarkKey)) {
           setState(() => _bookmarks = next);
           ScaffoldMessenger.of(
@@ -603,8 +638,9 @@ class _BrowserHomeState extends State<BrowserHome> with WidgetsBindingObserver {
             return false;
           }
           if (newFolder == oldFolder) return true;
-          if (newFolder != null && _bookmarkFolders.contains(newFolder))
+          if (newFolder != null && _bookmarkFolders.contains(newFolder)) {
             return false;
+          }
           final descendants = folders
               .where((path) => _inBookmarkFolder(path, oldFolder))
               .toList();
@@ -1300,8 +1336,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       final stat = await preference.stat();
       if (!mounted ||
           stat.type != FileSystemEntityType.file ||
-          stat.modified == _bookmarksBarModified)
+          stat.modified == _bookmarksBarModified) {
         return;
+      }
       final visible = jsonDecode(await preference.readAsString()) == true;
       if (!mounted) return;
       if (visible != _bookmarksBarVisible) {
@@ -2470,8 +2507,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
               final copiedKeys = <String, String>{};
               for (final entry in locations.entries.toList()) {
                 if (!_inBookmarkFolder(entry.value, source) ||
-                    !bookmarks.containsKey(entry.key))
+                    !bookmarks.containsKey(entry.key)) {
                   continue;
+                }
                 final key = _newBookmarkKey(_bookmarkUrl(entry.key));
                 bookmarks[key] = bookmarks[entry.key]!;
                 locations[key] =
@@ -2521,8 +2559,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
           _bookmarkFolders = folders;
           _bookmarkLocations = locations;
           _bookmarkOrder = order;
-          if (!folders.contains(_selectedBookmarkFolder))
+          if (!folders.contains(_selectedBookmarkFolder)) {
             _selectedBookmarkFolder = null;
+          }
           if (clearClipboard) _bookmarkClipboard = null;
         });
         if (rows.any((row) => row.folder != null) && !move && mounted) {
@@ -2993,8 +3032,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                             (folder ?? _defaultFolder)
                   : !_bookmarkFolders.contains(row.folder) ||
                         _bookmarkParent(row.folder!) != folder,
-            ))
+            )) {
           return;
+        }
         final result = displayed.where((row) => !moving.contains(row)).toList();
         result.insertAll(
           result.indexOf(anchor) + (after ? 1 : 0),
@@ -3234,8 +3274,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                       )));
         int placement(List<_BookmarkRow> items, Offset? pointer) {
           final bounds = _bookmarkBounds(context);
-          if (bounds == null || pointer == null || !bounds.contains(pointer))
+          if (bounds == null || pointer == null || !bounds.contains(pointer)) {
             return 0;
+          }
           if (toolbarEnd) return 1;
           final fraction = horizontal
               ? (pointer.dx - bounds.left) / bounds.width
@@ -3919,8 +3960,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                         }
                       },
                       onMove: (direction) {
-                        if (direction < 0 || !_bookmarkScroll.hasClients)
+                        if (direction < 0 || !_bookmarkScroll.hasClients) {
                           return;
+                        }
                         if (_bookmarkScroll.offset == 0 &&
                             _firstBookmarkFocus.context != null) {
                           _firstBookmarkFocus.requestFocus();
@@ -4167,6 +4209,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       !widget.privateBrowser && (Platform.isWindows || Platform.isLinux);
 
   late final _videoPlaybackRecords = VideoPlaybackRecords(
+    backgroundCheckpoints: true,
     file: switch (_bookmarkFile?.parent.uri) {
       final directory? => File.fromUri(directory.resolve('video-playback-records.json')),
       null => null,
@@ -4188,6 +4231,21 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       id: id,
       downloadId: downloadId,
     );
+  }
+
+  int? _sourceDurationMs(Map<String, dynamic>? timeline) {
+    final seconds = timeline?['duration'];
+    if (seconds is! num || !seconds.isFinite || seconds <= 0) return null;
+    return (seconds * 1000).round();
+  }
+
+  String? _knownVideoIdentity(String path) =>
+      (_showsVideoPlaybackRecords ? _videoPlaybackRecords.identityForPath(path) : null) ??
+      widget.downloadPlaybackIdentity?.call(path);
+
+  Future<bool> _verifyPlaylistMedia(String path) async {
+    if (!File(path).isAbsolute) return true;
+    return matchesPlaybackFile(path, _knownVideoIdentity(path));
   }
 
   void _watchVideoPlayback(
@@ -4230,6 +4288,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       recording.start(
         video.media,
         video.title,
+        durationMs: _sourceDurationMs(state),
         positionMs: state?['ended'] == true
             ? 0
             : position ?? startPosition,
@@ -4276,7 +4335,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     _videoEndPoll = Timer.periodic(const Duration(milliseconds: 250), (_) {
       final playlist = _videoPlaylist;
       if (playlist == null || identical(_switchingVideo, video) ||
-          identical(_castingLocalVideo, video)) return;
+          identical(_castingLocalVideo, video)) {
+        return;
+      }
       if (video.timelineData?['ended'] != true) {
         _handledVideoEnd = false;
         return;
@@ -4445,7 +4506,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       downloadId: playbackDownloadId,
     );
     void onProgress(int position) {
-      recording?.savePosition(media, position);
+      recording?.savePosition(media, position,
+          durationMs: identical(recording, _videoRecording)
+              ? _sourceDurationMs(_videoTab?.timelineData)
+              : null);
       history.onProgress(position);
     }
     final tracks = history.savedTracks();
@@ -4462,7 +4526,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
               onTracks: history.onTracks,
             ),
           )
-        : await WindowsVideoPlayer.openTab(
+        : WindowsVideoPlayer.openTab(
             media,
             title,
             resumeMs: position,
@@ -4532,6 +4596,14 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     _watchVideoPlayback(tab, recording, startPosition);
   }
 
+  int _recordedPosition(String path) {
+    if (!_showsVideoPlaybackRecords) return 0;
+    final key = videoPathKey(path);
+    return _videoPlaybackRecords.records.where((entry) =>
+        entry.id == key || (entry.path != null && videoPathKey(entry.path!) == key)
+    ).firstOrNull?.positionMs ?? 0;
+  }
+
   VideoPlaybackHistory _localVideoHistory({int resumeMs = 0}) => (
     resumePosition: () => resumeMs,
     savedTracks: () => null,
@@ -4561,6 +4633,14 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       if (!await File(item.path).exists()) {
         throw const FileSystemException('视频文件不存在');
       }
+      if (!await _verifyPlaylistMedia(item.path)) {
+        if (mounted && isCurrent()) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('视频文件已变更，请从播放记录重新确认')),
+          );
+        }
+        return;
+      }
       if (!isCurrent() || !identical(playlist, _videoPlaylist)) return;
       final fullscreen = (video.fullscreenFlags & 1) != 0;
       if (fullscreen) {
@@ -4577,7 +4657,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       }
       video.saveProgress();
       final timeline = video.timelineData;
-      final history = _historyForPlaylistFile?.call(item.path) ?? _localVideoHistory();
+      final history = _historyForPlaylistFile?.call(item.path) ?? _localVideoHistory(resumeMs: _recordedPosition(item.path));
       final position = startOver ? 0 : resumeMs ?? history.resumePosition();
       final opened = await _createVideoTab(item.path, item.name, position, history);
       if (!isCurrent() || !identical(playlist, _videoPlaylist)) {
@@ -4640,10 +4720,26 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     String path, {
     _DetachedBrowserWindow? window,
     int resumeMs = 0,
+    bool alreadyChecked = false,
   }) async {
     final file = File(path);
     try {
       if (await file.exists() && mounted) {
+        if (!alreadyChecked && _showsVideoPlaybackRecords) {
+          final prior = _videoPlaybackRecords.recordForPath(path);
+          final stamp = _knownVideoIdentity(path);
+          if (stamp != null) {
+            final approved = await checkPlaybackFile(
+              _tabNavigators[_active]?.currentContext ?? context,
+              path, stamp, casting: false,
+            );
+            if (approved == null || !mounted) return;
+            if (approved.replaced) {
+              if (prior != null) _videoPlaybackRecords.acceptFileIdentity(prior, approved.identity!);
+              resumeMs = 0;
+            }
+          }
+        }
         if (Platform.isMacOS) {
           await const MethodChannel('clear_download/linux_files')
               .invokeMethod<int>('playMedia', {
@@ -4769,6 +4865,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       return;
     }
     _profileResetRevision = notice.revision;
+    if (Platform.isWindows) _casting.reset();
     setState(() {
       _bookmarksModified = null;
       _startupHome = null;
@@ -4848,6 +4945,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _casting.initialize();
     unawaited(_restoreBookmarksBar());
     try {
       _bookmarks = _readBookmarks();
@@ -4860,6 +4958,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         if (_quickTransfer.visible && paths is List) {
           await _quickTransfer.addPaths(paths.whereType<String>().toList());
         }
+        return;
+      }
+      if (call.method == 'castWindowCommand' && mounted && call.arguments is String) {
+        await _casting.command(call.arguments as String);
         return;
       }
       if (call.method == 'prepareWindowClose' && mounted) {
@@ -5192,6 +5294,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     });
     _tabSync = Timer.periodic(const Duration(seconds: 1), (_) {
       _checkLocalProfileReset();
+      if (_casting.background) return;
       _syncBookmarks();
       final latestPreferences = BrowserPreferences.load(_preferencesFile);
       if (latestPreferences.homeUrl != _preferences.homeUrl ||
@@ -5206,11 +5309,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         setState(() => _autoTranslateHosts = latestPreferences.autoTranslateHosts);
       }
       if (_isSelectedTab(_historyTab)) {
-        try {
-          _history.refresh();
-        } catch (_) {
+        unawaited(_history.refreshIfChanged().catchError((Object _) {
           // Keep the current list if a refresh cannot read the file.
-        }
+        }));
       }
       unawaited(_restoreBookmarksBar());
       unawaited(_syncActiveTab());
@@ -5256,8 +5357,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       );
       try {
         final marker = File('${_bookmarkFile!.parent.path}/browser-data-reset');
-        if (marker.existsSync())
+        if (marker.existsSync()) {
           _profileResetRevision = marker.readAsStringSync();
+        }
       } on FileSystemException {
         /* A later housekeeping tick retries. */
       }
@@ -5265,6 +5367,19 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) unawaited(_cloudSync!.initialize());
       });
+    }
+  }
+
+  late final _casting = _DesktopCasting(this);
+
+  void _updateCastUi() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (Platform.isWindows && state == AppLifecycleState.resumed) {
+      _casting.preferences.reload();
     }
   }
 
@@ -5279,16 +5394,28 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   Future<void> Function()? _stopCastFromRemote;
 
   void _openCastRemote({_DetachedBrowserWindow? window}) {
+    if (_casting.background) {
+      unawaited(_casting.showRemote());
+      return;
+    }
+    if (_castRemoteOpen || _casting.mini != null) {
+      _select(_castRemoteTab);
+      return;
+    }
     _castRemoteOpen = true;
     _openTabInWindow(_castRemoteTab, window);
   }
 
-  void _clearCastRemote() {
+  void _clearCastRemote({bool keepRecovery = false}) {
+    _casting.unbind(keepRecovery: keepRecovery);
     _releaseLocalCast();
     _castOwner = null;
     _ownedCastSession = null;
     _stopCastFromRemote = null;
-    if (_castRemoteOpen) _close(_castRemoteTab);
+    if (_castRemoteOpen) {
+      if (_active == _castRemoteTab && _tabCount == 1) _newTab(openHome: false);
+      _close(_castRemoteTab);
+    }
   }
 
   void _releaseLocalCast() {
@@ -5321,6 +5448,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     bool openRemote = true,
     Duration? startPosition,
     VideoPlaybackRecord? resumeRecord,
+    CastPreparation? preparation,
   }) async {
     if (_castBusy) return '正在处理另一项投屏操作，请稍后重试';
     final manager = CastManager.instance;
@@ -5330,21 +5458,38 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     var resumeOnFailure = false;
     try {
       final playlist = await VideoPlaylist.load(video.media);
+      if (!await _verifyPlaylistMedia(video.media)) {
+        return '视频文件已变更，请重新打开视频再投屏';
+      }
+      playlist?.verifyMedia = _verifyPlaylistMedia;
       if (!mounted || !identical(_videoTab, video)) return '视频已关闭';
-      if (_videoPlaylist case final local?) playlist?.setMode(local.mode);
+      final recovery = _casting.resuming;
+      if (recovery != null && recovery.recordId == resumeRecord?.id) {
+        playlist?.setMode(recovery.mode);
+      } else if (_videoPlaylist case final local?) {
+        playlist?.setMode(local.mode);
+      }
       final historyForFile = _historyForPlaylistFile;
       final recording = _playbackRecording(
         video.media,
         id: resumeRecord?.id ?? _videoRecording?.id,
         downloadId: resumeRecord?.downloadId ?? _videoRecording?.downloadId,
       );
-      final position = startPosition ?? video.currentPosition;
+      final storedSettings = resumeRecord?.castSettings ??
+          (Platform.isWindows && _showsVideoPlaybackRecords &&
+              File(video.media).isAbsolute
+              ? _videoPlaybackRecords.recordForPath(video.media)?.castSettings
+              : null);
+      final position = resumeRecord == null
+          ? startPosition ?? video.currentPosition
+          : video.currentPosition ?? startPosition;
       final wasPlaying = video.isPlaying;
       if (wasPlaying) {
         video.setPaused(true);
         resumeOnFailure = true;
       }
       video.saveProgress();
+      CastSession? activeCast;
       final session = await manager.start(
         device: device,
         media: video.media,
@@ -5352,16 +5497,20 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         title: video.title,
         position: position,
         playlist: playlist,
-        initialSettings: resumeRecord?.castSettings,
+        preparation: preparation,
+        initialSettings: storedSettings,
+        initialResolution: recovery?.recordId == resumeRecord?.id ? recovery?.resolution : null,
         resumeActiveMedia: resumeRecord != null,
         onPlaybackStarted: recording?.start,
         resumePosition: (path) =>
-            historyForFile?.call(path)?.resumePosition() ?? 0,
+            historyForFile?.call(path)?.resumePosition() ?? _recordedPosition(path),
         savePlayback: (path, position, settings) {
           if (position != null) historyForFile?.call(path)?.onProgress(position);
-          recording?.savePlayback(path, position, settings);
+          recording?.savePlayback(path, position, settings,
+              durationMs: activeCast?.cachedSourceDuration?.inMilliseconds);
         },
       );
+      activeCast = session;
       if (!mounted || !identical(_videoTab, video)) {
         await manager.stop(expected: session);
         if (mounted && previous != null) {
@@ -5381,7 +5530,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       _castingLocalVideo = video;
       video.setPaused(true);
       _castOwner = null;
-      _ownedCastSession = session;
+      _casting.bind(session, recordId: recording?.id);
       _stopCastFromRemote = () async {
         if (_castBusy) return;
         _castBusy = true;
@@ -5396,7 +5545,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
           if (mounted) _clearCastRemote();
         }
       };
-      if (openRemote) _openCastRemote(window: _detachedTabs[_playerTab]);
+      if (_videoControls == _VideoControls.cast) _closeVideoControls();
+      if (openRemote && (!Platform.isWindows || _casting.preferences.autoOpenRemote)) {
+        _openCastRemote(window: _detachedTabs[_playerTab]);
+      }
       if (previousOwner != null) {
         await _publishWebCastState(previousOwner, {'casting': false});
       }
@@ -5408,6 +5560,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
           await _publishWebCastState(previousOwner, {'casting': false});
         }
       }
+      if (error is CastPreparationException) return error.message;
       return error is CastTranscodeFailed
           ? error.message.toString()
           : '投屏连接失败，请重试';
@@ -5703,7 +5856,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         }
         _releaseLocalCast();
         _castOwner = panel;
-        _ownedCastSession = started;
+        _casting.bind(started, page: (douyinLink?.uri ?? bilibiliLink?.uri)?.toString());
         _stopCastFromRemote = () async {
           if (_castBusy) return;
           _castBusy = true;
@@ -5723,7 +5876,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             }
           }
         };
-        _openCastRemote(window: _detachedTabs[id]);
+        if (!Platform.isWindows || _casting.preferences.autoOpenRemote) {
+          _openCastRemote(window: _detachedTabs[id]);
+        }
         if (previousOwner != null && previousOwner != panel) {
           await publish({'casting': false}, target: previousOwner);
         }
@@ -6163,6 +6318,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       unawaited(image.evict());
     }
     _pageDialogBackgrounds.clear();
+    _casting.dispose();
     if (_ownedCastSession case final session?) {
       unawaited(CastManager.instance.stop(expected: session));
     }
@@ -6232,14 +6388,24 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     CastManager.instance.session?.savePlaybackProgress();
   }
 
+  Future<void> _flushHistory() async {
+    _saveMediaProgress();
+    await _history.flush();
+    try {
+      await _videoPlaybackRecords.flush();
+    } on FileSystemException catch (error) {
+      debugPrint('关闭时无法保存播放进度：$error');
+    }
+  }
+
   @override
   Future<ui.AppExitResponse> didRequestAppExit() async {
-    _saveMediaProgress();
+    await _flushHistory();
     return ui.AppExitResponse.exit;
   }
 
   Future<void> _prepareWindowClose() async {
-    _saveMediaProgress();
+    await _flushHistory();
     await widget.onWindowClose?.call();
   }
 
@@ -6251,7 +6417,8 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
   Widget _buildVideoSurface(DesktopVideoTab video, Widget dock) {
     final fullscreen = _playerVisible && (_videoFullscreenFlags & 1) != 0;
-    final visible = _playerVisible && (_playerDetached || !_tabPickerOpen) && !_videoMenuOpen;
+    final visible = _playerVisible && (_playerDetached || !_tabPickerOpen) &&
+        !_videoMenuOpen && !_casting.hidingPlayer;
     final controls = _playerVisible ? _videoControls : null;
     final playlist = controls == _VideoControls.playlist
         ? _buildVideoPlaylist(video)
@@ -6319,7 +6486,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
               ? CastDevicePicker(
                   key: ObjectKey(video),
                   recent: session?.device ?? manager.lastDevice,
-                  onDevice: (device) => _castLocalVideo(video, device),
+                  onDevice: (device, preparation) => _castLocalVideo(video, device, preparation: preparation),
                   onWirelessDisplay: Platform.isWindows ? _openWindowsCast : null,
                   onRemote: session == null ? null : _openCastRemote,
                 )
@@ -6547,7 +6714,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         _castRemoteTab: CastRemotePage(
           key: ObjectKey(session),
           session: session,
-          isSelected: _isSelectedTab(_castRemoteTab),
+          isSelected: !_casting.background && _isSelectedTab(_castRemoteTab),
+          onMini: Platform.isWindows && _casting.mini == null ? _casting.openMini : null,
+          diagnostics: Platform.isWindows ? () => session.diagnostics : null,
           onStop: (identical(session, _ownedCastSession) ? _stopCastFromRemote : null) ??
               () async {
                 await CastManager.instance.stop(expected: session);
@@ -6570,6 +6739,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       if (_bookmarksOpen) _bookmarksTab: _buildBookmarks(),
       if (_settingsOpen)
         _settingsTab: BrowserSettingsPage(
+          castPreferences: widget.castPreferences,
           sync: _cloudSync,
           passwordPageRequest: _passwordPageRequest,
           passwordPageSite: _passwordPageSite,
@@ -6943,8 +7113,11 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   Future<void> _openVideoPlaybackRecords(int tabId) async {
     _saveMediaProgress();
     try {
+      await _videoPlaybackRecords.flush();
+      if (!mounted) return;
       _videoPlaybackRecords.refresh();
     } on Exception {
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('无法读取播放记录')),
       );
@@ -6955,14 +7128,18 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       keepWebPageVisible: true,
       builder: (_) => VideoPlaybackRecordsDialog(history: _videoPlaybackRecords),
     );
+    if (selection != null && mounted) await _playSelectedRecording(tabId, selection);
+  }
+
+  Future<void> _playSelectedRecording(int tabId, VideoPlaybackSelection selection) async {
     final playbackContext = _tabNavigators[tabId]?.currentContext;
-    if (selection == null ||
-        !mounted ||
+    if (!mounted ||
         playbackContext == null ||
         !playbackContext.mounted) {
       return;
     }
-    final (:record, :castDirectly) = selection;
+    var record = selection.record;
+    final castDirectly = selection.castDirectly;
     final path = record.path;
     final playing = _videoTab;
     final liveVideo = castDirectly &&
@@ -6998,19 +7175,40 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       // The local file flow handles unavailable paths.
     }
     if (!mounted || !playbackContext.mounted) return;
+    PlaybackFileCheck? checked;
+    if (path != null) {
+      final identity = _videoPlaybackRecords.fileIdentity(record) ?? _knownVideoIdentity(path);
+      checked = await checkPlaybackFile(playbackContext, path, identity, casting: castDirectly);
+      if (checked == null || !mounted || !playbackContext.mounted) return;
+      if (checked.replaced) {
+        try {
+          _videoPlaybackRecords.acceptFileIdentity(record, checked.identity!);
+        } on FileSystemException {
+          ScaffoldMessenger.of(playbackContext).showSnackBar(
+            const SnackBar(content: Text('无法更新播放记录，请稍后重试')),
+          );
+          return;
+        }
+        final updated = _videoPlaybackRecords.records.where((item) => item.id == record.id).firstOrNull;
+        if (updated == null || _videoPlaybackRecords.fileIdentity(updated) != checked.identity) return;
+        record = updated;
+      }
+    }
     if (castDirectly && path != null) {
       await _castRecordedFile(
         tabId,
         playbackContext,
         path,
         record,
-        liveVideo,
+        checked!.replaced ? null : liveVideo,
+        checked,
       );
     } else if (path != null) {
       await _openLocalVideo(
         path,
         window: _detachedTabs[tabId],
         resumeMs: record.positionMs ?? 0,
+        alreadyChecked: true,
       );
     } else {
       ScaffoldMessenger.of(playbackContext).showSnackBar(
@@ -7019,29 +7217,37 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     }
   }
 
-  Future<void> _showRecordedCastPicker(int tabId, CastStartDialog picker) async {
+  Future<void> _showRecordedCastPicker(int tabId, CastStartDialog picker, {String? page}) async {
+    final previous = CastManager.instance.session;
     final session = await _showTabDialog<CastSession>(
       tabId: tabId,
       keepWebPageVisible: true,
       barrierDismissible: false,
       builder: (_) => picker,
     );
-    if (!mounted ||
-        session == null ||
-        !identical(session, CastManager.instance.session)) {
+    if (!mounted) return;
+    if (session == null || !identical(session, CastManager.instance.session)) {
+      if (previous != null && identical(previous, _ownedCastSession) &&
+          !previous.active && CastManager.instance.session == null) {
+        final owner = _castOwner;
+        _clearCastRemote();
+        if (owner != null) unawaited(_publishWebCastState(owner, {'casting': false}));
+      }
       return;
     }
     if (!identical(session, _ownedCastSession)) {
       final previousOwner = _castOwner;
       _releaseLocalCast();
       _castOwner = null;
-      _ownedCastSession = session;
+      _casting.bind(session, page: page, recordId: picker.recordId);
       _stopCastFromRemote = null;
       if (previousOwner != null) {
         unawaited(_publishWebCastState(previousOwner, {'casting': false}));
       }
     }
-    _openCastRemote(window: _detachedTabs[tabId]);
+    if (identical(previous, session) || !Platform.isWindows || _casting.preferences.autoOpenRemote) {
+      _openCastRemote(window: _detachedTabs[tabId]);
+    }
   }
 
   Future<void> _castRecordedFile(
@@ -7050,6 +7256,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     String path,
     VideoPlaybackRecord record,
     DesktopVideoTab? liveVideo,
+    PlaybackFileCheck checked,
   ) async {
     final file = File(path);
     final exists = await file.exists().onError<FileSystemException>((_, _) => false);
@@ -7064,7 +7271,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     await _showRecordedCastPicker(
       tabId,
       CastStartDialog(
-        onDevice: (dialogContext, device) async {
+        onDevice: (dialogContext, device, preparation) async {
           final position = record.positionMs == null
               ? null
               : Duration(milliseconds: record.positionMs!);
@@ -7075,6 +7282,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
               openRemote: false,
               startPosition: position,
               resumeRecord: record,
+              preparation: preparation,
             );
             if (error != null) return error;
             if (dialogContext.mounted) Navigator.pop(dialogContext, manager.session);
@@ -7086,12 +7294,19 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
           try {
             if (!await file.exists()) return '找不到该视频文件';
             final playlist = await VideoPlaylist.load(path);
+            final recovery = checked.replaced ? null : _casting.resuming;
+            if (recovery != null) playlist?.setMode(recovery.mode);
+            if (!await matchesPlaybackFile(path, checked.identity)) {
+              return '视频文件已变更，请关闭后重新确认';
+            }
+            playlist?.verifyMedia = _verifyPlaylistMedia;
             if (!dialogContext.mounted) return null;
             final recording = _playbackRecording(
               path,
               id: record.id,
               downloadId: record.downloadId,
             );
+            CastSession? activeCast;
             final started = await manager.start(
               device: device,
               media: path,
@@ -7099,11 +7314,18 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
               title: record.title,
               position: position,
               playlist: playlist,
+              preparation: preparation,
+              resumePosition: _recordedPosition,
               initialSettings: record.castSettings,
-              resumeActiveMedia: true,
+              initialResolution: recovery?.resolution,
+              resumeActiveMedia: !checked.replaced,
               onPlaybackStarted: recording?.start,
-              savePlayback: recording?.savePlayback,
+              savePlayback: recording == null ? null : (media, position, settings) {
+                recording.savePlayback(media, position, settings,
+                    durationMs: activeCast?.cachedSourceDuration?.inMilliseconds);
+              },
             );
+            activeCast = started;
             if (dialogContext.mounted) {
               Navigator.pop(dialogContext, started);
             } else {
@@ -7723,6 +7945,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     if (_tabDrop case final drop?) await drop.future;
     if (_videoTabTransfer case final transfer?) await transfer.future;
     if (!mounted || _detachedWindows.remove(window.viewId) == null) return;
+    if (_casting.mini == window) _casting.mini = null;
     final tabs = window.tabs.toList();
     _bookmarkFolderMenus.removeWhere((key, _) => key.$1 == window.viewId);
     setState(() {
@@ -8268,7 +8491,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     final origin = sourceId ?? _active;
     final window = _detachedTabs[origin];
     if (widget.downloads != null) {
-      final filename = _downloadLinkFilename(Uri.parse(url));
+      final filename = downloadLinkFilename(Uri.parse(url));
       if (filename != null) {
         await _queueBrowserDownload(origin, url, filename);
         return;
@@ -8879,12 +9102,12 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     if (!mounted || !_tabs.contains(tab) || tab.navigation != navigation) {
       return;
     }
-    final attachment = _downloadLinkFilename(uri);
+    final attachment = downloadLinkFilename(uri);
     if (droppedPdf == null &&
         !viewSource &&
         widget.downloads != null &&
         attachment != null &&
-        await _isDirectAttachment(uri)) {
+        await isDirectAttachment(uri)) {
       if (!mounted || !_tabs.contains(tab) || tab.navigation != navigation) {
         return;
       }
@@ -8910,40 +9133,6 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         tab.navigation == navigation &&
         _error != null) {
       setState(() => tab.pendingUrl = null);
-    }
-  }
-
-  static final _downloadLinkExtension = RegExp(
-    r'\.(zip|7z|rar|tar|gz|iso|exe|msi|apk)$',
-    caseSensitive: false,
-  );
-
-  String? _downloadLinkFilename(Uri uri) {
-    final name = uri.pathSegments.lastOrNull;
-    return name != null && _downloadLinkExtension.hasMatch(name) ? name : null;
-  }
-
-  Future<bool> _isDirectAttachment(Uri uri) async {
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
-    try {
-      final request = await client
-          .headUrl(uri)
-          .timeout(const Duration(seconds: 3));
-      final response = await request.close().timeout(
-        const Duration(seconds: 3),
-      );
-      return response.statusCode == HttpStatus.ok &&
-          (response.headers.contentType?.mimeType ==
-                  'application/octet-stream' ||
-              response.headers
-                      .value('content-disposition')
-                      ?.toLowerCase()
-                      .startsWith('attachment') ==
-                  true);
-    } on Exception {
-      return false;
-    } finally {
-      client.close(force: true);
     }
   }
 
@@ -9550,6 +9739,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                 ),
               ),
               const SizedBox(width: 8),
+              if (Platform.isWindows) _casting.button(tab.id),
               _downloadsButton(window),
               _quickTransferButton(),
               if (_showsVideoPlaybackRecords)
@@ -9774,6 +9964,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     }
     if (!anchor.mounted || !current()) return;
     final overlay = Overlay.of(anchor);
+    if (!overlay.mounted) return;
     final surface = overlay.context.findRenderObject()! as RenderBox;
     final tab = anchor.findRenderObject()! as RenderBox;
     final position = tab.localToGlobal(Offset.zero, ancestor: surface);
@@ -10548,6 +10739,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                         ),
                       ),
                     ),
+                    if (Platform.isWindows && tab == null && _ownedCastSession != null &&
+                        _active != _castRemoteTab)
+                      _casting.button(_active),
                     if (!Platform.isMacOS) ...[
                       _captionButton('最小化', Icons.remove, 'minimize', size: 14),
                       _captionButton(
@@ -10623,6 +10817,26 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       fit: StackFit.expand,
       children: [
         surface,
+        if (_casting.notice case final message?)
+          Positioned(
+            top: 3,
+            left: 32,
+            right: 152,
+            child: Center(
+              child: Material(
+                color: Theme.of(context).colorScheme.inverseSurface,
+                borderRadius: BorderRadius.circular(12),
+                child: InkWell(
+                  onTap: _casting.dismissNotice,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                    child: Text(message, maxLines: 1, overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: Theme.of(context).colorScheme.onInverseSurface)),
+                  ),
+                ),
+              ),
+            ),
+          ),
         if (splitter != null && splitter.id == _active)
           Positioned.fromRect(
             rect: splitter.bounds,
@@ -10776,6 +10990,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       for (final id in window.tabs)
         if (pages[id] case final page?) id: page,
     }, active: active);
+    if (_casting.mini == window) return _casting.miniWindow(window, content);
     Widget caption(String label, IconData icon, String command) => SizedBox(
       width: 46,
       child: IconButton(
@@ -10839,6 +11054,8 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                       BrowserCommand.tabSearch,
                       () => _findDetachedTab(window),
                     ),
+                    if (tab == null && _ownedCastSession != null && active != _castRemoteTab)
+                      _casting.button(active),
                     caption('最小化', Icons.remove, 'minimize'),
                     caption('最大化或还原', Icons.crop_square, 'maximize'),
                     caption('关闭窗口', Icons.close, 'exit'),

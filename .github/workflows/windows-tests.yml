@@ -1,0 +1,65 @@
+name: Windows tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      FLUTTER_SUPPRESS_ANALYTICS: 'true'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.2'
+          cache: true
+      - name: Resolve locked Flutter dependencies
+        run: flutter pub get --enforce-lockfile
+      - name: Analyze Dart
+        run: dart analyze lib test
+      - name: Test video toolbar refresh scheduling
+        run: node scripts/web_video_controls_test.mjs
+      - name: Prepare FFmpeg and FFprobe for local cast tests
+        run: |
+          $bin = Join-Path $env:RUNNER_TEMP 'video-tools'
+          ./scripts/prepare-ffmpeg.ps1 -Destination $bin
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin
+      - name: Test Flutter and simulated DLNA playback
+        env:
+          LIGHTLY_TEST_TRANSCODE: '1'
+        run: flutter test --no-pub --concurrency=2 --timeout=3m
+      - name: Update Rust
+        run: rustup update stable --no-self-update
+      - name: Test Rust engine
+        run: cargo +stable test --release --locked --manifest-path rust-http-engine/Cargo.toml
+      - name: Build engine for integration tests
+        run: cargo +stable build --release --locked --manifest-path rust-http-engine/Cargo.toml
+      - name: Test BT parsing and restart
+        run: ./scripts/test-engine.ps1
+      - name: Test Dart to Rust RPC and HTTP connection limits
+        env:
+          CLEAR_DOWNLOAD_HTTP_ENGINE_PATH: ${{ github.workspace }}/rust-http-engine/target/release/clear_http_engine.exe
+          CLEAR_DOWNLOAD_TEST_DIR: ${{ runner.temp }}/dart-rpc-smoke
+          CLEAR_DOWNLOAD_HTTP_STATE_DIR: ${{ runner.temp }}/dart-rpc-smoke/http-tasks
+        run: dart scripts/engine_rpc_smoke.dart
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test HTTP integrity, download queue and resumption
+        run: python scripts/http_integrity_test.py

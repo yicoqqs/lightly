@@ -221,14 +221,52 @@ try:
    time.sleep(.05)
   assert hashlib.sha256((folder / name).read_bytes()).hexdigest() == expected
  print('PASS: simultaneous HTTP downloads share a speed limit and finish after it is cleared', flush=True)
+ # An active-task removal can race with publication. Never unlink the final
+ # path on the strength of a task id, even when the engine reports complete.
+ published = folder / 'limited-a.bin'
+ published.rename(folder / 'moved-a.bin')
+ published.write_bytes(b'replacement')
+ rpc('removeHttpFiles', downloads['limited-a.bin'])
+ assert published.read_bytes() == b'replacement'
+ print('PASS: late partial cleanup preserves a replacement at the published path', flush=True)
  rpc('setDownloadTaskLimit', 1)
  rpc('setHttpDownloadLimit', limit)
+ # The client may lose an addUri response even when the task is accepted.
+ request_id = secrets.token_hex(16)
+ def submit_sample():
+  return rpc('addUri', [f'http://127.0.0.1:{server.server_port}/cleanup.bin'],
+             {'dir': str(folder), 'split': '1', 'submissionId': request_id})
+ removed = submit_sample()
+ assert removed == 'http-r-' + request_id and submit_sample() == removed
+ deadline = time.monotonic() + 10
+ while int(status(removed)['completedLength']) == 0:
+  if time.monotonic() > deadline: raise RuntimeError('No partial file')
+  time.sleep(.03)
+ rpc('pause', removed)
+ part = folder / (removed + '.clear-part')
+ assert part.is_file()
+ compact = rpc('tellStatus', removed, 'summary')
+ assert not {'addressStats', 'recentRequests', 'connectionDiagnostics'}.intersection(compact)
+ unrelated = folder / 'cleanup.bin'
+ unrelated.write_bytes(b'not the partial file')
+ rpc('removeHttpFiles', removed)
+ assert unrelated.read_bytes() == b'not the partial file'
+ assert not part.exists() and not (folder / 'state' / (removed + '.json')).exists()
+ unrelated.unlink()
+ duplicate = rpc('addUri', [f'http://127.0.0.1:{server.server_port}/cleanup.bin'],
+                 {'dir': str(folder), 'split': '1', 'submissionId': secrets.token_hex(16)})
+ assert duplicate != removed
+ assert pathlib.Path(status(duplicate)['files'][0]['path']).name == 'cleanup.bin'
+ rpc('removeHttpFiles', duplicate)
  a, b, c, rejected = [
   rpc('addUri', [f'http://127.0.0.1:{server.server_port}/queue-{name}.bin'],
       {'dir': str(folder), 'split': '4', **options})
   for name, options in [('a', {}), ('b', {}), ('c', {}), ('rejected', {})]
  ]
  assert [status(task)['status'] for task in (a, b, c, rejected)] == ['active', 'waiting', 'waiting', 'waiting']
+ batch = rpc('tellHttpProgress', [a, b, c, rejected, removed])
+ assert [row.get('queuePosition') for row in batch] == [None, 1, 2, 3]
+ assert all('connectionDiagnostics' not in row for row in batch)
  torrent = 'ZDg6YW5ub3VuY2UyNzpodHRwOi8vMTI3LjAuMC4xOjEvYW5ub3VuY2U0OmluZm9kNjpsZW5ndGhpMTJlNDpuYW1lOTpoZWxsby50eHQxMjpwaWVjZSBsZW5ndGhpMTYzODRlNjpwaWVjZXMyMDoiWWNjs95AsG+YH7hdgjEujA7VEWVl'
  preview = rpc('inspectTorrent', torrent)
  assert preview['files'] == [{'index': 0, 'path': 'hello.txt', 'length': 12}], preview
@@ -273,6 +311,12 @@ try:
  queue_gate.clear()
  p = start_engine(1)
  wait_ready(p)
+ for missing in (removed, duplicate):
+  try: status(missing)
+  except RuntimeError as error: assert '任务不存在' in str(error)
+  else: raise AssertionError('Removed HTTP task returned after restart')
+  assert not (folder / (missing + '.clear-part')).exists()
+ print('PASS: idempotent HTTP retry, paused/active deletion, name reuse and restart', flush=True)
  assert rpc('getQuarkAccount') == 'Updated Quark'
  rpc('clearQuarkAccount')
  assert rpc('getQuarkPreviewCookie') is None

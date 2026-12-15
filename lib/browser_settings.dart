@@ -8,6 +8,7 @@ import 'bookmark_store.dart';
 import 'browser_passwords.dart';
 import 'browser_sync.dart';
 import 'browser_sync_page.dart';
+import 'cast_preferences.dart';
 
 class BrowserPreferences {
   const BrowserPreferences({
@@ -80,10 +81,7 @@ class BrowserPreferences {
     });
   }
 
-  static void _update(
-    File? file,
-    void Function(Map<String, dynamic>) update,
-  ) {
+  static void _update(File? file, void Function(Map<String, dynamic>) update) {
     if (file == null) return;
     withProfileFileWriteLock(file, () {
       Map<String, dynamic> previous = {};
@@ -111,6 +109,47 @@ enum BrowserPrivacyPage {
   siteSettings,
 }
 
+typedef _PrivacySetting = ({
+  IconData icon,
+  String title,
+  String description,
+  String keywords,
+  BrowserPrivacyPage page,
+});
+
+enum _CastControl {
+  openRemote('投屏成功后自动打开遥控器', CastOption.autoOpenRemote, '跳转 遥控 投屏遥控器'),
+  closeWindow(
+    '投屏时关闭窗口',
+    null,
+    '关闭浏览器 退出轻 每次询问 后台继续投屏 停止投屏并退出 系统托盘',
+    '后台投屏时，可从系统托盘或重新打开轻找回遥控器。',
+  ),
+  exitAfterCast('投屏结束后自动退出后台', CastOption.exitAfterCast, '后台运行 系统托盘'),
+  preventSleep('投屏期间防止电脑自动休眠', CastOption.preventSleep, '睡眠 防止休眠'),
+  startup('启动时检查未结束的投屏', CastOption.checkOnStartup, '重启 继续上次投屏 续投 恢复投屏'),
+  speed('自动恢复上次倍速', CastOption.restoreSpeed, '播放速度 续投'),
+  volume('自动恢复上次音量', CastOption.restoreVolume, '声音 续投'),
+  resolution(
+    '默认投屏分辨率',
+    CastOption.originalResolution,
+    '原分辨率 画质 兼容模式 720p',
+    '仅在电脑转码时生效。',
+  );
+
+  const _CastControl(
+    this.title,
+    this.option,
+    this.keywords, [
+    this.description,
+  ]);
+
+  final String title;
+  final CastOption? option;
+  final String keywords;
+  final String? description;
+}
+
 class BrowserSettingsPage extends StatefulWidget {
   const BrowserSettingsPage({
     super.key,
@@ -121,6 +160,7 @@ class BrowserSettingsPage extends StatefulWidget {
     this.passwordPageRequest = 0,
     this.passwordPageSite,
     this.sync,
+    this.castPreferences,
   });
 
   final BrowserPreferences preferences;
@@ -130,12 +170,16 @@ class BrowserSettingsPage extends StatefulWidget {
   final int passwordPageRequest;
   final String? passwordPageSite;
   final BrowserSync? sync;
+  final CastPreferences? castPreferences;
 
   @override
   State<BrowserSettingsPage> createState() => _BrowserSettingsPageState();
 }
 
 class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
+  final _search = TextEditingController();
+  final _searchFocus = FocusNode();
+  bool get _searching => _search.text.trim().isNotEmpty;
   late final _home = TextEditingController(text: widget.preferences.homeUrl);
   String? _homeError;
   String? _defaultBrowserError;
@@ -154,7 +198,9 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
     final revision = widget.sync?.localDataRevision ?? 0;
     if (!mounted || revision == _seenLocalDataRevision) return;
     _seenLocalDataRevision = revision;
+    if (_showCast) _castPreferences.reload();
     setState(() {
+      _search.clear();
       _home.clear();
       _homeError = null;
     });
@@ -173,6 +219,7 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
       _home.text = widget.preferences.homeUrl ?? '';
     }
     if (oldWidget.passwordPageRequest != widget.passwordPageRequest) {
+      _search.clear();
       _section = 'passwords';
     }
   }
@@ -180,6 +227,8 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
   @override
   void dispose() {
     widget.sync?.removeListener(_onLocalDataReset);
+    _search.dispose();
+    _searchFocus.dispose();
     _home.dispose();
     super.dispose();
   }
@@ -209,6 +258,65 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
   static const _ink = Color(0xff2f2540);
   static const _muted = Color(0xff625970);
   static const _line = Color(0xffe7e0ed);
+
+  void _selectSection(String section) {
+    _searchFocus.unfocus();
+    if (section == 'cast') _castPreferences.reload();
+    setState(() {
+      _search.clear();
+      _section = section;
+    });
+  }
+
+  void _clearSearch() {
+    setState(_search.clear);
+    _searchFocus.requestFocus();
+  }
+
+  Widget _searchBox() {
+    final border = OutlineInputBorder(
+      borderSide: const BorderSide(color: _line),
+      borderRadius: BorderRadius.circular(12),
+    );
+    return CallbackShortcuts(
+      bindings: {
+        if (_search.text.isNotEmpty)
+          const SingleActivator(LogicalKeyboardKey.escape): _clearSearch,
+      },
+      child: TextField(
+        controller: _search,
+        focusNode: _searchFocus,
+        onChanged: (_) => setState(() {}),
+        textInputAction: TextInputAction.search,
+        decoration: InputDecoration(
+          hintText: '搜索设置',
+          isDense: true,
+          filled: true,
+          fillColor: Colors.white,
+          prefixIcon: const Icon(Icons.search, size: 20, color: _muted),
+          prefixIconConstraints: const BoxConstraints(
+            minWidth: 40,
+            minHeight: 44,
+          ),
+          suffixIconConstraints: const BoxConstraints(
+            minWidth: 40,
+            minHeight: 44,
+          ),
+          suffixIcon: _search.text.isEmpty
+              ? null
+              : IconButton(
+                  tooltip: '清空搜索',
+                  icon: const Icon(Icons.close, size: 18),
+                  onPressed: _clearSearch,
+                ),
+          enabledBorder: border,
+          focusedBorder: border.copyWith(
+            borderSide: const BorderSide(color: _accent),
+          ),
+        ),
+      ),
+    );
+  }
 
   Future<void> _openDefaultBrowserSettings() async {
     const browser = MethodChannel('clear_download/browser');
@@ -282,6 +390,24 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
       ),
     ),
   );
+
+  Widget _defaultBrowserCard() => _card(Icons.language, '默认浏览器', [
+    const Text(
+      '在 Windows 默认应用中选择「轻」来打开 HTTP 和 HTTPS 网页链接。',
+      style: TextStyle(color: _muted, height: 1.5),
+    ),
+    const SizedBox(height: 12),
+    FilledButton(
+      onPressed: _openingDefaultBrowserSettings
+          ? null
+          : _openDefaultBrowserSettings,
+      child: const Text('设为默认浏览器'),
+    ),
+    if (_defaultBrowserError case final error?) ...[
+      const SizedBox(height: 8),
+      Text(error, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+    ],
+  ]);
 
   Widget _homeCard(BrowserPreferences preferences) {
     final address = TextField(
@@ -395,60 +521,249 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
         ),
       ]);
 
-  Widget _privacySection(double gutter) {
-    final open = widget.onOpenPrivacyPage!;
-    final items = [
-      (
-        Icons.delete_outline,
-        '删除浏览数据',
-        '清除浏览历史、Cookie 和网页缓存',
-        BrowserPrivacyPage.clearBrowsingData,
+  static const _privacyItems = <_PrivacySetting>[
+    (
+      icon: Icons.delete_outline,
+      title: '删除浏览数据',
+      description: '清除浏览历史、Cookie 和网页缓存',
+      keywords: '清理浏览数据 清除浏览数据 清空历史记录 删除历史记录 清除缓存',
+      page: BrowserPrivacyPage.clearBrowsingData,
+    ),
+    (
+      icon: Icons.rule_outlined,
+      title: '隐私保护指南',
+      description: '逐步检查隐私和安全设置',
+      keywords: '隐私与安全',
+      page: BrowserPrivacyPage.privacyGuide,
+    ),
+    (
+      icon: Icons.cookie_outlined,
+      title: '第三方 Cookie',
+      description: '管理跨网站 Cookie 和例外规则',
+      keywords: '阻止第三方Cookie 跨站Cookie 添加例外',
+      page: BrowserPrivacyPage.thirdPartyCookies,
+    ),
+    (
+      icon: Icons.lock_outline,
+      title: '安全',
+      description: '管理 HTTPS 安全连接设置',
+      keywords: '始终优先使用HTTPS HTTPS优先 平衡模式 内网',
+      page: BrowserPrivacyPage.security,
+    ),
+    (
+      icon: Icons.tune,
+      title: '网站设置',
+      description: '管理位置、摄像头、麦克风和弹出式窗口等权限',
+      keywords: '网站权限 站点权限 麦克风权限 摄像头权限 定位 弹窗',
+      page: BrowserPrivacyPage.siteSettings,
+    ),
+  ];
+
+  Widget _settingsLink(
+    IconData icon,
+    String title,
+    String description,
+    VoidCallback open,
+  ) => ListTile(
+    contentPadding: EdgeInsets.zero,
+    leading: Icon(icon, color: _accent),
+    title: Text(title),
+    subtitle: Text(description),
+    trailing: const Icon(Icons.chevron_right),
+    onTap: open,
+  );
+
+  Widget _privacyCard(Iterable<_PrivacySetting> items) =>
+      _card(Icons.shield_outlined, '隐私与安全', [
+        for (final (index, item) in items.indexed) ...[
+          if (index > 0) const Divider(height: 1, color: _line),
+          _settingsLink(
+            item.icon,
+            item.title,
+            item.description,
+            () => widget.onOpenPrivacyPage!(item.page),
+          ),
+        ],
+      ]);
+
+  bool get _showCast => Platform.isWindows || widget.castPreferences != null;
+  CastPreferences get _castPreferences =>
+      widget.castPreferences ?? CastPreferences.instance;
+
+  Future<void> _saveCastOption(Future<void> save) async {
+    try {
+      await save;
+    } on FileSystemException {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('未能保存投屏设置，请检查本地数据目录')));
+    }
+  }
+
+  Widget _castSelection<T>(
+    _CastControl control,
+    T current,
+    Map<T, String> options,
+    Future<void> Function(T) save,
+  ) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 14),
+    child: InputDecorator(
+      decoration: InputDecoration(
+        labelText: control.title,
+        helperText: control.description,
+        helperMaxLines: 4,
+        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
       ),
-      (
-        Icons.rule_outlined,
-        '隐私保护指南',
-        '逐步检查隐私和安全设置',
-        BrowserPrivacyPage.privacyGuide,
-      ),
-      (
-        Icons.cookie_outlined,
-        '第三方 Cookie',
-        '管理跨网站 Cookie 和例外规则',
-        BrowserPrivacyPage.thirdPartyCookies,
-      ),
-      (
-        Icons.lock_outline,
-        '安全',
-        '管理 HTTPS 安全连接设置',
-        BrowserPrivacyPage.security,
-      ),
-      (
-        Icons.tune,
-        '网站设置',
-        '管理位置、摄像头、麦克风和弹出式窗口等权限',
-        BrowserPrivacyPage.siteSettings,
-      ),
-    ];
-    return SingleChildScrollView(
-      padding: EdgeInsets.all(gutter),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 760),
-          child: _card(Icons.shield_outlined, '隐私与安全', [
-            for (final (index, item) in items.indexed) ...[
-              if (index > 0) const Divider(height: 1, color: _line),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: Icon(item.$1, color: _accent),
-                title: Text(item.$2),
-                subtitle: Text(item.$3),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: () => open(item.$4),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<T>(
+          isDense: true,
+          isExpanded: true,
+          borderRadius: BorderRadius.circular(12),
+          value: current,
+          items: [
+            for (final item in options.entries)
+              DropdownMenuItem(
+                value: item.key,
+                child: Text(item.value, overflow: TextOverflow.ellipsis),
               ),
-            ],
-          ]),
+          ],
+          onChanged: (value) {
+            if (value != null) _saveCastOption(save(value));
+          },
         ),
       ),
+    ),
+  );
+
+  Widget _castControl(_CastControl control) {
+    final prefs = _castPreferences;
+    final option = control.option;
+    if (option == null) {
+      return _castSelection(control, prefs.closeBehavior, const {
+        CastCloseBehavior.ask: '每次询问',
+        CastCloseBehavior.background: '后台继续投屏',
+        CastCloseBehavior.exit: '停止投屏并退出',
+      }, prefs.setCloseBehavior);
+    }
+    Future<void> save(bool value) => prefs.setEnabled(option, value);
+    if (option == CastOption.originalResolution) {
+      return _castSelection(control, prefs.originalResolution, const {
+        true: '原分辨率',
+        false: '兼容模式（最高 720p）',
+      }, save);
+    }
+    return SwitchListTile(
+      contentPadding: EdgeInsets.zero,
+      title: Text(control.title),
+      value: prefs.enabled(option),
+      onChanged: (value) => _saveCastOption(save(value)),
+    );
+  }
+
+  Widget _castCard(Iterable<_CastControl> controls) => ListenableBuilder(
+    listenable: _castPreferences,
+    builder: (context, _) => _card(Icons.cast, '投屏设置', [
+      for (final (index, control) in controls.indexed) ...[
+        if (index > 0) const Divider(height: 1, color: _line),
+        _castControl(control),
+      ],
+    ]),
+  );
+
+  Widget _scrollPage(double gutter, Widget child, {Key? key}) =>
+      SingleChildScrollView(
+        key: key,
+        padding: EdgeInsets.all(gutter),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 760),
+            child: child,
+          ),
+        ),
+      );
+
+  Widget _searchResults(double gutter) {
+    final terms = _search.text.trim().toLowerCase().split(RegExp(r'\s+'));
+    bool matches(String words) => terms.every(words.toLowerCase().contains);
+
+    final privacy = _privacyItems.where(
+      (item) =>
+          matches('隐私设置 ${item.title} ${item.description} ${item.keywords}'),
+    );
+    final cast = _CastControl.values.where(
+      (item) => matches(
+        '投屏设置 DLNA 电视 ${item.title} ${item.keywords} ${item.description ?? ''}',
+      ),
+    );
+    final passwords = matches('密码管理 管理已保存的密码 网站密码 添加密码 导入旧密码 登录 账号 站点 CSV');
+    final sync =
+        widget.sync != null &&
+        matches(
+          '管理同步 同步平台 自动同步 书签 密码 夸克登录会话 GitHub Gist Gitee 代码片段 访问Key 云端恢复 同步冲突',
+        );
+    final homeSection = terms.join() == '主页与活动';
+    final cards = [
+      if (homeSection || matches('主页网址 保存主页 首页 启动浏览器 新建标签页 新标签页 空白页 启动页'))
+        _homeCard(widget.preferences),
+      if (homeSection || matches('活动 记录浏览历史 管理浏览历史 浏览记录 历史记录'))
+        _activityCard(widget.preferences),
+      if (Platform.isWindows && matches('设为默认浏览器 Windows 默认应用 网页链接'))
+        _defaultBrowserCard(),
+      if (_showCast && cast.isNotEmpty) _castCard(cast),
+      if (widget.onOpenPrivacyPage != null && privacy.isNotEmpty)
+        _privacyCard(privacy),
+      if (passwords || sync)
+        _card(Icons.settings_outlined, '更多设置', [
+          if (passwords)
+            _settingsLink(
+              Icons.key_outlined,
+              '管理已保存的密码',
+              '添加密码、导入旧密码，按站点或账号查找',
+              () => _selectSection('passwords'),
+            ),
+          if (passwords && sync) const Divider(height: 1, color: _line),
+          if (sync)
+            _settingsLink(
+              Icons.sync_outlined,
+              '管理同步',
+              '配置同步平台、自动同步和云端恢复',
+              () => _selectSection('sync'),
+            ),
+        ]),
+    ];
+    return _scrollPage(
+      gutter,
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (cards.isEmpty)
+            Center(
+              child: Column(
+                children: [
+                  const Icon(Icons.search_off, size: 36, color: _muted),
+                  const SizedBox(height: 12),
+                  const Text('没有匹配的设置', style: TextStyle(color: _ink)),
+                  TextButton(
+                    onPressed: _clearSearch,
+                    child: const Text('显示全部设置'),
+                  ),
+                ],
+              ),
+            )
+          else ...[
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                '搜索结果',
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
+            ),
+            for (final card in cards) ...[const SizedBox(height: 16), card],
+          ],
+        ],
+      ),
+      key: ValueKey(terms.join(' ')),
     );
   }
 
@@ -457,11 +772,11 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
     required IconData icon,
     required String label,
   }) {
-    final selected = _section == section;
+    final selected = !_searching && _section == section;
     return Semantics(
       selected: selected,
       child: TextButton.icon(
-        onPressed: () => setState(() => _section = section),
+        onPressed: () => _selectSection(section),
         style: TextButton.styleFrom(
           alignment: Alignment.centerLeft,
           backgroundColor: selected ? const Color(0xffeee6f8) : null,
@@ -510,26 +825,7 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
                         ),
                         const SizedBox(height: 20),
                         if (Platform.isWindows) ...[
-                          _card(Icons.language, '默认浏览器', [
-                            const Text(
-                              '在 Windows 默认应用中选择「轻」来打开 HTTP 和 HTTPS 网页链接。',
-                              style: TextStyle(color: _muted, height: 1.5),
-                            ),
-                            const SizedBox(height: 12),
-                            FilledButton(
-                              onPressed: _openingDefaultBrowserSettings
-                                  ? null
-                                  : _openDefaultBrowserSettings,
-                              child: const Text('设为默认浏览器'),
-                            ),
-                            if (_defaultBrowserError case final error?) ...[
-                              const SizedBox(height: 8),
-                              Text(
-                                error,
-                                style: TextStyle(color: Theme.of(context).colorScheme.error),
-                              ),
-                            ],
-                          ]),
+                          _defaultBrowserCard(),
                           const SizedBox(height: 16),
                         ],
                         if (twoColumns)
@@ -553,7 +849,7 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
               ),
             ),
           );
-          final content = _section == 'sync' && widget.sync != null
+          final page = _section == 'sync' && widget.sync != null
               ? BrowserSyncPage(sync: widget.sync!)
               : _section == 'passwords'
               ? ListenableBuilder(
@@ -567,9 +863,23 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
                     requestedSite: widget.passwordPageSite,
                   ),
                 )
-              : _section == 'privacy'
-              ? _privacySection(gutter)
+              : _section == 'privacy' && widget.onOpenPrivacyPage != null
+              ? _scrollPage(gutter, _privacyCard(_privacyItems))
+              : _section == 'cast' && _showCast
+              ? _scrollPage(gutter, _castCard(_CastControl.values))
               : homeAndActivity;
+          final content = Stack(
+            fit: StackFit.expand,
+            children: [
+              Visibility(
+                visible: !_searching,
+                // These pages own filters and unsaved form fields.
+                maintainState: _section == 'passwords' || _section == 'sync',
+                child: page,
+              ),
+              if (_searching) _searchResults(gutter),
+            ],
+          );
           final homeSection = _sectionButton(
             section: 'home',
             icon: Icons.home_outlined,
@@ -590,19 +900,29 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
             icon: Icons.sync_outlined,
             label: '同步',
           );
+          final castSection = _sectionButton(
+            section: 'cast',
+            icon: Icons.cast,
+            label: '投屏',
+          );
           if (compact) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                  child: Wrap(
-                    spacing: 8,
+                  child: _searchBox(),
+                ),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+                  child: Row(
                     children: [
                       homeSection,
                       passwordSection,
                       if (widget.onOpenPrivacyPage != null) privacySection,
                       if (widget.sync != null) syncSection,
+                      if (_showCast) castSection,
                     ],
                   ),
                 ),
@@ -614,7 +934,7 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               SizedBox(
-                width: (constraints.maxWidth * .18).clamp(174.0, 224.0),
+                width: (constraints.maxWidth * .18).clamp(212.0, 244.0),
                 child: SingleChildScrollView(
                   padding: const EdgeInsets.fromLTRB(18, 28, 18, 18),
                   child: Column(
@@ -622,6 +942,8 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
                     children: [
                       Text('设置', style: Theme.of(context).textTheme.titleLarge),
                       const SizedBox(height: 18),
+                      _searchBox(),
+                      const SizedBox(height: 12),
                       homeSection,
                       const SizedBox(height: 4),
                       passwordSection,
@@ -632,6 +954,10 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
                       if (widget.sync != null) ...[
                         const SizedBox(height: 4),
                         syncSection,
+                      ],
+                      if (_showCast) ...[
+                        const SizedBox(height: 4),
+                        castSection,
                       ],
                     ],
                   ),

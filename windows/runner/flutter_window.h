@@ -12,6 +12,7 @@
 
 #include <flutter/encodable_value.h>
 #include <flutter/method_channel.h>
+#include "cast_window.h"
 #include "cef_browser.h"
 
 #include "win32_window.h"
@@ -41,6 +42,7 @@ class FlutterWindow : public Win32Window {
   virtual ~FlutterWindow();
   bool DismissBrowserPopupForInput(const MSG& message);
   bool HasDetachedTabs() const { return !detached_windows_.empty(); }
+  bool HasActiveCast() const { return cast_window_.active(); }
   void PrepareInitialBrowserTab();
   void TraceCefInitializationResources(const CefInitializationTiming& timing);
   void TraceBrowserStartup(const char* stage, int32_t tab = -1,
@@ -76,7 +78,11 @@ class FlutterWindow : public Win32Window {
                       const flutter::EncodableMap& snapshot);
   class DetachedBrowserWindow;
   flutter::EncodableValue DetachTab(int32_t id, double x, double y,
-                                   int64_t engine_id, HWND source_view);
+                                   int64_t engine_id, HWND source_view,
+                                   std::optional<bool> mini_topmost = std::nullopt);
+  void SendCastWindowCommand(const std::string& command);
+  CastWindow cast_window_;
+  bool cast_exit_pending_ = false;
   bool AssignDetachedTab(int32_t tab, int64_t view);
   bool CloseDetachedWindow(int64_t view);
   DetachedBrowserWindow* WindowForTab(int32_t id) const;
