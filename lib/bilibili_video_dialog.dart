@@ -16,12 +16,14 @@ class BilibiliVideoDialog extends StatefulWidget {
     required this.engine,
     this.useBrowserSession = false,
     this.forCasting = false,
+    this.onPreviewReady,
   });
 
   final BilibiliLink link;
   final DownloadEngine? engine;
   final bool useBrowserSession;
   final bool forCasting;
+  final ValueChanged<String>? onPreviewReady;
 
   @override
   State<BilibiliVideoDialog> createState() => _BilibiliVideoDialogState();
@@ -37,6 +39,7 @@ class _BilibiliVideoDialogState extends State<BilibiliVideoDialog> {
   String? _nickname;
   String? _authError;
   bool _authBusy = true;
+  bool _reportedPreview = false;
 
   @override
   void initState() {
@@ -175,6 +178,12 @@ class _BilibiliVideoDialogState extends State<BilibiliVideoDialog> {
         _qualities = {..._qualities, ...media.qualities};
         _quality = media.qualityCode;
       });
+      if (!_reportedPreview &&
+          !widget.forCasting &&
+          (ModalRoute.of(context)?.isCurrent ?? true)) {
+        _reportedPreview = true;
+        widget.onPreviewReady?.call(video.title);
+      }
     }, onError: (Object _) {});
   }
 

@@ -1,7 +1,13 @@
 ﻿[Setup]
 AppId={{08B4C1C3-493A-4368-9406-14562447D2D7}
 AppName=轻
-AppVersion=0.4.3
+#ifndef StageName
+  #define StageName "lightly-1.0.0-cef-windows"
+#endif
+; Keep the Flutter build number in the numeric file version only.
+#define VersionNumbers GetVersionNumbersString(AddBackslash(SourcePath) + "..\dist\" + StageName + "\lightly.exe")
+#define ReleaseVersion Copy(VersionNumbers, 1, RPos(".", VersionNumbers) - 1)
+AppVersion={#ReleaseVersion}
 DefaultDirName={localappdata}\Programs\lightly
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
@@ -11,6 +17,10 @@ ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist
 OutputBaseFilename=lightly-Setup-x64
 VersionInfoProductName=lightly
+VersionInfoVersion={#VersionNumbers}
+VersionInfoProductVersion={#VersionNumbers}
+VersionInfoTextVersion={#ReleaseVersion}
+VersionInfoProductTextVersion={#ReleaseVersion}
 SetupIconFile=..\windows\runner\resources\app_icon.ico
 UninstallDisplayIcon={app}\lightly.dll
 Compression=lzma2/fast
@@ -29,9 +39,6 @@ PlayWithLightly=用轻播放
 Name: "desktopicon"; Description: "创建桌面快捷方式"; Flags: unchecked
 
 [Files]
-#ifndef StageName
-  #define StageName "lightly-0.4.3-cef-windows"
-#endif
 Source: "..\dist\{#StageName}\yt-dlp.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\{#StageName}\node.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\{#StageName}\*"; DestDir: "{app}"; Excludes: "observe-thunder-connections.ps1,gopeed.exe,Gopeed-SOURCE.txt,Gopeed-LICENSE.txt,yt-dlp.exe,node.exe"; Flags: ignoreversion recursesubdirs createallsubdirs

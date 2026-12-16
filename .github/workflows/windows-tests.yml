@@ -35,6 +35,8 @@ jobs:
         run: dart analyze lib test
       - name: Test video toolbar refresh scheduling
         run: node scripts/web_video_controls_test.mjs
+      - name: Test sign-in suggestions and form updates
+        run: node --test test/browser_login_suggestions_test.js test/browser_login_forms_test.js
       - name: Prepare FFmpeg and FFprobe for local cast tests
         run: |
           $bin = Join-Path $env:RUNNER_TEMP 'video-tools'

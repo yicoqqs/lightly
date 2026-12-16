@@ -1211,9 +1211,10 @@ class _YoutubeCastDialogState extends State<YoutubeCastDialog> {
 }
 
 class YoutubeVideoDialog extends StatefulWidget {
-  const YoutubeVideoDialog({super.key, required this.url});
+  const YoutubeVideoDialog({super.key, required this.url, this.onPreviewReady});
 
   final Uri url;
+  final ValueChanged<String>? onPreviewReady;
 
   @override
   State<YoutubeVideoDialog> createState() => _YoutubeVideoDialogState();
@@ -1225,6 +1226,9 @@ class _YoutubeVideoDialogState extends State<YoutubeVideoDialog> {
       final title = video.title.replaceAll(_invalidFilename, ' ').trim();
       final name = String.fromCharCodes(title.runes.take(75)).trim();
       _filename.text = _filenameError(name) == null ? name : 'YouTube 视频';
+      if (ModalRoute.of(context)?.isCurrent ?? true) {
+        widget.onPreviewReady?.call(_filename.text);
+      }
     }
     return video;
   });
@@ -1245,7 +1249,7 @@ class _YoutubeVideoDialogState extends State<YoutubeVideoDialog> {
       final video = snapshot.data;
       final failure = snapshot.error;
       final selected = _selected ?? video?.heights.first;
-      return AlertDialog(
+      return WindowAlertDialog(
         scrollable: true,
         icon: const Icon(Icons.video_file_outlined),
         title: const Text('YouTube 视频下载'),
@@ -1321,19 +1325,28 @@ class HlsVideoDialog extends StatefulWidget {
     required this.page,
     required this.title,
     this.dash = false,
+    this.onPreviewReady,
   });
 
   final Uri playlist;
   final Uri page;
   final String title;
   final bool dash;
+  final ValueChanged<String>? onPreviewReady;
 
   @override
   State<HlsVideoDialog> createState() => _HlsVideoDialogState();
 }
 
 class _HlsVideoDialogState extends State<HlsVideoDialog> {
-  late final Future<List<_Variant>> _variants = _inspect();
+  late final _variants = _inspect().then((variants) {
+    if (mounted &&
+        variants.isNotEmpty &&
+        (ModalRoute.of(context)?.isCurrent ?? true)) {
+      widget.onPreviewReady?.call(_filename.text);
+    }
+    return variants;
+  });
   late final TextEditingController _filename = TextEditingController(
     text: _initialName(),
   );

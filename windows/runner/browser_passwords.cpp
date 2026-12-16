@@ -12,6 +12,7 @@
 #include <flutter/standard_method_codec.h>
 
 #include <algorithm>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <map>
@@ -107,6 +108,9 @@ bool IsId(const std::string& id) {
 }
 
 using LoginMenuEntries = std::vector<std::pair<std::wstring, std::string>>;
+enum class FillOutcome { filled, failed, cancelled };
+using FillReply = std::function<void(FillOutcome)>;
+bool BeginLoginFill(CefRefPtr<CefBrowser> browser, const std::string& id, FillReply reply);
 struct SiteIcon {
   std::string origin;
   HICON icon = nullptr;
@@ -180,13 +184,16 @@ void DrawLoginSuggestion(const LoginMenuStyle& style, HDC dc, const RECT& row,
   if (style.font) SelectObject(dc, style.font);
   SetTextColor(dc, color(selected ? COLOR_HIGHLIGHTTEXT : COLOR_MENUTEXT,
                          RGB(40, 34, 47)));
-  DrawTextW(dc, style.entries[index].first.c_str(), -1, &label, text_flags);
+  const bool error = style.entries.empty();
+  DrawTextW(dc, error ? L"\u672a\u80fd\u586b\u5165\u5bc6\u7801" :
+            style.entries[index].first.c_str(), -1, &label, text_flags);
   label.top = middle;
   label.bottom = row.bottom - style.Scale(8);
   if (style.secondary) SelectObject(dc, style.secondary);
   SetTextColor(dc, color(selected ? COLOR_HIGHLIGHTTEXT : COLOR_MENUTEXT,
                          RGB(125, 112, 140)));
-  DrawTextW(dc, L"\u5339\u914d\u6b64\u7f51\u7ad9", -1, &label, text_flags);
+  DrawTextW(dc, error ? L"\u8bf7\u91cd\u65b0\u9009\u62e9\u8d26\u53f7\u6216\u624b\u52a8\u8f93\u5165" :
+            L"\u5339\u914d\u6b64\u7f51\u7ad9", -1, &label, text_flags);
 
   const int x = row.left + style.Scale(29);
   const int y = middle;
@@ -226,6 +233,8 @@ struct LoginSuggestions {
   int first = 0;
   int hovered = -1;
   int visible_rows = 0;
+  std::shared_ptr<int> pending;
+  ULONGLONG error_until = 0;
   bool window_owns_state = false;
 };
 
@@ -239,6 +248,35 @@ bool LoginSuggestionsAreCurrent(const LoginSuggestions& state) {
       GetWindowRect(state.view, &current) && EqualRect(&state.view_bounds, &current);
 }
 
+// A new request or navigation destroys the popup and invalidates its reply.
+void ChooseLogin(HWND window, LoginSuggestions& state, std::string id) {
+  state.pending = std::make_shared<int>(0);
+  auto complete = [window, alive = std::weak_ptr<int>(state.pending)](FillOutcome outcome) {
+    if (alive.expired()) return;
+    auto* popup = reinterpret_cast<LoginSuggestions*>(
+        GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (!popup) return;
+    if (outcome != FillOutcome::failed || !LoginSuggestionsAreCurrent(*popup)) {
+      DestroyWindow(window);
+      return;
+    }
+    popup->pending.reset();
+    popup->entries.clear();
+    popup->visible_rows = 1;
+    popup->first = 0;
+    popup->hovered = -1;
+    popup->error_until = GetTickCount64() + 3000;
+    RECT bounds{};
+    GetWindowRect(window, &bounds);
+    SetWindowPos(window, HWND_TOP, 0, 0, bounds.right - bounds.left, popup->style.Scale(58),
+                 SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(window, nullptr, FALSE);
+  };
+  const auto browser = state.browser;
+  ShowWindow(window, SW_HIDE);
+  if (!BeginLoginFill(browser, id, complete)) complete(FillOutcome::failed);
+}
+
 LRESULT CALLBACK LoginSuggestionsProc(HWND window, UINT message, WPARAM wparam,
                                       LPARAM lparam) {
   if (message == WM_NCCREATE) {
@@ -250,6 +288,7 @@ LRESULT CALLBACK LoginSuggestionsProc(HWND window, UINT message, WPARAM wparam,
   auto* state = reinterpret_cast<LoginSuggestions*>(
       GetWindowLongPtrW(window, GWLP_USERDATA));
   if (!state) return DefWindowProcW(window, message, wparam, lparam);
+  if (state->error_until && message == WM_NCHITTEST) return HTTRANSPARENT;
   const auto row_at = [&] {
     const int y = GET_Y_LPARAM(lparam);
     const int row = y / state->style.Scale(58);
@@ -287,6 +326,7 @@ LRESULT CALLBACK LoginSuggestionsProc(HWND window, UINT message, WPARAM wparam,
       InvalidateRect(window, nullptr, FALSE);
       return 0;
     case WM_MOUSEWHEEL: {
+      if (state->pending || state->error_until) return 0;
       const int direction = GET_WHEEL_DELTA_WPARAM(wparam) > 0 ? -1 : 1;
       state->first = std::clamp(state->first + direction, 0,
           static_cast<int>(state->entries.size()) - state->visible_rows);
@@ -295,16 +335,20 @@ LRESULT CALLBACK LoginSuggestionsProc(HWND window, UINT message, WPARAM wparam,
       return 0;
     }
     case WM_LBUTTONUP: {
+      if (state->pending || state->error_until) return 0;
       const int row = row_at();
-      const bool fill = row >= 0 && LoginSuggestionsAreCurrent(*state);
-      const auto browser = state->browser;
-      const auto id = fill ? state->entries[row].second : std::string();
-      DestroyWindow(window);
-      if (fill) FillBrowserPassword(browser, id, {}, nullptr);
+      if (row >= 0 && LoginSuggestionsAreCurrent(*state)) {
+        ChooseLogin(window, *state, state->entries[row].second);
+      } else {
+        DestroyWindow(window);
+      }
       return 0;
     }
     case WM_TIMER:
-      if (!LoginSuggestionsAreCurrent(*state)) DestroyWindow(window);
+      if (!LoginSuggestionsAreCurrent(*state) ||
+          (state->error_until && GetTickCount64() >= state->error_until)) {
+        DestroyWindow(window);
+      }
       return 0;
     case WM_NCDESTROY:
       if (login_suggestions_window == window) login_suggestions_window = nullptr;
@@ -337,7 +381,7 @@ std::string Origin(const CefString& url) {
 
 // Run only in the top document of the saved origin. Reject ambiguous forms,
 // password-change fields and forms posting to another origin.
-const std::string kFillLoginScript = std::string(R"JS((login => {
+const std::string kFillLoginScript = std::string(R"JS((async login => {
   if (window !== window.top || window.location.origin !== login.origin) return false;
 )JS") + kFindLoginUsername + R"JS(
   const usable = field => field.isConnected && !field.matches(':disabled') &&
@@ -349,36 +393,82 @@ const std::string kFillLoginScript = std::string(R"JS((login => {
     field === active || (field.form && field.form === active?.form));
   const candidates = focused.length ? focused : passwords;
   if (candidates.length !== 1) return false;
-  const password = candidates[0];
-  const allowedForm = () => !password.form ||
-    new URL(password.form.getAttribute('action') || document.URL, document.baseURI)
-      .origin === login.origin;
-  if (password.autocomplete.includes('new-password') || !allowedForm() ||
-      (password.form && passwords.filter(field => field.form === password.form).length !== 1)) {
-    return false;
-  }
-  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-  const notify = field => {
-    field.dispatchEvent(new Event('input', {bubbles: true}));
-    field.dispatchEvent(new Event('change', {bubbles: true}));
+  const original = candidates[0];
+  const form = original.form;
+  const page = document.URL;
+  const started = performance.now();
+  let cancelled = false;
+  const stop = () => { cancelled = true; };
+  const userAction = event => { if (event.isTrusted) stop(); };
+  const stillHere = () => !cancelled && !document.hidden &&
+    performance.now() - started < 1000 && document.URL === page &&
+    window.location.origin === login.origin && (!form || (form.isConnected &&
+      new URL(form.getAttribute('action') || page, document.baseURI).origin === login.origin));
+
+  // A framework may replace an input in response to the previous input event.
+  // Never move a selection to another form, or guess among multiple fields.
+  const resolve = () => {
+    if (!stillHere()) return null;
+    const fields = form ? form.elements : document.querySelectorAll('input[type=password]');
+    const matches = Array.from(fields).filter(field =>
+      field instanceof HTMLInputElement && field.type === 'password' &&
+      field.form === form && usable(field));
+    if (matches.length !== 1) return null;
+    const password = matches[0];
+    if ((!form && password !== original) ||
+        password.autocomplete.includes('new-password')) return null;
+    const username = login.username && findLoginUsername(password, document, usable, false);
+    if (login.username && !username) return null;
+    return {username, password};
   };
-  if (login.username) {
-    const username = findLoginUsername(password, document, usable, false);
-    if (!username) return false;
-    setValue.call(username, login.username);
-    notify(username);
-    if (!usable(password) || !allowedForm()) return false;
+  const {get, set} = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+  const write = (field, value) => {
+    set.call(field, value);
+    field.dispatchEvent(new Event('input', {bubbles: true}));
+    if (field.isConnected && stillHere()) {
+      field.dispatchEvent(new Event('change', {bubbles: true}));
+    }
+  };
+  const events = ['beforeinput', 'input', 'keydown', 'pointerdown', 'submit', 'reset'];
+  for (const type of events) document.addEventListener(type, userAction, true);
+  window.addEventListener('blur', stop);
+  window.addEventListener('pagehide', stop, true);
+  document.addEventListener('visibilitychange', stop, true);
+  try {
+    let pair = resolve();
+    if (!pair || pair.password !== original) return false;
+    // Only the explicit choice may replace an existing value. During the
+    // settling period repair empty fields only, never a new user edit.
+    const delays = [50, 120, 160];
+    for (let attempt = 0; attempt < delays.length; attempt++) {
+      if (!stillHere()) return cancelled ? null : false;
+      if (pair?.username && get.call(pair.username) !== login.username) {
+        if (attempt && get.call(pair.username)) return false;
+        write(pair.username, login.username);
+        pair = resolve();
+      }
+      if (pair && (!pair.username || get.call(pair.username) === login.username) &&
+          get.call(pair.password) !== login.password) {
+        if (attempt && get.call(pair.password)) return false;
+        write(pair.password, login.password);
+      }
+      await new Promise(done => setTimeout(done, delays[attempt]));
+      pair = resolve();
+    }
+    if (cancelled) return null;
+    return !!pair && (!pair.username || get.call(pair.username) === login.username) &&
+      get.call(pair.password) === login.password;
+  } finally {
+    for (const type of events) document.removeEventListener(type, userAction, true);
+    window.removeEventListener('blur', stop);
+    window.removeEventListener('pagehide', stop, true);
+    document.removeEventListener('visibilitychange', stop, true);
   }
-  setValue.call(password, login.password);
-  notify(password);
-  return true;
 }))JS";
 
 class FillLoginResult final : public CefDevToolsMessageObserver {
  public:
-  FillLoginResult(std::weak_ptr<int> window_lifetime,
-                  std::unique_ptr<flutter::MethodResult<EncodableValue>> result)
-      : window_lifetime_(std::move(window_lifetime)), result_(std::move(result)) {}
+  explicit FillLoginResult(FillReply reply) : reply_(std::move(reply)) {}
 
   void Start(CefRefPtr<CefBrowserHost> host, CefRefPtr<CefDictionaryValue> parameters) {
     registration_ = host->AddDevToolsMessageObserver(this);
@@ -386,18 +476,22 @@ class FillLoginResult final : public CefDevToolsMessageObserver {
       message_ = host->ExecuteDevToolsMethod(0, "Runtime.evaluate", parameters);
     }
     if (!message_ || !CefPostDelayedTask(TID_UI, new Timeout(this), 4000)) {
-      Finish(false);
+      Finish(FillOutcome::failed);
     }
   }
 
   void OnDevToolsMethodResult(CefRefPtr<CefBrowser>, int message, bool success,
                               const void* data, size_t size) override {
-    if (!result_ || !message_ || message != message_) return;
+    if (!reply_ || !message_ || message != message_) return;
     const auto parsed = success && data ? CefParseJSON(
         std::string(static_cast<const char*>(data), size), JSON_PARSER_RFC) : nullptr;
     const auto response = parsed ? parsed->GetDictionary() : nullptr;
     const auto value = response ? response->GetDictionary("result") : nullptr;
-    Finish(value && value->GetBool("value"));
+    if (value && value->HasKey("value") && value->GetType("value") == VTYPE_NULL) {
+      Finish(FillOutcome::cancelled);
+    } else {
+      Finish(value && value->GetBool("value") ? FillOutcome::filled : FillOutcome::failed);
+    }
   }
 
  private:
@@ -405,21 +499,20 @@ class FillLoginResult final : public CefDevToolsMessageObserver {
    public:
     explicit Timeout(CefRefPtr<FillLoginResult> operation)
         : operation_(std::move(operation)) {}
-    void Execute() override { operation_->Finish(false); }
+    void Execute() override { operation_->Finish(FillOutcome::failed); }
 
    private:
     const CefRefPtr<FillLoginResult> operation_;
     IMPLEMENT_REFCOUNTING(Timeout);
   };
 
-  void Finish(bool filled) {
-    auto reply = std::move(result_);
+  void Finish(FillOutcome outcome) {
+    auto reply = std::exchange(reply_, nullptr);
     registration_ = nullptr;
-    if (reply && !window_lifetime_.expired()) reply->Success(EncodableValue(filled));
+    if (reply) reply(outcome);
   }
 
-  const std::weak_ptr<int> window_lifetime_;
-  std::unique_ptr<flutter::MethodResult<EncodableValue>> result_;
+  FillReply reply_;
   CefRefPtr<CefRegistration> registration_;
   int message_ = 0;
   IMPLEMENT_REFCOUNTING(FillLoginResult);
@@ -501,22 +594,16 @@ void CacheBrowserLoginIcon(CefRefPtr<CefBrowser> browser, const CefString& page,
   if (mask) DeleteObject(mask);
 }
 
-void FillBrowserPassword(
-    CefRefPtr<CefBrowser> browser, const std::string& id,
-    std::weak_ptr<int> window_lifetime,
-    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
-  if (!IsId(id) || !browser || browser->IsLoading()) {
-    if (result) result->Error("invalid_login_target");
-    return;
-  }
+namespace {
+bool BeginLoginFill(CefRefPtr<CefBrowser> browser, const std::string& id, FillReply reply) {
+  if (!IsId(id) || !browser || !browser->IsValid() || browser->IsLoading()) return false;
   const auto frame = browser->GetMainFrame();
   const auto origin = frame ? Origin(frame->GetURL()) : std::string();
   auto credential = ReadLogin(id);
   if (origin.empty() || !credential || !credential->Comment ||
       Origin(credential->Comment) != origin || !credential->CredentialBlobSize ||
       !credential->CredentialBlob) {
-    if (result) result->Error("invalid_login_target");
-    return;
+    return false;
   }
   auto fields = CefDictionaryValue::Create();
   fields->SetString("origin", origin);
@@ -531,21 +618,34 @@ void FillBrowserPassword(
   parameters->SetString("expression", std::string(kFillLoginScript) +
       "(" + CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString() + ")");
   parameters->SetBool("returnByValue", true);
+  parameters->SetBool("awaitPromise", true);
   parameters->SetBool("silent", true);
-  if (!result) {
-    browser->GetHost()->ExecuteDevToolsMethod(0, "Runtime.evaluate", parameters);
-    return;
-  }
-  CefRefPtr<FillLoginResult> operation =
-      new FillLoginResult(std::move(window_lifetime), std::move(result));
+  CefRefPtr<FillLoginResult> operation = new FillLoginResult(std::move(reply));
   operation->Start(browser->GetHost(), parameters);
+  return true;
+}
+}  // namespace
+
+void FillBrowserPassword(
+    CefRefPtr<CefBrowser> browser, const std::string& id,
+    std::weak_ptr<int> window_lifetime,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  if (!result) return;
+  std::shared_ptr<flutter::MethodResult<EncodableValue>> reply = std::move(result);
+  if (!BeginLoginFill(browser, id, [window_lifetime, reply](FillOutcome outcome) {
+        if (!window_lifetime.expired()) {
+          reply->Success(EncodableValue(outcome == FillOutcome::filled));
+        }
+      })) {
+    reply->Error("invalid_login_target");
+  }
 }
 
-void HideBrowserLoginSuggestions(CefRefPtr<CefBrowser> browser) {
+void HideBrowserLoginSuggestions(CefRefPtr<CefBrowser> browser, bool keep_pending) {
   if (!login_suggestions_window || !browser) return;
   const auto* state = reinterpret_cast<const LoginSuggestions*>(
       GetWindowLongPtrW(login_suggestions_window, GWLP_USERDATA));
-  if (state && state->browser->IsSame(browser)) {
+  if (state && state->browser->IsSame(browser) && !(keep_pending && state->pending)) {
     DestroyWindow(login_suggestions_window);
   }
 }
@@ -613,7 +713,8 @@ void ShowBrowserLoginSuggestions(CefRefPtr<CefBrowser> browser,
   const auto existing = login_suggestions_window;
   auto* state = existing ? reinterpret_cast<LoginSuggestions*>(
       GetWindowLongPtrW(existing, GWLP_USERDATA)) : nullptr;
-  if (state && (!state->browser->IsSame(browser) || state->origin != origin ||
+  if (state && (state->pending || state->error_until ||
+                !state->browser->IsSame(browser) || state->origin != origin ||
                 !LoginSuggestionsAreCurrent(*state))) {
     DestroyWindow(existing);
     state = nullptr;

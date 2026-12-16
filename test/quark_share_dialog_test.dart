@@ -137,6 +137,7 @@ void main() {
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final client = ProtectedPreviewClient();
     addTearDown(client.close);
+    final previews = <String>[];
     await tester.pumpWidget(
       MaterialApp(
         theme: ThemeData(splashFactory: InkRipple.splashFactory),
@@ -144,6 +145,7 @@ void main() {
           body: QuarkShareDialog(
             share: CloudShare.parse('https://pan.quark.cn/s/Example')!,
             client: client,
+            onPreviewReady: previews.add,
           ),
         ),
       ),
@@ -153,6 +155,7 @@ void main() {
     final code = find.widgetWithText(TextField, '提取码');
     final extract = find.widgetWithText(FilledButton, '提取');
     expect(find.text('需要提取码'), findsOneWidget);
+    expect(previews, isEmpty);
     expect(
       tester.getRect(extract).left,
       greaterThan(tester.getRect(code).right),
@@ -161,11 +164,13 @@ void main() {
     await tester.tap(extract);
     await tester.pumpAndSettle();
     expect(find.text('提取码错误'), findsOneWidget);
+    expect(previews, isEmpty);
 
     await tester.enterText(code, ' b7K9 ');
     await tester.tap(extract);
     await tester.pumpAndSettle();
     expect(find.text('资料.zip'), findsOneWidget);
+    expect(previews, ['资料分享']);
     expect(extract, findsNothing);
   });
 
@@ -216,6 +221,7 @@ void main() {
     (tester) async {
       final client = FolderPreviewClient();
       addTearDown(client.close);
+      final previews = <String>[];
       final share = CloudShare.parse('https://pan.quark.cn/s/Example')!;
       QuarkSelection? selection;
       await tester.pumpWidget(
@@ -227,8 +233,11 @@ void main() {
                 onPressed: () async {
                   selection = await showDialog<QuarkSelection>(
                     context: context,
-                    builder: (_) =>
-                        QuarkShareDialog(share: share, client: client),
+                    builder: (_) => QuarkShareDialog(
+                      share: share,
+                      client: client,
+                      onPreviewReady: previews.add,
+                    ),
                   );
                 },
                 child: const Text('打开预览'),
@@ -249,6 +258,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('资料'));
       await tester.pumpAndSettle();
+      expect(previews, ['资料分享']);
       await tester.tap(find.text('文档.pdf'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('下载所选项目（2）'));
@@ -264,6 +274,100 @@ void main() {
       expect(selection!.files.length, 2);
     },
   );
+
+  testWidgets('resume only returns the original file after folder navigation', (
+    tester,
+  ) async {
+    final client = FolderPreviewClient();
+    addTearDown(client.close);
+    final previews = <String>[];
+    final share = CloudShare.parse('https://pan.quark.cn/s/Example')!;
+    QuarkSelection? selection;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: InkRipple.splashFactory),
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => TextButton(
+              onPressed: () async {
+                selection = await showDialog<QuarkSelection>(
+                  context: context,
+                  builder: (_) => QuarkShareDialog(
+                    share: share,
+                    client: client,
+                    resumeFileId: 'deep',
+                    onPreviewReady: previews.add,
+                  ),
+                );
+              },
+              child: const Text('重试'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('重试'));
+    await tester.pumpAndSettle();
+    final confirm = find.widgetWithText(FilledButton, '继续下载');
+    expect(find.text('重新确认夸克分享'), findsOneWidget);
+    expect(find.byTooltip('下载整个文件夹'), findsNothing);
+    expect(find.byType(Checkbox), findsNothing);
+    final other = tester.widget<ListTile>(
+      find.widgetWithText(ListTile, '未选择.zip'),
+    );
+    expect(other.onTap, isNull);
+    expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+    await tester.tap(find.text('资料'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('子目录'));
+    await tester.pumpAndSettle();
+    expect(find.byType(Checkbox), findsOneWidget);
+    await tester.tap(find.text('图片.png'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<FilledButton>(confirm).onPressed, isNotNull);
+    await tester.tap(find.byTooltip('返回上一级'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+    await tester.tap(find.text('子目录'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(Checkbox));
+    await tester.pumpAndSettle();
+    await tester.tap(confirm);
+    await tester.pumpAndSettle();
+    expect(selection!.session!.id, share.id);
+    expect(selection!.files.single.entry.id, 'deep');
+    expect(selection!.files.single.folders, isEmpty);
+    expect(selection!.skipped, 0);
+    expect(previews, isEmpty);
+  });
+
+  testWidgets('resume accepts a share code but rejects a different file ID', (
+    tester,
+  ) async {
+    final client = ProtectedPreviewClient();
+    addTearDown(client.close);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: InkRipple.splashFactory),
+        home: Scaffold(
+          body: QuarkShareDialog(
+            share: CloudShare.parse('https://pan.quark.cn/s/Example')!,
+            client: client,
+            resumeFileId: 'unavailable',
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('需要提取码'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), 'b7K9');
+    await tester.tap(find.text('提取'));
+    await tester.pumpAndSettle();
+    expect(find.text('资料.zip'), findsOneWidget);
+    expect(find.byType(Checkbox), findsNothing);
+    final confirm = find.widgetWithText(FilledButton, '继续下载');
+    expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+  });
 
   testWidgets('copies a file link without selecting the file', (tester) async {
     await tester.binding.setSurfaceSize(const Size(360, 620));

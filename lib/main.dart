@@ -20,6 +20,8 @@ import 'native_cloud_share.dart';
 import 'dlna_cast.dart';
 import 'download_engine.dart';
 import 'download_files.dart';
+import 'download_link_history.dart';
+import 'download_link_history_dialog.dart';
 import 'playback_file_check.dart';
 import 'download_settings.dart';
 import 'windows_video_player.dart';
@@ -33,6 +35,7 @@ import 'linux_video_player.dart' show linuxMpvPlaybackOptions;
 import 'quark_login_platform.dart';
 import 'quark_share.dart';
 import 'quark_share_dialog.dart';
+import 'quark_share_retry.dart';
 import 'xunlei_share.dart';
 import 'task_folder.dart';
 import 'task_history.dart';
@@ -44,6 +47,7 @@ import 'native_dialog.dart';
 
 part 'download_task.dart';
 part 'download_batch.dart';
+part 'download_input.dart';
 
 bool get _isDesktop => Platform.isWindows || _isUnixDesktop;
 bool get _isUnixDesktop => Platform.isLinux || Platform.isMacOS;
@@ -292,7 +296,6 @@ class _DownloadHomeState extends State<DownloadHome> {
   int _pendingRetryTicks = 0;
   bool historyLoaded = false;
   String? historyError;
-  String? appVersion;
 
   @override
   void initState() {
@@ -304,7 +307,6 @@ class _DownloadHomeState extends State<DownloadHome> {
         return AppExitResponse.exit;
       },
     );
-    loadAppVersion();
     try {
       settings = settingsStore.load();
     } catch (_) {
@@ -875,19 +877,6 @@ class _DownloadHomeState extends State<DownloadHome> {
     }
   }
 
-  Future<void> loadAppVersion() async {
-    try {
-      final metadata = await rootBundle.loadString('pubspec.yaml');
-      final match = RegExp(
-        r'^version:\s*([^\s+]+)',
-        multiLine: true,
-      ).firstMatch(metadata);
-      if (mounted) setState(() => appVersion = match?.group(1) ?? '未知');
-    } catch (_) {
-      if (mounted) setState(() => appVersion = '未知');
-    }
-  }
-
   Future<void> restoreHistoryAndPending() async {
     final hadHistory = history.hasSnapshot;
     try {
@@ -982,8 +971,55 @@ class _DownloadHomeState extends State<DownloadHome> {
     }
   }
 
+  ValueChanged<String>? _rememberPreview(_NewDownloadInput? input) {
+    if (input == null) return null;
+    return (name) {
+      if (input.recorded) return;
+      try {
+        history.downloadLinks.remember([
+          MapEntry(input.id, (
+            address: input.address,
+            name: name,
+            completedAt: DateTime.now().millisecondsSinceEpoch,
+          )),
+        ]);
+        input.recorded = true;
+      } on Exception {
+        _showTaskMessage('无法保存下载记录，请检查本地数据目录');
+      }
+    };
+  }
+
+  void _rememberCompletedDownloadLinks({bool reportFailure = false}) {
+    final completed = <MapEntry<String, DownloadLinkEntry>>[
+      for (final task in tasks)
+        if (task._newDownloadInput case final input?
+            when task.state == 'complete' && task.outputPath?.isNotEmpty == true)
+          MapEntry(input.id, (
+            address: input.address,
+            name: task.filename ?? '',
+            completedAt: task.completedAt ?? DateTime.now().millisecondsSinceEpoch,
+          )),
+    ];
+    if (completed.isEmpty) return;
+    try {
+      history.downloadLinks.remember(completed);
+    } on Exception {
+      // Keep pending inputs in the task store so the next save can retry.
+      if (reportFailure) _showTaskMessage('无法保存下载记录，请检查本地数据目录');
+      return;
+    }
+    final recorded = completed.map((item) => item.key).toSet();
+    for (final task in tasks) {
+      if (recorded.contains(task._newDownloadInput?.id)) {
+        task._newDownloadInput = null;
+      }
+    }
+  }
+
   Future<bool> persistHistory() async {
     if (!historyLoaded) return false;
+    _rememberCompletedDownloadLinks();
     try {
       await history.save(tasks.map((task) => task.toRecord()).toList());
       if (mounted && historyError == '任务历史保存失败，请检查本地数据目录') {
@@ -2279,13 +2315,8 @@ class _DownloadHomeState extends State<DownloadHome> {
     WidgetBuilder builder, {
     BrowserDownloadFlow? browser,
     bool barrierDismissible = true,
-    bool keepPageLive = false,
   }) =>
-      browser?.showDialog<T>(
-        builder,
-        barrierDismissible: barrierDismissible,
-        keepPageLive: keepPageLive,
-      ) ??
+      browser?.showDialog<T>(builder, barrierDismissible: barrierDismissible) ??
       showDialog<T>(
         context: context,
         useRootNavigator: false,
@@ -2307,15 +2338,21 @@ class _DownloadHomeState extends State<DownloadHome> {
     DouyinLink link, {
     String? directory,
     int? connections,
+    _NewDownloadInput? downloadInput,
     BrowserDownloadFlow? browser,
   }) async {
     final video = await _showDownloadDialog<VideoSelection>(
-      (_) => FloatingDialogPresentation(child: DouyinVideoDialog(link: link)),
+      (_) => FloatingDialogPresentation(
+        child: DouyinVideoDialog(
+          link: link,
+          onPreviewReady: _rememberPreview(downloadInput),
+        ),
+      ),
       browser: browser,
-      keepPageLive: true,
     );
     if (video == null || !mounted) return;
     final download = DownloadTask(video.url.toString(), '抖音视频')
+      .._newDownloadInput = downloadInput?.pending
       ..filename = video.title
       ..downloadDirectory = directory
       ..connections = connections;
@@ -2327,6 +2364,7 @@ class _DownloadHomeState extends State<DownloadHome> {
     BilibiliLink link, {
     String? directory,
     int? connections,
+    _NewDownloadInput? downloadInput,
     bool useBrowserSession = false,
     BrowserDownloadFlow? browser,
   }) async {
@@ -2336,13 +2374,14 @@ class _DownloadHomeState extends State<DownloadHome> {
           link: link,
           engine: engine,
           useBrowserSession: useBrowserSession,
+          onPreviewReady: _rememberPreview(downloadInput),
         ),
       ),
       browser: browser,
-      keepPageLive: true,
     );
     if (selection == null || !mounted) return;
     final download = DownloadTask(selection.url.toString(), 'B 站视频')
+      .._newDownloadInput = downloadInput?.pending
       ..filename = selection.title
       ..bilibiliAudio = selection.audioUrl?.toString()
       ..bilibiliAudioBackups =
@@ -2356,14 +2395,19 @@ class _DownloadHomeState extends State<DownloadHome> {
   Future<void> downloadYoutube(
     Uri url, {
     String? directory,
+    _NewDownloadInput? downloadInput,
     BrowserDownloadFlow? browser,
   }) async {
     final selection = await _showDownloadDialog<YoutubeSelection>(
-      (_) => YoutubeVideoDialog(url: url),
+      (_) => YoutubeVideoDialog(
+        url: url,
+        onPreviewReady: _rememberPreview(downloadInput),
+      ),
       browser: browser,
     );
     if (selection == null || !mounted) return;
     final task = DownloadTask(url.toString(), 'YouTube 视频')
+      .._newDownloadInput = downloadInput?.pending
       ..filename = selection.filename
       ..youtubeHeight = selection.height
       ..hlsPage = url.toString()
@@ -2379,6 +2423,7 @@ class _DownloadHomeState extends State<DownloadHome> {
     required bool dash,
     String? directory,
     int? connections,
+    _NewDownloadInput? downloadInput,
     BrowserDownloadFlow? browser,
   }) async {
     final selection = await _showDownloadDialog<HlsSelection>(
@@ -2388,16 +2433,17 @@ class _DownloadHomeState extends State<DownloadHome> {
           page: page,
           title: title,
           dash: dash,
+          onPreviewReady: _rememberPreview(downloadInput),
         ),
       ),
       browser: browser,
       barrierDismissible: false,
-      keepPageLive: true,
     );
     if (selection == null || !mounted) return;
     enqueueStreamVideo(
       selection,
       dash: dash,
+      downloadInput: downloadInput,
       directory: directory,
       connections: connections,
     );
@@ -2408,9 +2454,11 @@ class _DownloadHomeState extends State<DownloadHome> {
     required bool dash,
     String? directory,
     int? connections,
+    _NewDownloadInput? downloadInput,
   }) {
     final task =
         DownloadTask(selection.playlist.toString(), dash ? 'DASH 视频' : 'HLS 视频')
+          .._newDownloadInput = downloadInput?.pending
           ..filename = selection.filename
           ..hlsPage = selection.page.toString()
           ..downloadDirectory = directory ?? settings.directory
@@ -2572,6 +2620,32 @@ class _DownloadHomeState extends State<DownloadHome> {
     } on FormatException {
       // A malformed history entry does not identify a task directory.
     }
+  }
+
+  Future<void> _openDownloadLinkHistory() async {
+    _rememberCompletedDownloadLinks(reportFailure: true);
+    final address = await showAppDialog<String>(
+      context: context,
+      builder: (_) => DownloadLinkHistoryDialog(history: history.downloadLinks),
+    );
+    if (address == null || !mounted) return;
+    final List<DownloadTask> batch;
+    try {
+      batch = _parseNewDownloads(
+        address,
+        directory: settings.directory,
+        connections: settings.connections,
+        recordInput: false,
+      );
+      if (batch.length != 1) throw const FormatException('下载链接无效');
+    } on FormatException catch (failure) {
+      _showTaskMessage(failure.message);
+      return;
+    }
+    taskSearchController.clear();
+    _setTaskFilter(DownloadFilter.all);
+    selectPage(0);
+    await _submitNewDownloads(batch);
   }
 
   Future<void> newTask({
@@ -2769,156 +2843,25 @@ class _DownloadHomeState extends State<DownloadHome> {
                               : () {
                                   final directory = directoryController.text
                                       .trim();
-                                  if (CloudShare.singleXunleiPaste(value.text)
-                                      case final share?) {
-                                    Navigator.pop(context, [
-                                      DownloadTask(
-                                        value.text,
-                                        share.platform.label,
-                                      ),
-                                    ]);
-                                    return;
-                                  }
-                                  if (!isValidDownloadDirectory(directory)) {
-                                    update(
-                                      () => directoryError = '请输入完整的下载目录路径',
+                                  try {
+                                    final batch = _parseNewDownloads(
+                                      value.text,
+                                      directory: directory,
+                                      connections: connections,
+                                      recordInput: true,
+                                      url: url,
+                                      suggestedName: suggestedName,
                                     );
-                                    return;
+                                    Navigator.pop(context, batch);
+                                  } on FormatException catch (failure) {
+                                    update(() {
+                                      if (!isValidDownloadDirectory(directory)) {
+                                        directoryError = failure.message;
+                                      } else {
+                                        error = failure.message;
+                                      }
+                                    });
                                   }
-                                  final batch = <DownloadTask>[];
-                                  final seen = <String>{};
-                                  final lines = CloudShare.singlePreviewPaste(value.text) == null
-                                      ? const LineSplitter().convert(value.text)
-                                      : [value.text];
-                                  final hasVideo = lines.any(
-                                    (line) =>
-                                        DouyinLink.parse(line) != null ||
-                                        BilibiliLink.parse(line) != null,
-                                  );
-                                  for (final (index, line) in lines.indexed) {
-                                    final source = line.trim();
-                                    if (source.isEmpty) continue;
-                                    if (CloudShare.singlePreviewPaste(source) case final share?) {
-                                      if (seen.add(share.uri.toString())) {
-                                        batch.add(
-                                          DownloadTask(source, share.platform.label)
-                                            ..downloadDirectory = directory
-                                            ..connections = connections,
-                                        );
-                                      }
-                                      continue;
-                                    }
-                                    final douyin = DouyinLink.parse(source);
-                                    final bilibili = BilibiliLink.parse(source);
-                                    if (douyin != null || bilibili != null) {
-                                      final url = (douyin?.uri ?? bilibili!.uri)
-                                          .toString();
-                                      if (seen.add(url)) {
-                                        batch.add(
-                                          DownloadTask(
-                                              url,
-                                              douyin != null ? '抖音视频' : 'B 站视频',
-                                            )
-                                            ..downloadDirectory = directory
-                                            ..connections = connections,
-                                        );
-                                      }
-                                      continue;
-                                    }
-                                    if (hasVideo &&
-                                        !RegExp(
-                                          r'https?://|magnet:|ed2k:',
-                                          caseSensitive: false,
-                                        ).hasMatch(source)) {
-                                      continue;
-                                    }
-                                    if (!seen.add(source)) continue;
-                                    if (source.toLowerCase().startsWith(
-                                      'ed2k:',
-                                    )) {
-                                      final link = Ed2kLink.parse(source);
-                                      if (link == null) {
-                                        update(
-                                          () => error =
-                                              '第 ${index + 1} 行不是有效的 ED2K 文件链接',
-                                        );
-                                        return;
-                                      }
-                                      batch.add(
-                                        DownloadTask(source, 'ED2K')
-                                          ..filename = link.name
-                                          ..downloadDirectory = directory,
-                                      );
-                                      continue;
-                                    }
-                                    final share = CloudShare.parse(source);
-                                    if (share != null) {
-                                      batch.add(
-                                        DownloadTask(
-                                            source,
-                                            share.platform.label,
-                                          )
-                                          ..downloadDirectory = directory
-                                          ..connections = connections,
-                                      );
-                                      continue;
-                                    }
-                                    final uri = Uri.tryParse(source);
-                                    if (uri != null &&
-                                        BilibiliLink.isUnsupportedWork(uri)) {
-                                      update(
-                                        () => error = '当前支持普通 B 站视频，番剧和课程暂未接入',
-                                      );
-                                      return;
-                                    }
-                                    if (uri == null ||
-                                        !([
-                                                  'http',
-                                                  'https',
-                                                ].contains(uri.scheme) &&
-                                                uri.host.isNotEmpty ||
-                                            uri.scheme == 'magnet' &&
-                                                uri.queryParameters.containsKey(
-                                                  'xt',
-                                                ))) {
-                                      update(
-                                        () => error =
-                                            '第 ${index + 1} 行请输入有效的 HTTP、磁力或 ED2K 链接',
-                                      );
-                                      return;
-                                    }
-                                    final host = uri.host.toLowerCase();
-                                    final sharePath =
-                                        uri.pathSegments.firstOrNull;
-                                    if ((host == 'pan.baidu.com' &&
-                                            sharePath == 's') ||
-                                        (const {
-                                              'alipan.com',
-                                              'www.alipan.com',
-                                              'aliyundrive.com',
-                                              'www.aliyundrive.com',
-                                            }.contains(host) &&
-                                            (sharePath == 's' ||
-                                                sharePath == 't'))) {
-                                      update(() => error = '此版本不再支持此网盘的分享链接');
-                                      return;
-                                    }
-                                    final kind = uri.scheme == 'magnet'
-                                        ? '磁力链接'
-                                        : host == 'pan.quark.cn'
-                                        ? '夸克网盘'
-                                        : 'HTTP 文件';
-                                    batch.add(
-                                      DownloadTask(source, kind)
-                                        ..filename =
-                                            source == url && kind == 'HTTP 文件'
-                                            ? suggestedName
-                                            : null
-                                        ..downloadDirectory = directory
-                                        ..connections = connections,
-                                    );
-                                  }
-                                  Navigator.pop(context, batch);
                                 },
                           child: Text(
                             DouyinLink.parse(value.text) != null
@@ -2944,13 +2887,21 @@ class _DownloadHomeState extends State<DownloadHome> {
       ),
       browser: browser,
     );
-    if (result == null) return;
+    if (result != null) await _submitNewDownloads(result, browser: browser);
+  }
+
+  Future<void> _submitNewDownloads(
+    List<DownloadTask> result, {
+    BrowserDownloadFlow? browser,
+  }) async {
     for (final task in result) {
       if (!mounted) return;
+      final input = task._newDownloadInput;
       if (youtubeVideoUrl(task.source) case final video?
           when Platform.isWindows || Platform.isMacOS) {
         await downloadYoutube(
           video,
+          downloadInput: input,
           directory: task.downloadDirectory,
           browser: browser,
         );
@@ -2968,6 +2919,7 @@ class _DownloadHomeState extends State<DownloadHome> {
             source,
             name.replaceFirst(RegExp(r'\.m3u8$', caseSensitive: false), ''),
             dash: false,
+            downloadInput: input,
             directory: task.downloadDirectory,
             connections: task.connections,
             browser: browser,
@@ -2985,6 +2937,7 @@ class _DownloadHomeState extends State<DownloadHome> {
               ),
             ),
             dash: true,
+            downloadInput: input,
             directory: task.downloadDirectory,
           );
           continue;
@@ -2994,6 +2947,7 @@ class _DownloadHomeState extends State<DownloadHome> {
           when task.kind == 'B 站视频') {
         await downloadBilibili(
           link,
+          downloadInput: input,
           directory: task.downloadDirectory,
           connections: task.connections,
           browser: browser,
@@ -3004,6 +2958,7 @@ class _DownloadHomeState extends State<DownloadHome> {
       if (douyin != null) {
         await downloadDouyin(
           douyin,
+          downloadInput: input,
           directory: task.downloadDirectory,
           connections: task.connections,
           browser: browser,
@@ -3022,6 +2977,7 @@ class _DownloadHomeState extends State<DownloadHome> {
           (_) => QuarkShareDialog(
             share: share,
             client: client,
+            onPreviewReady: _rememberPreview(input),
           ),
           browser: browser,
         );
@@ -3031,6 +2987,7 @@ class _DownloadHomeState extends State<DownloadHome> {
           if (!await _openConfirmedDownload(browser)) return;
           await enqueueCloudFiles(
             selection,
+            downloadInput: input,
             platform: share.platform,
             shareSource: NativeCloudShareClient.source(share),
             directory: task.downloadDirectory,
@@ -3056,6 +3013,7 @@ class _DownloadHomeState extends State<DownloadHome> {
           (_) => QuarkShareDialog(
             share: share,
             cookie: cookie,
+            onPreviewReady: _rememberPreview(input),
             resolveLink: (Platform.isWindows || Platform.isMacOS)
                 ? (session, file) => engine.resolveQuarkShareLink(
                     Uri.https('pan.quark.cn', '/s/${share.id}').toString(),
@@ -3070,6 +3028,7 @@ class _DownloadHomeState extends State<DownloadHome> {
         if (!await _openConfirmedDownload(browser)) return;
         await enqueueCloudFiles(
           selection,
+          downloadInput: input,
           shareSource: Uri.https('pan.quark.cn', '/s/${share.id}').toString(),
           directory: task.downloadDirectory,
           connections: task.connections,
@@ -3078,7 +3037,12 @@ class _DownloadHomeState extends State<DownloadHome> {
       }
       if (Uri.tryParse(task.source)?.scheme == 'magnet' &&
           _isDesktop) {
-        task.magnetSelection = await selectMagnetFiles(task.source, browser: browser);
+        task.magnetSelection = await selectMagnetFiles(
+          task.source,
+          browser: browser,
+          onPreviewReady: _rememberPreview(input),
+        );
+        task._newDownloadInput = input?.pending;
         if (!mounted) return;
         if (task.magnetSelection == null) continue;
       }
@@ -3090,16 +3054,19 @@ class _DownloadHomeState extends State<DownloadHome> {
   Future<({String torrent, List<int> indices})?> selectMagnetFiles(
     String source, {
     BrowserDownloadFlow? browser,
+    ValueChanged<String>? onPreviewReady,
   }) => selectBtFiles(
     engine.resolveMagnet(source),
     title: '选择磁力链接中的文件',
     loading: '正在向节点获取文件列表…',
     browser: browser,
+    onPreviewReady: onPreviewReady,
   );
 
   Future<void> enqueueCloudFiles(
     QuarkSelection selection, {
     CloudPlatform platform = CloudPlatform.quark,
+    _NewDownloadInput? downloadInput,
     String? shareSource,
     String? directory,
     int? connections,
@@ -3112,6 +3079,7 @@ class _DownloadHomeState extends State<DownloadHome> {
               shareSource ?? 'quark-cloud:${file.id}',
               platform.label,
             )
+            .._newDownloadInput = downloadInput?.pending
             ..filename = file.name
             ..downloadDirectory = directory
             ..connections = connections;
@@ -3136,10 +3104,16 @@ class _DownloadHomeState extends State<DownloadHome> {
     required String title,
     required String loading,
     BrowserDownloadFlow? browser,
+    ValueChanged<String>? onPreviewReady,
   }) {
     if (!mounted) return Future.value();
     return _showDownloadDialog<BtFileSelection>(
-      (_) => BtFileDialog(preview: preview, title: title, loading: loading),
+      (_) => BtFileDialog(
+        preview: preview,
+        title: title,
+        loading: loading,
+        onPreviewReady: onPreviewReady,
+      ),
       browser: browser,
     );
   }
@@ -3156,10 +3130,53 @@ class _DownloadHomeState extends State<DownloadHome> {
               (task.kind == 'ED2K' && task.state == '连接中断'));
 
   String taskActionLabel(DownloadTask task) => switch (task.state) {
+    'error' when task.expiredQuarkShare != null => '重试并续传',
     'error' => '重试',
     'paused' => '继续',
     _ => '暂停',
   };
+
+  Future<void> _retryQuarkShare(
+    DownloadTask task,
+    CloudShare share,
+    _DownloadBatch? batch,
+  ) async {
+    final gid = task.gid!;
+    bool current() => mounted && tasks.contains(task) && task.gid == gid;
+    final status = await engine.status(gid);
+    if (!current() || status['gid'] != gid) throw StateError('原下载任务已变更');
+    final retry = batch?.quarkRetries[share.id] ??
+        QuarkShareRetry(share, await engine.openQuarkPreviewClient());
+    batch?.quarkRetries[share.id] = retry;
+    try {
+      final selection = await retry.resolve(
+        status,
+        confirm: (id) async {
+          if (!current()) return null;
+          final picked = await _showDownloadDialog<QuarkSelection>(
+            (_) => QuarkShareDialog(
+              share: share,
+              client: retry.client,
+              resumeFileId: id,
+              resumeFileName: task.filename,
+            ),
+          );
+          if (picked == null || picked.session == null || picked.files.length != 1) {
+            return null;
+          }
+          return (session: picked.session!, file: picked.files.single.entry);
+        },
+      );
+      if (!current()) throw StateError('原下载任务已变更');
+      await engine.resumeQuarkShare(gid, selection.session, selection.file);
+    } on TimeoutException {
+      throw StateError('重新确认夸克分享超时，已保留进度');
+    } on IOException {
+      throw StateError('无法连接夸克网盘，已保留进度');
+    } finally {
+      if (batch == null) retry.close();
+    }
+  }
 
   Future<void> toggleTask(DownloadTask task, {bool refreshAfter = true}) async {
     if (!canToggleTask(task) || task.pendingAction != null) {
@@ -3209,7 +3226,10 @@ class _DownloadHomeState extends State<DownloadHome> {
     }
     if (task.pendingAction != null) return;
     final resuming = task.state == 'paused' || task.state == 'error';
-    setState(() => task.pendingAction = resuming ? '正在继续...' : '正在暂停...');
+    final share = task.expiredQuarkShare;
+    setState(() => task.pendingAction = share != null
+        ? '正在重新验证夸克分享…'
+        : resuming ? '正在继续...' : '正在暂停...');
     try {
       if (resuming) {
         if (!task.hasEngineTask) {
@@ -3224,6 +3244,8 @@ class _DownloadHomeState extends State<DownloadHome> {
           } else {
             throw StateError('请重新选择原始 .torrent 文件');
           }
+        } else if (share != null) {
+          await _retryQuarkShare(task, share, refreshAfter ? null : _batch);
         } else {
           await engine.resume(task.gid!);
         }
@@ -3233,6 +3255,7 @@ class _DownloadHomeState extends State<DownloadHome> {
       if (mounted) {
         setState(() {
           task.state = resuming ? 'waiting' : 'paused';
+          task.errorMessage = null;
           task.refreshDelay = 0;
           task.pendingAction = null;
           task.downloadBytesPerSecond = 0;
@@ -3279,6 +3302,9 @@ class _DownloadHomeState extends State<DownloadHome> {
     } finally {
       // One snapshot for the whole batch. Keep pre-submission saves and
       // explicit window-close flushes independent of this optimization.
+      for (final retry in batch.quarkRetries.values) {
+        retry.close();
+      }
       if (mounted) setState(() => _batch = null);
       final saved = await persistHistory();
       if (mounted) {
@@ -4170,6 +4196,8 @@ class _DownloadHomeState extends State<DownloadHome> {
       }
       final folderView = windowsCompleted && completedByFolder;
       final insideFolder = folderView && _completedFolder.isNotEmpty;
+      final showActionLabels =
+          wide && (!insideFolder || constraints.maxWidth >= 1000);
       final folderKey = (
         _completedFolderKey(_completedFolderLocation(_completedFolder)),
         _completedFolder.length,
@@ -4238,11 +4266,17 @@ class _DownloadHomeState extends State<DownloadHome> {
                       ? buildCompletedBreadcrumb(titleStyle)
                       : Text(titles[selected], style: titleStyle),
                 ),
-                if (selected != 2 && wide) ...[
+                if (selected != 2 && showActionLabels) ...[
                   OutlinedButton.icon(
                     onPressed: pickTorrent,
                     icon: const Icon(Icons.upload_file_outlined),
                     label: const Text('打开种子'),
+                  ),
+                  const SizedBox(width: 12),
+                  OutlinedButton.icon(
+                    onPressed: _openDownloadLinkHistory,
+                    icon: const Icon(Icons.history_rounded),
+                    label: const Text('下载记录'),
                   ),
                   const SizedBox(width: 12),
                   FilledButton.icon(
@@ -4255,6 +4289,11 @@ class _DownloadHomeState extends State<DownloadHome> {
                     tooltip: '打开种子文件',
                     onPressed: pickTorrent,
                     icon: const Icon(Icons.upload_file_outlined),
+                  ),
+                  IconButton(
+                    tooltip: '下载记录',
+                    onPressed: _openDownloadLinkHistory,
+                    icon: const Icon(Icons.history_rounded),
                   ),
                   IconButton(
                     tooltip: '新建下载',
@@ -4479,7 +4518,7 @@ class _DownloadHomeState extends State<DownloadHome> {
                       Padding(
                         padding: const EdgeInsets.all(24),
                         child: Text(
-                          '版本 ${appVersion ?? '…'}',
+                          '版本 ${appBuildName ?? '未知'}',
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: colors.onSurfaceVariant,
                           ),

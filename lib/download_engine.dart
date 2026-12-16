@@ -346,6 +346,26 @@ class DownloadEngine {
           ])
           as String;
 
+  Future<SharePreviewClient> openQuarkPreviewClient() async {
+    final cookie = Platform.isWindows || Platform.isMacOS
+        ? await quarkPreviewCookie()
+        : null;
+    return QuarkShareClient(cookie: cookie);
+  }
+
+  Future<void> resumeQuarkShare(
+    String gid,
+    QuarkShareSession session,
+    QuarkShareEntry file,
+  ) async {
+    final result = await call('resumeQuarkShare', [
+      gid,
+      Uri.https('pan.quark.cn', '/s/${session.id}').toString(),
+      _quarkFileInfo(session, file),
+    ]);
+    if (result != gid) throw StateError('未能确认原下载任务，请刷新后重试');
+  }
+
   Future<String> addCloudShareFile(
     String source, {
     String? submissionId,
@@ -394,6 +414,7 @@ class DownloadEngine {
     'id': file.id,
     if (session != null) 'token': file.token,
     if (session != null) 'session': session.token,
+    if (session != null) 'parentId': file.parentId,
     'name': file.name,
     'size': file.size,
   };

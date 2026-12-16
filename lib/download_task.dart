@@ -15,6 +15,7 @@ class DownloadTask {
   DownloadTask(this.source, this.kind);
   final String source;
   final String kind;
+  _NewDownloadInput? _newDownloadInput;
   String? gid;
   String? submissionId;
   int refreshDelay = 0;
@@ -89,6 +90,12 @@ class DownloadTask {
     );
     if (record['recordId'] case final String id when id.isNotEmpty) {
       task.recordId = id;
+    }
+    if (record case {
+      'downloadInputId': final String id,
+      'downloadInputAddress': final String address,
+    } when id.isNotEmpty && address.isNotEmpty) {
+      task._newDownloadInput = _NewDownloadInput(id, address);
     }
     if (record['playbackRevision'] case final int revision when revision > 0) {
       task.playbackRevision = revision;
@@ -184,6 +191,10 @@ class DownloadTask {
   Map<String, dynamic> toRecord() => {
     'recordId': recordId,
     'source': source,
+    if (_newDownloadInput case final input?) ...{
+      'downloadInputId': input.id,
+      'downloadInputAddress': input.address,
+    },
     'kind': kind,
     'gid': gid,
     if (submissionId != null) 'submissionId': submissionId,
@@ -225,6 +236,17 @@ class DownloadTask {
       gid?.startsWith('bt-') == true ||
       gid?.startsWith('amule-') == true;
 
+  CloudShare? get expiredQuarkShare {
+    if (state != 'error' ||
+        kind != CloudPlatform.quark.label ||
+        gid?.startsWith('http-') != true ||
+        !isExpiredQuarkShare(errorMessage)) {
+      return null;
+    }
+    final share = CloudShare.parse(source);
+    return share?.platform == CloudPlatform.quark ? share : null;
+  }
+
   String get displayName {
     if (filename != null && filename!.isNotEmpty) return filename!;
     if (kind == '种子文件') return source;
@@ -260,6 +282,7 @@ class DownloadTask {
     if (_streamStatus != null) return _streamStatus!;
     if (checkingLocalFiles && state == 'active') return '正在校验本地文件';
     if (state == 'error') {
+      if (expiredQuarkShare != null) return '夸克分享凭证已过期，点击重试可重新验证并续传';
       return errorMessage?.isNotEmpty == true ? '下载失败：$errorMessage' : '下载失败';
     }
     if (state == 'active' && progress == 0 && speed == '0 B/s') {

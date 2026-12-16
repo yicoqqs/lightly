@@ -129,10 +129,11 @@ class FlutterWindow : public Win32Window {
 
     FlutterWindow* Window() const { return lifetime.expired() ? nullptr : owner; }
   };
+  enum class SitePanel { closed, live, parked };
   struct BrowserTab {
     CefRefPtr<CefBrowser> browser;
     std::shared_ptr<BrowserTabRoute> route;
-    bool site_panel_visible = false;
+    SitePanel site_panel = SitePanel::closed;
     bool has_navigation = false;
     bool translation_comparison = false;
     std::string title;

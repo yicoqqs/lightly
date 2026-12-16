@@ -182,8 +182,10 @@ void main() {
     final root = await client.list(session);
     expect(root.map((entry) => entry.name), ['资料', '根目录.txt']);
     expect(root.first.isDirectory, isTrue);
+    expect(root.first.parentId, '0');
     final nested = await client.list(session, directory: root.first.id);
     expect(nested.single.size, 42);
+    expect(nested.single.parentId, 'folder');
     expect(nested.single.token, 'nested-token');
     expect(requests, [
       ('0', '1'),

@@ -178,6 +178,7 @@ class QuarkShareClient implements SharePreviewClient {
             id: id,
             name: name,
             isDirectory: item['dir'] == true,
+            parentId: parameters['pdir_fid'] ?? '0',
             size: (int.tryParse('${item['size']}') ?? 0).clamp(
               0,
               0x7fffffffffffffff,

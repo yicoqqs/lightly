@@ -13,7 +13,8 @@ enum BrowserCommand {
   bookmarks('书签管理', Icons.bookmarks_outlined, 'Ctrl+Shift+O'),
   showBookmarksBar('显示书签栏', Icons.bookmark_border, 'Ctrl+Shift+B'),
   hideBookmarksBar('隐藏书签栏', Icons.bookmark_border, 'Ctrl+Shift+B'),
-  settings('设置', Icons.settings_outlined);
+  settings('设置', Icons.settings_outlined),
+  about('关于轻', Icons.info_outline);
 
   const BrowserCommand(this.label, this.icon, [this.shortcut]);
   final String label;

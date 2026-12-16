@@ -12,6 +12,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'dialog_test_view.dart';
+
 Map<String, Object> _navigationArgs(int id, String url, {String? source}) => {
   'id': id,
   'url': url,
@@ -20,6 +22,7 @@ Map<String, Object> _navigationArgs(int id, String url, {String? source}) => {
 };
 
 void main() {
+  final dispatcher = DialogTestBinding().platformDispatcher;
   const channel = MethodChannel('clear_download/browser');
   const url = 'https://example.com/bookmark';
 
@@ -69,6 +72,7 @@ void main() {
     await tester.tap(menu);
     await tester.pumpAndSettle();
     expect(find.text('浏览历史'), findsOneWidget);
+    expect(find.text('关于轻').hitTestable(), findsOneWidget);
     final historyLabel = find.text('浏览历史');
     final panel = find.ancestor(
       of: historyLabel,
@@ -206,7 +210,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('Password prompt keeps the website visible on its own tab', (
+  testWidgets('Password prompt falls back to a snapshot on its own tab', (
     tester,
   ) async {
     const credentials = MethodChannel('clear_download/browser_passwords');
@@ -215,6 +219,8 @@ void main() {
     final messenger = tester.binding.defaultBinaryMessenger;
     final selections = <int>[];
     final browserCalls = <MethodCall>[];
+    final nativeCalls = <MethodCall>[];
+    mockDialogWindow(tester, nativeCalls);
     var captures = 0;
     messenger.setMockMethodCallHandler(channel, (call) async {
       browserCalls.add(call);
@@ -229,6 +235,7 @@ void main() {
     addTearDown(() => messenger.setMockMethodCallHandler(credentials, null));
     await tester.pumpWidget(
       MaterialApp(
+        builder: (_, child) => WindowsDialogHost(child: child!),
         theme: ThemeData(splashFactory: NoSplash.splashFactory),
         home: Scaffold(
           body: BrowserHome(
@@ -287,6 +294,10 @@ void main() {
     await tester.pumpAndSettle();
     final prompt = find.text('保存此站点的密码？');
     expect(prompt.hitTestable(), findsOneWidget);
+    if (Platform.isWindows) {
+      expect(nativeCalls.single.method, 'create');
+      expect(nativeCalls.single.arguments, containsPair('tab', 0));
+    }
     expect(captures, 2);
     expect(pageImage, findsOneWidget);
     final capture = browserCalls.lastIndexWhere(
@@ -406,6 +417,9 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
     final messenger = tester.binding.defaultBinaryMessenger;
     final calls = <MethodCall>[];
+    final nativeCalls = <MethodCall>[];
+    final view = Platform.isWindows ? dispatcher.addDialogView(tester) : null;
+    mockDialogWindow(tester, nativeCalls, view: view);
     var cookieException = 'https://example.com:443';
     messenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call);
@@ -428,6 +442,7 @@ void main() {
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
     await tester.pumpWidget(
       MaterialApp(
+        builder: (_, child) => WindowsDialogHost(child: child!),
         theme: ThemeData(splashFactory: NoSplash.splashFactory),
         home: Scaffold(
           body: BrowserHome(
@@ -458,6 +473,11 @@ void main() {
     await tester.tap(find.byTooltip('当前网站信息'));
     await tester.pumpAndSettle();
     expect(find.text('当前网站'), findsOneWidget);
+    if (view != null) {
+      expect(View.of(tester.element(find.text('当前网站'))).viewId, view.viewId);
+      expect(nativeCalls.first.arguments, containsPair('tab', 0));
+      expectPageNotParked(calls);
+    }
     expect(find.text('连接已加密'), findsOneWidget);
     expect(find.text('阻止'), findsOneWidget);
     expect(find.text('Windows 默认输入：测试麦克风'), findsOneWidget);
@@ -677,15 +697,10 @@ void main() {
     tester,
   ) async {
     final messenger = tester.binding.defaultBinaryMessenger;
-    const dialogWindow = MethodChannel('clear_download/dialog_window');
     final nativeCalls = <MethodCall>[];
     messenger.setMockMethodCallHandler(channel, (_) async => null);
-    messenger.setMockMethodCallHandler(dialogWindow, (call) async {
-      nativeCalls.add(call);
-      return null;
-    });
+    mockDialogWindow(tester, nativeCalls);
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-    addTearDown(() => messenger.setMockMethodCallHandler(dialogWindow, null));
     await tester.pumpWidget(
       MaterialApp(
         builder: (_, child) => WindowsDialogHost(child: child!),
@@ -747,7 +762,12 @@ void main() {
         action == '登录' ? ['fixture', 'fixture-password'] : null,
       );
     }
-    expect(nativeCalls, isEmpty);
+    if (Platform.isWindows) {
+      expect(nativeCalls.map((call) => call.method), ['create', 'create', 'create']);
+      expect(nativeCalls.map((call) => call.arguments), everyElement(containsPair('tab', 0)));
+    } else {
+      expect(nativeCalls, isEmpty);
+    }
   });
 
   testWidgets('a closed native page can be reopened without closing Lightly', (
@@ -863,6 +883,7 @@ void main() {
     WidgetTester tester,
     Map<String, Object>? bookmarks, {
     bool toolbar = false,
+    bool hostDialogs = false,
     File? bookmarksFile,
     List<MethodCall>? browserCalls,
     Map<String, Object>? tabState,
@@ -892,6 +913,7 @@ void main() {
 
     await tester.pumpWidget(
       MaterialApp(
+        builder: hostDialogs ? (_, child) => WindowsDialogHost(child: child!) : null,
         theme: ThemeData(splashFactory: NoSplash.splashFactory),
         home: Scaffold(
           body: BrowserHome(
@@ -2194,7 +2216,154 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('Bookmark dialog keeps the current webpage behind it', (
+  testWidgets('About shows and copies the current build over the live web tab', (
+    tester,
+  ) async {
+    final nativeCalls = <MethodCall>[];
+    final browserCalls = <MethodCall>[];
+    final view = dispatcher.addDialogView(tester);
+    mockDialogWindow(tester, nativeCalls, view: view);
+    final navigation = await openBookmarks(
+      tester,
+      {},
+      toolbar: true,
+      hostDialogs: true,
+      browserCalls: browserCalls,
+      tabState: {'id': 0, 'url': url, 'title': '测试网页'},
+    );
+    final address = find.byType(TextField).first;
+    await tester.enterText(address, url);
+    await tester.testTextInput.receiveAction(TextInputAction.go);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    navigation.clear();
+    browserCalls.clear();
+
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final copied = <String>[];
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied.add((call.arguments as Map)['text'] as String);
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await tester.tap(find.byTooltip('浏览器菜单'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('关于轻'));
+    await tester.pumpAndSettle();
+
+    final dialog = find.byType(FloatingDialogFrame);
+    final heading = find.descendant(of: dialog, matching: find.text('关于轻'));
+    expect(View.of(tester.element(heading)).viewId, view.viewId);
+    expect(nativeCalls.first.arguments, containsPair('tab', 0));
+    expect(nativeCalls.map((call) => call.method), contains('layout'));
+    expect(appBuildName, isNotEmpty);
+    expect(appBuildNumber, isNotEmpty);
+    expect(find.text('版本 $appBuildName'), findsOneWidget);
+    expect(find.text('构建号 $appBuildNumber'), findsOneWidget);
+    final origin = tester.getTopLeft(heading);
+    await tester.drag(heading, const Offset(60, 30));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(heading).dx, greaterThan(origin.dx));
+    await tester.tap(find.byTooltip('复制版本号'));
+    await tester.pumpAndSettle();
+    expect(copied, ['$appBuildName+$appBuildNumber']);
+    expect(find.byTooltip('版本号已复制'), findsOneWidget);
+
+    await tester.tap(
+      find.descendant(of: dialog, matching: find.byTooltip('关闭')),
+    );
+    await tester.pumpAndSettle();
+    expect(dialog, findsNothing);
+    expect(nativeCalls.last.method, 'close');
+    expectPageNotParked(browserCalls);
+    expect(navigation, isEmpty);
+    expect(tester.widget<TextField>(address).controller!.text, url);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, skip: !Platform.isWindows);
+
+  testWidgets('Bookmark manager edits stay in the Flutter tab on Windows', (
+    tester,
+  ) async {
+    final nativeCalls = <MethodCall>[];
+    final browserCalls = <MethodCall>[];
+    mockDialogWindow(tester, nativeCalls, view: dispatcher.addDialogView(tester));
+    await openBookmarks(
+      tester,
+      {url: '网页书签'},
+      browserCalls: browserCalls,
+      hostDialogs: true,
+    );
+    await tester.tap(
+      find.text('网页书签'),
+      kind: PointerDeviceKind.mouse,
+      buttons: kSecondaryMouseButton,
+    );
+    await tester.pumpAndSettle();
+    browserCalls.clear();
+    await tester.tap(find.text('编辑书签…'));
+    await tester.pumpAndSettle();
+    final title = find.text('编辑书签');
+    expect(View.of(tester.element(title)).viewId, tester.view.viewId);
+    expect(nativeCalls, isEmpty);
+    expectPageNotParked(browserCalls);
+    await tester.tap(find.byTooltip('关闭书签弹窗'));
+    await tester.pumpAndSettle();
+    expect(title, findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, skip: !Platform.isWindows);
+
+  testWidgets('Bookmark and nested folder dialogs share a live web tab window', (
+    tester,
+  ) async {
+    final nativeCalls = <MethodCall>[];
+    final browserCalls = <MethodCall>[];
+    final view = dispatcher.addDialogView(tester);
+    mockDialogWindow(tester, nativeCalls, view: view);
+    await openBookmarks(
+      tester,
+      {},
+      toolbar: true,
+      hostDialogs: true,
+      browserCalls: browserCalls,
+      tabState: {'id': 0, 'url': url, 'title': '测试网页'},
+    );
+    await tester.enterText(find.byType(TextField).first, url);
+    await tester.testTextInput.receiveAction(TextInputAction.go);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    browserCalls.clear();
+    await tester.tap(find.byTooltip('收藏此页 (Ctrl+D)'));
+    await tester.pumpAndSettle();
+    final title = find.text('已添加书签');
+    expect(View.of(tester.element(title)).viewId, view.viewId);
+    expect(nativeCalls.first.arguments, containsPair('tab', 0));
+    expect(nativeCalls.map((call) => call.method), contains('layout'));
+
+    await tester.tap(find.text('新建文件夹'));
+    await tester.pumpAndSettle();
+    final folder = find.widgetWithText(TextField, '文件夹名称');
+    expect(View.of(tester.element(folder)).viewId, view.viewId);
+    expect(nativeCalls.where((call) => call.method == 'create'), hasLength(1));
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(folder, findsNothing);
+    expect(title, findsOneWidget);
+    expect(nativeCalls.where((call) => call.method == 'close'), isEmpty);
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    expect(title, findsNothing);
+    expect(nativeCalls.last.method, 'close');
+    expectPageNotParked(browserCalls);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, skip: !Platform.isWindows);
+
+  testWidgets('Bookmark dialog falls back to a snapshot when unhosted', (
     tester,
   ) async {
     const image =

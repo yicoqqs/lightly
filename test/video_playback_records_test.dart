@@ -9,7 +9,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'dialog_test_view.dart';
+
 void main() {
+  final dispatcher = DialogTestBinding().platformDispatcher;
   late Directory directory;
   late File historyFile;
   setUp(() {
@@ -321,7 +324,76 @@ void main() {
     expect(history.records, [second]);
   });
 
-  testWidgets('playback records float on their source tab and support delete and clear', (
+  testWidgets('cast manager and playback records keep their source webpage live', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 760));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final history = VideoPlaybackRecords(file: historyFile)..record(first);
+    addTearDown(history.dispose);
+    final messenger = tester.binding.defaultBinaryMessenger;
+    const browser = MethodChannel('clear_download/browser');
+    final browserCalls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(browser, (call) async {
+      browserCalls.add(call);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(browser, null));
+    final nativeDialogs = <MethodCall>[];
+    final view = dispatcher.addDialogView(tester);
+    mockDialogWindow(tester, nativeDialogs, view: view);
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (_, child) => WindowsDialogHost(child: child!),
+        home: BrowserHome(
+          downloads: null,
+          bookmarksFile: File.fromUri(directory.uri.resolve('bookmarks.json')),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('新建标签页'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, 'https://example.test/movie');
+    await tester.testTextInput.receiveAction(TextInputAction.go);
+    await tester.pumpAndSettle();
+    browserCalls.clear();
+
+    await tester.tap(find.byTooltip('投屏管理'));
+    await tester.pumpAndSettle();
+    final hub = find.text('投屏到电视');
+    expect(View.of(tester.element(hub)).viewId, view.viewId);
+    await tester.tap(find.text('从播放记录投屏'));
+    await tester.pumpAndSettle();
+    expect(hub, findsNothing);
+    final records = find.text('播放记录');
+    expect(View.of(tester.element(records)).viewId, view.viewId);
+    expect(find.text(first.title), findsOneWidget);
+    await tester.tap(find.text('清空记录'));
+    await tester.pumpAndSettle();
+    final cancel = find.text('取消');
+    expect(View.of(tester.element(cancel)).viewId, view.viewId);
+    await tester.tap(cancel);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    expect(records, findsNothing);
+
+    await tester.tap(find.byTooltip('播放记录'));
+    await tester.pumpAndSettle();
+    expect(View.of(tester.element(records)).viewId, view.viewId);
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    expect(records, findsNothing);
+    final creates = nativeDialogs.where((call) => call.method == 'create');
+    expect(creates, hasLength(3));
+    expect(creates.map((call) => call.arguments), everyElement(containsPair('tab', 1)));
+    expect(nativeDialogs.where((call) => call.method == 'close'), hasLength(3));
+    expectPageNotParked(browserCalls);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, skip: !Platform.isWindows);
+
+  testWidgets('unhosted playback records stay on their source tab and support delete and clear', (
     tester,
   ) async {
     await tester.binding.setSurfaceSize(const Size(1200, 760));
@@ -331,15 +403,10 @@ void main() {
       ..record(second);
     final messenger = tester.binding.defaultBinaryMessenger;
     const browser = MethodChannel('clear_download/browser');
-    const dialogWindow = MethodChannel('clear_download/dialog_window');
     final nativeDialogs = <MethodCall>[];
     messenger.setMockMethodCallHandler(browser, (_) async => null);
-    messenger.setMockMethodCallHandler(dialogWindow, (call) async {
-      nativeDialogs.add(call);
-      return null;
-    });
+    mockDialogWindow(tester, nativeDialogs);
     addTearDown(() => messenger.setMockMethodCallHandler(browser, null));
-    addTearDown(() => messenger.setMockMethodCallHandler(dialogWindow, null));
     await tester.pumpWidget(
       MaterialApp(
         builder: (_, child) => WindowsDialogHost(child: child!),
@@ -400,7 +467,12 @@ void main() {
     expect(find.text('暂无播放记录'), findsOneWidget);
     history.refresh();
     expect(history.records, isEmpty);
-    expect(nativeDialogs, isEmpty);
+    if (Platform.isWindows) {
+      expect(nativeDialogs.single.method, 'create');
+      expect(nativeDialogs.single.arguments, containsPair('tab', 0));
+    } else {
+      expect(nativeDialogs, isEmpty);
+    }
     await tester.pumpWidget(const SizedBox.shrink());
   }, skip: !(Platform.isWindows || Platform.isLinux));
 

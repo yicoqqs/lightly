@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'desktop_paths.dart';
+import 'download_link_history.dart';
 
 /// Stores task metadata separately from the Rust engine's resume state.
 class TaskHistoryStore {
@@ -10,6 +11,9 @@ class TaskHistoryStore {
   TaskHistoryStore.memory() : file = null, recoverLegacyFiles = false;
 
   final File? file;
+  late final downloadLinks = DownloadLinkHistory(
+    file == null ? null : File('${file!.path}.submitted-links.json'),
+  );
   final bool recoverLegacyFiles;
   List<Map<String, dynamic>> _memory = [];
   List<Map<String, dynamic>>? _pending;

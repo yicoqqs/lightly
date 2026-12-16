@@ -13,6 +13,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'dialog_test_view.dart';
+
 const _browser = MethodChannel('clear_download/browser');
 
 class _LoopbackHttp extends HttpOverrides {}
@@ -166,6 +168,7 @@ class _Window {
 }
 
 void main() {
+  final dispatcher = DialogTestBinding().platformDispatcher;
   late _Window window;
   setUp(() async {
     window = _Window();
@@ -175,6 +178,8 @@ void main() {
   testWidgets('remote tab, window close and tray resume keep the same cast', (
     tester,
   ) async {
+    final dialogs = <MethodCall>[];
+    mockDialogWindow(tester, dialogs);
     final session = await window.open(tester);
     expect(window.remote, findsOneWidget);
     expect(window.lastState, containsPair('active', true));
@@ -198,6 +203,8 @@ void main() {
     window.command('close');
     await tester.pumpAndSettle();
     expect(find.byType(CastCloseDialog), findsOneWidget);
+    expect(dialogs.single.method, 'create');
+    expect(dialogs.single.arguments, containsPair('tab', 0));
     window.command('close');
     await tester.pumpAndSettle();
     expect(find.byType(CastCloseDialog), findsOneWidget);
@@ -243,18 +250,26 @@ void main() {
   testWidgets(
     'external reopen keeps the browser alive and existing dialogs accessible',
     (tester) async {
+      final dialogs = <MethodCall>[];
+      final view = dispatcher.addDialogView(tester);
+      mockDialogWindow(tester, dialogs, view: view);
       await window.preferences.setEnabled(CastOption.autoOpenRemote, false);
       await window.open(tester);
+      final beforeDialog = window.native.length;
       await tester.tap(find.byTooltip('播放记录'));
       await tester.pumpAndSettle();
-      expect(find.byType(VideoPlaybackRecordsDialog), findsOneWidget);
+      final records = find.byType(VideoPlaybackRecordsDialog);
+      expect(View.of(tester.element(records)).viewId, view.viewId);
       window.command('close');
       await tester.pumpAndSettle();
-      expect(find.byType(CastCloseDialog), findsOneWidget);
+      final prompt = find.byType(CastCloseDialog);
+      expect(View.of(tester.element(prompt)).viewId, view.viewId);
+      expect(dialogs.where((call) => call.method == 'create'), hasLength(1));
+      expectPageNotParked(window.native.skip(beforeDialog));
       await tester.tap(find.text('取消').last);
       await tester.pumpAndSettle();
-      expect(find.byType(CastCloseDialog), findsNothing);
-      expect(find.byType(VideoPlaybackRecordsDialog), findsOneWidget);
+      expect(prompt, findsNothing);
+      expect(records, findsOneWidget);
       await window.preferences.setCloseBehavior(CastCloseBehavior.background);
       window.command('close');
       await tester.pumpAndSettle();
@@ -262,6 +277,11 @@ void main() {
       window.command('shown');
       await tester.pumpAndSettle();
       expect(window.remote, findsNothing);
+      expect(records, findsOneWidget);
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+      expect(records, findsNothing);
+      expect(dialogs.last.method, 'close');
       await window.stop();
       await window.until(() => window.lastState['active'] == false);
       await window.until(() => !window.file('cast-resume.json').existsSync());

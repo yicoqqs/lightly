@@ -86,14 +86,19 @@ new Promise(resolve => {
 })
 )JS";
 const std::string kSaveLoginScript = std::string(R"JS((() => {
-  if (window !== window.top) return;
+  if (window !== window.top || window.clearDownloadLoginReady) return;
 )JS") + kFindLoginUsername + R"JS(
+  // This isolated world may start before the form is fully parsed. Until
+  // approved, remember only which field to check, never any input values.
+  let approved = false;
+  let ready = false;
+  let pending = {};
   const usable = field => field && field.isConnected && !field.disabled &&
     !field.readOnly && field.getClientRects().length > 0 &&
     getComputedStyle(field).visibility === 'visible';
   const report = (form, root = document) => {
     try {
-      if (typeof window.clearDownloadSaveLogin !== 'function') return;
+      if (!approved || typeof window.clearDownloadSaveLogin !== 'function') return;
       const inputs = form ? form.elements : root.querySelectorAll('input');
       const passwords = Array.from(inputs).filter(field =>
         field instanceof HTMLInputElement && field.type === 'password' &&
@@ -114,7 +119,9 @@ const std::string kSaveLoginScript = std::string(R"JS((() => {
     } catch (_) {}
   };
   let suggestionField;
+  let pointer;
   const dismissSuggestions = () => {
+    pending = undefined;
     if (!suggestionField) return;
     suggestionField = undefined;
     window.clearDownloadSaveLogin(JSON.stringify({
@@ -124,9 +131,13 @@ const std::string kSaveLoginScript = std::string(R"JS((() => {
   let lastQuery;
   const choose = (field, explicit = false) => {
     if (typeof window.clearDownloadSaveLogin !== 'function' ||
-        !(field instanceof HTMLInputElement) || !usable(field) ||
+        !(field instanceof HTMLInputElement) ||
         !['text', 'email', 'tel', 'number', 'password'].includes(field.type)) return false;
-    if (field.type === 'password' && !explicit) return false;
+    if (!ready) {
+      pending = {field, explicit};
+      return true;
+    }
+    if (document.hidden || !document.hasFocus() || !usable(field)) return false;
     const form = field.form;
     const root = field.getRootNode();
     const fields = form ? form.elements : root.querySelectorAll('input[type=password]');
@@ -143,7 +154,7 @@ const std::string kSaveLoginScript = std::string(R"JS((() => {
     }
     // A deliberate request shows all accounts for this origin, even if the
     // page already put another account in the username field.
-    const query = explicit ? '' : field.value.slice(0, 513);
+    const query = explicit || field === password ? '' : field.value.slice(0, 513);
     if (!explicit && field === suggestionField && query === lastQuery) return true;
     suggestionField = field;
     lastQuery = query;
@@ -155,23 +166,47 @@ const std::string kSaveLoginScript = std::string(R"JS((() => {
     }));
     return true;
   };
+  window.clearDownloadLoginReady = (canShow = true) => {
+    if (ready === canShow) return;
+    ready = canShow;
+    if (!ready) {
+      dismissSuggestions();
+      return;
+    }
+    approved = true;
+    const request = pending;
+    pending = undefined;
+    const field = document.activeElement;
+    if (request && (!request.field || request.field === field)) {
+      choose(field, request.explicit);
+    }
+  };
   document.addEventListener('submit', event => {
     if (event.isTrusted && event.target instanceof HTMLFormElement) {
       dismissSuggestions();
       report(event.target);
     }
   }, true);
+  // A mouse click can send focusin first. Request the full list once for
+  // that pair, but allow clicking an already focused field to reopen it.
+  document.addEventListener('pointerdown', event => {
+    if (event.isTrusted) pointer = event.button === 0 ? {field: event.target} : undefined;
+  }, true);
+  document.addEventListener('pointercancel', () => { pointer = undefined; }, true);
   document.addEventListener('focusin', event => {
-    if (event.isTrusted) choose(event.target);
+    if (!event.isTrusted) return;
+    if (pointer?.field === event.target) pointer.offered = choose(event.target, true);
+    else choose(event.target);
   }, true);
   document.addEventListener('focusout', dismissSuggestions, true);
   document.addEventListener('input', event => {
-    if (event.isTrusted && !event.isComposing && event.target === document.activeElement) {
-      if (!choose(event.target)) dismissSuggestions();
-    }
+    if (!event.isTrusted || event.target !== document.activeElement) return;
+    if (event.target.type === 'password' || event.isComposing || !choose(event.target))
+      dismissSuggestions();
   }, true);
   document.addEventListener('compositionend', event => {
-    if (event.isTrusted && event.target === document.activeElement) choose(event.target);
+    if (event.isTrusted && event.target === document.activeElement &&
+        event.target.type !== 'password') choose(event.target);
   }, true);
   document.addEventListener('scroll', dismissSuggestions, true);
   window.addEventListener('blur', dismissSuggestions);
@@ -179,7 +214,9 @@ const std::string kSaveLoginScript = std::string(R"JS((() => {
   document.addEventListener('click', event => {
     if (!event.isTrusted || event.button !== 0) return;
     const target = event.target;
-    if (choose(target, true)) return;
+    const offered = pointer?.field === target && pointer.offered;
+    pointer = undefined;
+    if (offered || choose(target, true)) return;
     dismissSuggestions();
     if (!(target instanceof Element) ||
         target.closest('textarea, select, [contenteditable]') ||
@@ -203,7 +240,7 @@ const std::string kSaveLoginScript = std::string(R"JS((() => {
       return;
     }
     const field = event.target;
-    if (event.key !== 'Enter' || !(field instanceof HTMLInputElement)) return;
+    if (!approved || event.key !== 'Enter' || !(field instanceof HTMLInputElement)) return;
     const form = field.form;
     const root = field.getRootNode();
     if (field.type === 'password' || (form && Array.from(form.elements).some(input =>
@@ -706,36 +743,41 @@ class BrowserApp final : public CefApp,
   IMPLEMENT_REFCOUNTING(BrowserApp);
 };
 
-class LoginSuggestionsTask final : public CefTask {
- public:
-  LoginSuggestionsTask(CefRefPtr<CefBrowser> browser, std::string origin,
-                       int x, int y, std::wstring query = {})
-      : browser_(std::move(browser)), origin_(std::move(origin)), x_(x), y_(y),
-        query_(std::move(query)) {}
-
-  void Execute() override {
-    if (origin_.empty()) HideBrowserLoginSuggestions(browser_);
-    else ShowBrowserLoginSuggestions(browser_, origin_, x_, y_, query_);
-  }
-
- private:
-  const CefRefPtr<CefBrowser> browser_;
-  const std::string origin_;
-  const int x_;
-  const int y_;
-  const std::wstring query_;
-  IMPLEMENT_REFCOUNTING(LoginSuggestionsTask);
-};
-
 class LoginCaptureObserver final : public CefDevToolsMessageObserver {
  public:
   LoginCaptureObserver(BrowserLogin callback, std::function<void(double)> on_first_paint)
       : callback_(std::move(callback)), on_first_paint_(std::move(on_first_paint)) {}
 
-  void InstallForDocument(CefRefPtr<CefBrowserHost> host) {
-    world_message_ = 0;
-    binding_message_ = 0;
-    frame_tree_message_ = host->ExecuteDevToolsMethod(0, "Page.getFrameTree", nullptr);
+  void ResetDocument() {
+    ++suggestion_request_;
+    frame_tree_message_ = world_message_ = binding_message_ = 0;
+    script_message_ = login_context_ = 0;
+    installed_ = approved_ = ready_ = false;
+  }
+
+  void PrepareDocument(CefRefPtr<CefBrowser> browser, bool approved) {
+    if (approved) approved_ = true;
+    if (!installed_) {
+      // The frame may have changed during early setup. At load end, replace
+      // any incomplete attempt; results for the superseded IDs are ignored.
+      world_message_ = binding_message_ = script_message_ = login_context_ = 0;
+      frame_tree_message_ = browser->GetHost()->ExecuteDevToolsMethod(
+          0, "Page.getFrameTree", nullptr);
+    }
+    SetLoading(browser, browser->IsLoading());
+  }
+
+  void SetLoading(CefRefPtr<CefBrowser> browser, bool loading) {
+    const bool can_show = !loading;
+    if (!approved_ || !installed_ || ready_ == can_show) return;
+    if (loading) ++suggestion_request_;
+    auto params = CefDictionaryValue::Create();
+    params->SetInt("contextId", login_context_);
+    params->SetString("expression", loading ? "window.clearDownloadLoginReady(false)"
+                                            : "window.clearDownloadLoginReady()");
+    if (browser->GetHost()->ExecuteDevToolsMethod(0, "Runtime.evaluate", params)) {
+      ready_ = can_show;
+    }
   }
 
   void MeasurePaint(CefRefPtr<CefBrowserHost> host) {
@@ -756,17 +798,25 @@ class LoginCaptureObserver final : public CefDevToolsMessageObserver {
         auto params = CefDictionaryValue::Create();
         params->SetInt("contextId", login_context_);
         params->SetString("expression", kSaveLoginScript);
-        browser->GetHost()->ExecuteDevToolsMethod(0, "Runtime.evaluate", params);
+        script_message_ = browser->GetHost()->ExecuteDevToolsMethod(
+            0, "Runtime.evaluate", params);
       }
       return;
     }
-    if (message_id != paint_message_ && message_id != frame_tree_message_ &&
+    if (message_id != paint_message_ && message_id != script_message_ &&
+        message_id != frame_tree_message_ &&
         message_id != world_message_) return;
     if (!success || !data) return;
     const auto parsed = CefParseJSON(
         std::string(static_cast<const char*>(data), size), JSON_PARSER_RFC);
     const auto response = parsed ? parsed->GetDictionary() : nullptr;
     if (!response) return;
+    if (message_id == script_message_) {
+      script_message_ = 0;
+      installed_ = !response->HasKey("exceptionDetails");
+      SetLoading(browser, browser->IsLoading());
+      return;
+    }
     if (message_id == frame_tree_message_) {
       frame_tree_message_ = 0;
       const auto tree = response->GetDictionary("frameTree");
@@ -801,7 +851,8 @@ class LoginCaptureObserver final : public CefDevToolsMessageObserver {
 
   void OnDevToolsEvent(CefRefPtr<CefBrowser> browser, const CefString& method,
                        const void* params, size_t size) override {
-    if (!callback_ || method != "Runtime.bindingCalled" || !params ||
+    if (!approved_ || !installed_ || !callback_ ||
+        method != "Runtime.bindingCalled" || !params ||
         size > 16384) return;
     const auto parsed = CefParseJSON(
         CefString(std::string(static_cast<const char*>(params), size)),
@@ -817,16 +868,25 @@ class LoginCaptureObserver final : public CefDevToolsMessageObserver {
     const auto fields = value->GetDictionary();
     auto origin = fields->GetString("origin").ToString();
     if (origin.empty() || origin.size() > 256) return;
-    if (fields->GetBool("dismissSuggestions")) {
-      CefPostTask(TID_UI, new LoginSuggestionsTask(browser, {}, 0, 0));
-      return;
-    }
-    if (fields->GetBool("choose")) {
+    const bool dismiss = fields->GetBool("dismissSuggestions");
+    if (dismiss || fields->GetBool("choose")) {
+      if (!dismiss && !ready_) return;
       auto query = fields->GetString("query").ToWString();
       if (query.size() > 513) return;
-      CefPostTask(TID_UI, new LoginSuggestionsTask(
-          browser, std::move(origin), fields->GetInt("x"), fields->GetInt("y"),
-          std::move(query)));
+      // Focus, dismissal or navigation may change before the UI task runs.
+      CefPostTask(TID_UI, new BrowserUiTask(
+          [self = CefRefPtr<LoginCaptureObserver>(this), request = ++suggestion_request_,
+           browser, dismiss, origin = std::move(origin), query = std::move(query),
+           x = fields->GetInt("x"), y = fields->GetInt("y")] {
+            if (request != self->suggestion_request_) return;
+            if (dismiss) {
+              // Replacing a focused input can cause focusout while a fill
+              // is being checked. The hidden popup still owns its result.
+              HideBrowserLoginSuggestions(browser, /*keep_pending=*/true);
+            } else {
+              ShowBrowserLoginSuggestions(browser, origin, x, y, query);
+            }
+          }));
       return;
     }
     CefURLParts parts;
@@ -849,8 +909,13 @@ class LoginCaptureObserver final : public CefDevToolsMessageObserver {
   int frame_tree_message_ = 0;
   int world_message_ = 0;
   int binding_message_ = 0;
+  int script_message_ = 0;
   int login_context_ = 0;
   int paint_message_ = 0;
+  uint64_t suggestion_request_ = 0;
+  bool installed_ = false;
+  bool approved_ = false;
+  bool ready_ = false;
   IMPLEMENT_REFCOUNTING(LoginCaptureObserver);
 };
 
@@ -1021,6 +1086,7 @@ class BrowserClient final : public CefClient,
                    TransitionType) override {
     if (frame->IsMain()) {
       CancelCertificateRequest();
+      if (login_observer_) login_observer_->ResetDocument();
       if (on_document_changed_) on_document_changed_(browser, frame->GetURL());
       HideBrowserLoginSuggestions(browser);
       if (!failed_url_.empty() && filter_(frame->GetURL())) {
@@ -1091,19 +1157,31 @@ class BrowserClient final : public CefClient,
     if (on_fullscreen_) on_fullscreen_(browser, fullscreen);
   }
 
+  void OnDocumentAvailableInMainFrame(CefRefPtr<CefBrowser> browser) override {
+    if (!login_observer_) return;
+    const auto frame = GetLiveBrowserMainFrame(browser);
+    if (!frame) return;
+    const auto address = frame->GetURL().ToString();
+    if (address.starts_with("http://") || address.starts_with("https://")) {
+      login_observer_->PrepareDocument(browser, false);
+    }
+  }
+
   void OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                  int status) override {
     const auto url = frame->GetURL();
-    if (login_observer_ && frame->IsMain() && status >= 200 && status < 400) {
-      const auto address = url.ToString();
-      if (address.starts_with("http://") || address.starts_with("https://")) {
-        login_observer_->InstallForDocument(browser->GetHost());
+    const auto address = url.ToString();
+    const bool web_page = status >= 200 && status < 400 &&
+        (address.starts_with("http://") || address.starts_with("https://"));
+    if (login_observer_ && frame->IsMain()) {
+      if (web_page) {
+        login_observer_->PrepareDocument(browser, true);
         if (on_first_paint_) login_observer_->MeasurePaint(browser->GetHost());
+      } else {
+        login_observer_->ResetDocument();
       }
     }
-    const auto address = url.ToString();
-    if (on_download_ && status >= 200 && status < 400 &&
-        (address.starts_with("http://") || address.starts_with("https://"))) {
+    if (on_download_ && web_page) {
       frame->ExecuteJavaScript(kPlayerDownloadButton, url, 1);
     }
   }
@@ -1134,6 +1212,7 @@ class BrowserClient final : public CefClient,
   }
 
   void OnLoadingStateChange(CefRefPtr<CefBrowser> browser, bool loading, bool, bool) override {
+    if (login_observer_) login_observer_->SetLoading(browser, loading);
     if (!on_state_) return;
     PublishState(browser);
     if (loading || !failed_url_.empty()) return;

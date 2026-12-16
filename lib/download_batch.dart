@@ -6,6 +6,7 @@ class _DownloadBatch {
 
   final String label;
   final Set<DownloadTask> targets;
+  final quarkRetries = <String, QuarkShareRetry>{};
   final failures = <({String name, String reason})>[];
   int finished = 0;
 

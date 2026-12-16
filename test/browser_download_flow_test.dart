@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:ui' show FlutterView, PlatformDispatcher, Scene, SemanticsUpdate;
 
 import 'package:clear_download/bilibili_video_dialog.dart';
 import 'package:clear_download/browser_home.dart';
@@ -13,6 +12,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'dialog_test_view.dart';
 import 'widget_test.dart' show FakeDownloadEngine;
 
 const _browser = MethodChannel('clear_download/browser');
@@ -46,45 +46,6 @@ Finder _downloadBadge() => find.descendant(
   of: find.byTooltip('打开下载标签页'),
   matching: find.byType(Badge),
 );
-
-class _DialogTestBinding extends AutomatedTestWidgetsFlutterBinding {
-  @override
-  late final _DialogTestDispatcher platformDispatcher = _DialogTestDispatcher(
-    super.platformDispatcher,
-  );
-}
-
-class _DialogTestDispatcher extends TestPlatformDispatcher {
-  _DialogTestDispatcher(PlatformDispatcher platformDispatcher)
-    : super(platformDispatcher: platformDispatcher);
-
-  TestFlutterView? dialogView;
-
-  @override
-  Iterable<TestFlutterView> get views => [...super.views, ?dialogView];
-
-  @override
-  FlutterView? view({required int id}) =>
-      dialogView?.viewId == id ? dialogView : super.view(id: id);
-}
-
-class _DialogTestView extends TestFlutterView {
-  _DialogTestView(WidgetTester tester)
-    : super(
-        view: tester.view,
-        platformDispatcher: tester.platformDispatcher,
-        display: tester.view.display,
-      );
-
-  @override
-  int get viewId => 42;
-
-  @override
-  void render(Scene scene, {Size? size}) {}
-
-  @override
-  void updateSemantics(SemanticsUpdate update) => update.dispose();
-}
 
 class _BrowserEngine extends FakeDownloadEngine {
   @override
@@ -134,16 +95,7 @@ _openBrowser(
   addTearDown(downloadTaskCount.dispose);
   addTearDown(() => messenger.setMockMethodCallHandler(_browser, null));
   if (nativeDialogs != null) {
-    const channel = MethodChannel('clear_download/dialog_window');
-    messenger.setMockMethodCallHandler(channel, (call) async {
-      nativeDialogs.add(call);
-      return switch (call.method) {
-        'create' => dialogView?.viewId,
-        'layout' => dialogView != null,
-        _ => null,
-      };
-    });
-    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    mockDialogWindow(tester, nativeDialogs, view: dialogView);
   }
   messenger.setMockMethodCallHandler(_browser, (call) async {
     browserCalls?.add(call);
@@ -229,7 +181,7 @@ _openBrowser(
 }
 
 void main() {
-  final dispatcher = _DialogTestBinding().platformDispatcher;
+  final dispatcher = DialogTestBinding().platformDispatcher;
   testWidgets('Douyin confirms the selected quality on the web tab', (
     tester,
   ) async {
@@ -377,15 +329,18 @@ void main() {
 
   for (final (url, name, title) in [
     (_bilibili, '', 'B 站视频解析'),
+    (
+      'https://www.youtube.com/watch?v=aqz-KE-bpKQ',
+      youtubeDownloadAction,
+      'YouTube 视频下载',
+    ),
     _hlsVideoRequest,
     _dashVideoRequest,
   ]) {
     testWidgets('$title leaves the native page visible when hosted', (
       tester,
     ) async {
-      final view = _DialogTestView(tester);
-      dispatcher.dialogView = view;
-      addTearDown(() => dispatcher.dialogView = null);
+      final view = dispatcher.addDialogView(tester);
       final nativeDialogs = <MethodCall>[];
       final browserCalls = <MethodCall>[];
       final browser = await _openBrowser(
@@ -402,15 +357,15 @@ void main() {
       expect(View.of(tester.element(heading)).viewId, view.viewId);
       expect(find.byType(FloatingDialogFrame), findsOneWidget);
       expect(nativeDialogs.first.arguments, containsPair('tab', 0));
-      expect(nativeDialogs.map((call) => call.method), contains('layout'));
       expect(
-        browserCalls.where(
-          (call) =>
-              call.method == 'captureBookmarkBackground' ||
-              (call.method == 'select' && (call.arguments as Map)['id'] == -2),
+        nativeDialogs.first.arguments,
+        containsPair(
+          'dismissOnPageInput',
+          name.isEmpty || name == youtubeDownloadAction,
         ),
-        isEmpty,
       );
+      expect(nativeDialogs.map((call) => call.method), contains('layout'));
+      expectPageNotParked(browserCalls);
       await tester.tap(find.byTooltip('关闭'));
       await tester.pumpAndSettle();
       expect(heading, findsNothing);
@@ -442,13 +397,53 @@ void main() {
     expect(browser.engine.submittedHttpUrls, [media.toString()]);
   }, skip: !Platform.isWindows);
 
+  testWidgets('A late attachment waits for the open web dialog', (
+    tester,
+  ) async {
+    final view = dispatcher.addDialogView(tester);
+    final dialogs = <MethodCall>[];
+    final calls = <MethodCall>[];
+    final browser = await _openBrowser(
+      tester,
+      nativeDialogs: dialogs,
+      browserCalls: calls,
+      dialogView: view,
+    );
+    calls.clear();
+    await tester.tap(find.byTooltip('播放记录'));
+    await tester.pumpAndSettle();
+    expect(find.text('播放记录'), findsOneWidget);
+    await browser.request('https://example.test/get?id=1', 'attachment.bin');
+    expect(find.text('添加下载链接'), findsNothing);
+    expect(dialogs.where((c) => c.method == 'create'), hasLength(1));
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    expect(find.text('attachment.bin'), findsOneWidget);
+    expect(dialogs.where((c) => c.method == 'create'), hasLength(2));
+    expectPageNotParked(calls);
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+  }, skip: !Platform.isWindows);
+
   testWidgets('Direct web download updates the badge and keeps the web tab', (
     tester,
   ) async {
-    final browser = await _openBrowser(tester);
+    final view = dispatcher.addDialogView(tester);
+    final nativeDialogs = <MethodCall>[];
+    final browserCalls = <MethodCall>[];
+    final browser = await _openBrowser(
+      tester,
+      nativeDialogs: nativeDialogs,
+      browserCalls: browserCalls,
+      dialogView: view,
+    );
+    browserCalls.clear();
     const url = 'https://example.test/clip.mp4';
     await browser.request(url, 'clip.mp4');
-    expect(find.text('添加下载链接'), findsOneWidget);
+    final title = find.text('添加下载链接');
+    expect(View.of(tester.element(title)).viewId, view.viewId);
+    expect(nativeDialogs.first.arguments, containsPair('tab', 0));
+    expectPageNotParked(browserCalls);
     expect(find.text(url), findsOneWidget);
     await tester.tap(find.byTooltip('关闭'));
     await tester.pumpAndSettle();
@@ -466,6 +461,8 @@ void main() {
       findsOneWidget,
     );
     expect(browser.engine.submittedHttpUrls, [url]);
+    expectPageNotParked(browserCalls);
+    expect(nativeDialogs.where((call) => call.method == 'close'), hasLength(2));
 
     browser.engine.currentStatus = 'complete';
     await tester.pump(const Duration(seconds: 1));
@@ -478,7 +475,7 @@ void main() {
     expect(find.byType(DownloadHome), findsOneWidget);
   }, skip: !Platform.isWindows);
 
-  testWidgets('A download link keeps its dialog and directory on its own tab', (
+  testWidgets('Fallback keeps the link and directory on their own tab', (
     tester,
   ) async {
     final nativeDialogs = <MethodCall>[];
@@ -489,7 +486,8 @@ void main() {
     expect(find.text('添加下载链接'), findsOneWidget);
     expect(find.byKey(const ValueKey(1)), findsNothing);
     expect(browser.address.text, _page);
-    expect(nativeDialogs, isEmpty);
+    expect(nativeDialogs.single.method, 'create');
+    expect(nativeDialogs.single.arguments, containsPair('tab', 0));
 
     final directoryField = find.byWidgetPredicate(
       (widget) =>
@@ -557,6 +555,40 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey(2)), findsOneWidget);
     expect(browser.address.text, pageUrl);
+  }, skip: !Platform.isWindows);
+
+  testWidgets('download history floats within the Downloads tab', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 760));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final nativeDialogs = <MethodCall>[];
+    await _openBrowser(tester, nativeDialogs: nativeDialogs);
+    final downloads = find.byTooltip('打开下载标签页');
+    await tester.tap(downloads);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('下载记录'));
+    await tester.pumpAndSettle();
+
+    final dialog = find.byType(Dialog);
+    final title = find.descendant(of: dialog, matching: find.text('下载记录'));
+    final search = find.descendant(of: dialog, matching: find.byType(TextField));
+    await tester.enterText(search, 'archive');
+    final original = tester.getTopLeft(title);
+    await tester.drag(title, const Offset(60, 30));
+    await tester.pumpAndSettle();
+    final moved = tester.getTopLeft(title);
+    expect(moved.dx, greaterThan(original.dx));
+    expect(nativeDialogs, isEmpty);
+
+    await tester.tap(find.text('视频播放页'));
+    await tester.pumpAndSettle();
+    expect(title.hitTestable(), findsNothing);
+    await tester.tap(downloads);
+    await tester.pumpAndSettle();
+    expect(find.text('archive').hitTestable(), findsOneWidget);
+    expect(tester.getTopLeft(title), moved);
+    await tester.tap(find.byTooltip('关闭').hitTestable());
+    await tester.pumpAndSettle();
+    expect(dialog, findsNothing);
   }, skip: !Platform.isWindows);
 
   testWidgets('New download floats and stays inside the Downloads tab', (

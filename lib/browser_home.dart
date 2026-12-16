@@ -18,6 +18,7 @@ import 'bookmark_html.dart';
 import 'bookmark_store.dart';
 import 'bilibili_video.dart';
 import 'bilibili_video_dialog.dart';
+import 'browser_about_dialog.dart';
 import 'browser_chrome.dart';
 import 'browser_history.dart';
 import 'browser_list_search.dart';
@@ -257,6 +258,11 @@ class _BookmarkMenuPanelProbeState extends State<_BookmarkMenuPanelProbe> {
 
 enum _VideoControls { speed, subtitles, audio, cast, info, playlist }
 
+class _PageDialogHost {
+  final ready = Completer<NavigatorState?>();
+  final closed = Completer<void>();
+}
+
 class BrowserDownloadFlow {
   const BrowserDownloadFlow({
     required this.showDialog,
@@ -266,7 +272,6 @@ class BrowserDownloadFlow {
   final Future<T?> Function<T>(
     WidgetBuilder builder, {
     required bool barrierDismissible,
-    required bool keepPageLive,
   }) showDialog;
   final Future<bool> Function() openDownloads;
 }
@@ -1008,7 +1013,6 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     if (!mounted) return;
     await _showTabDialog<void>(
       tabId: ownerTab,
-      keepWebPageVisible: !fromManager,
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, refreshTree) {
           void submit() {
@@ -2387,7 +2391,6 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   }) async {
     final confirmed = await _showTabDialog<bool>(
       tabId: tabId,
-      keepWebPageVisible: true,
       builder: (dialogContext) => WindowAlertDialog(
         title: Text('删除所选的 ${rows.length} 个项目？'),
         content: const Text('所选文件夹及其子文件夹中的书签也会删除。'),
@@ -2584,7 +2587,6 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     var title = url.isEmpty ? '' : tab?.title ?? '';
     final saved = await _showTabDialog<bool>(
       tabId: tabId,
-      keepWebPageVisible: true,
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, refresh) {
           final uri = Uri.tryParse(url.trim());
@@ -2685,7 +2687,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     String? error;
     return _showTabDialog<String>(
       tabId: tabId,
-      keepWebPageVisible: !_nativePageDialogs.containsKey(tabId),
+      allowNested: true,
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, refresh) {
           void submit() {
@@ -2760,7 +2762,6 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     var deleteBookmarks = false;
     final confirmed = await _showTabDialog<bool>(
       tabId: tabId,
-      keepWebPageVisible: true,
       builder: (dialogContext) => StatefulBuilder(
         builder: (_, refresh) => WindowAlertDialog(
           title: Text('删除「$folder」？'),
@@ -5764,8 +5765,6 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         if (douyinLink != null || bilibiliLink != null) {
           selection = await _showTabDialog<VideoSelection>(
             tabId: id,
-            keepWebPageVisible: true,
-            keepPageLive: true,
             builder: (_) => douyinLink != null
                 ? DouyinVideoDialog(link: douyinLink, forCasting: true)
                 : BilibiliVideoDialog(
@@ -5783,8 +5782,6 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         } else if (youtubeLink != null) {
           final castSelection = await _showTabDialog<YoutubeCastSelection>(
             tabId: id,
-            keepWebPageVisible: true,
-            keepPageLive: true,
             builder: (_) => YoutubeCastDialog(
               loadQualities: (control) => loadYoutubeCastQualities(youtubeLink, control),
             ),
@@ -5973,15 +5970,19 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         showDialog: <T>(
           WidgetBuilder builder, {
           required bool barrierDismissible,
-          required bool keepPageLive,
-        }) =>
-            _showTabDialog<T>(
-              tabId: downloadsOpened ? _downloads : id,
-              keepWebPageVisible: !downloadsOpened,
-              keepPageLive: keepPageLive && !downloadsOpened,
-              barrierDismissible: barrierDismissible,
-              builder: builder,
-            ),
+        }) async {
+          // A delayed attachment can arrive while a bookmark or another
+          // prompt is open. Keep it queued instead of treating it as canceled.
+          while (!downloadsOpened && mounted && _pageDialogHosts.containsKey(id)) {
+            await _pageDialogHosts[id]!.closed.future;
+          }
+          if (!mounted) return null;
+          return _showTabDialog<T>(
+            tabId: downloadsOpened ? _downloads : id,
+            barrierDismissible: barrierDismissible,
+            builder: builder,
+          );
+        },
         openDownloads: () async {
           if (!mounted) return false;
           if (!downloadsOpened) {
@@ -6411,9 +6412,11 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
   int get _lastBrowserTab => _navigation.lastWebTab;
   final _tabNavigators = <int, GlobalKey<NavigatorState>>{};
-  final _nativePageDialogs = <int, int>{};
+  final _parkedPageTabs = <int>{};
   final _pageDialogBackgrounds = <int, MemoryImage>{};
-  final _openingPageDialogs = <int>{};
+  // Reserve the tab before asking Windows to create a view. A child dialog
+  // (e.g. New folder) must use the same Navigator as its parent.
+  final _pageDialogHosts = <int, _PageDialogHost>{};
 
   Widget _buildVideoSurface(DesktopVideoTab video, Widget dock) {
     final fullscreen = _playerVisible && (_videoFullscreenFlags & 1) != 0;
@@ -6762,7 +6765,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   }
 
   Future<void> _selectNativeTab(int id) {
-    if (_nativePageDialogs.containsKey(id)) {
+    if (_parkedPageTabs.contains(id)) {
       return _send('select', -2, null, 'tab_dialog');
     }
     return _send('select', id);
@@ -6821,6 +6824,8 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     try {
       return await _showTabDialog<List<String>>(
         tabId: id,
+        allowNested: true,
+        snapshotOnFallback: false,
         builder: (context) {
           void submit() => Navigator.pop(context, [username, password]);
           final theme = Theme.of(context);
@@ -6902,35 +6907,54 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   Future<T?> _showTabDialog<T>({
     required int tabId,
     bool hideNativePage = true,
-    bool keepWebPageVisible = false,
-    bool keepPageLive = false,
+    Future<void> Function()? onFallback,
+    bool snapshotOnFallback = true,
+    bool allowNested = false,
     bool barrierDismissible = true,
     required WidgetBuilder builder,
   }) async {
     final id = tabId;
     final navigator = _tabNavigators[id]?.currentState;
     if (navigator == null || !navigator.mounted) return null;
-    final liveTab = keepPageLive && id >= 0 ? id : null;
-    if (liveTab != null) {
-      final native = await openWindowsDialog<T>(
-        context: navigator.context,
-        builder: builder,
+    if (_pageDialogHosts[id] case final existing?) {
+      if (!allowNested) return null;
+      final host = await existing.ready.future;
+      if (host == null || !host.mounted || _pageDialogHosts[id] != existing) {
+        return null;
+      }
+      return host.push<T>(DialogRoute<T>(
+        context: host.context,
         barrierDismissible: barrierDismissible,
-        tabId: liveTab,
-      );
-      if (native != null) return native.result;
-      if (!mounted || !navigator.mounted) return null;
+        builder: (_) => FloatingDialogPresentation(child: Builder(builder: builder)),
+      ));
     }
+    final host = id >= 0 ? _PageDialogHost() : null;
+    if (host != null) _pageDialogHosts[id] = host;
     final hidePage = id >= 0 && hideNativePage;
-    final capturePage = hidePage && keepWebPageVisible &&
+    final capturePage = hidePage && snapshotOnFallback &&
         (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
-    if (capturePage &&
-        (_nativePageDialogs.containsKey(id) || !_openingPageDialogs.add(id))) {
-      return null;
-    }
     var showingBackground = false;
     var hidingPage = false;
     try {
+      // CEF is a child HWND. Put the dialog in its own tab-owned view so the
+      // page keeps painting. Internal Flutter tabs never need a native view.
+      if (host != null && Platform.isWindows) {
+        final native = await openWindowsDialog<T>(
+          context: navigator.context,
+          builder: builder,
+          barrierDismissible: barrierDismissible,
+          tabId: id,
+        );
+        if (native != null) {
+          host.ready.complete(native.navigator.currentState);
+          return await native.result;
+        }
+        if (!mounted || !navigator.mounted) return null;
+      }
+      if (onFallback != null) {
+        await onFallback();
+        if (!mounted || !navigator.mounted) return null;
+      }
       if (capturePage && _isSelectedTab(id)) {
         final firstImage = await _capturePageDialogBackground(id, navigator);
         // Submitting a login can replace the page during the first capture.
@@ -6963,7 +6987,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             : const Color(0x38251C22),
       );
       if (hidePage) {
-        _nativePageDialogs.update(id, (count) => count + 1, ifAbsent: () => 1);
+        _parkedPageTabs.add(id);
         hidingPage = true;
         if (_detachedTabs.containsKey(id) && _isSelectedTab(id)) {
           unawaited(_sendTabDrag('setDetachedPageVisible', {'id': id, 'visible': false}));
@@ -6971,23 +6995,24 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
           unawaited(_selectNativeTab(id));
         }
       }
-      final result = await navigator.push(route);
+      final pending = navigator.push(route);
+      host?.ready.complete(navigator);
+      final result = await pending;
       if (hidingPage) await route.completed;
       return result;
     } finally {
-      if (capturePage) _openingPageDialogs.remove(id);
+      if (host != null) {
+        _pageDialogHosts.remove(id);
+        if (!host.ready.isCompleted) host.ready.complete(null);
+        host.closed.complete();
+      }
       if (hidingPage) {
-        final remaining = _nativePageDialogs[id]! - 1;
-        if (remaining == 0) {
-          _nativePageDialogs.remove(id);
-          _clearPageDialogBackground(id);
-          if (_detachedTabs[id] case final window? when mounted) {
-            _syncDetachedSelection(window);
-          } else if (mounted && _active == id) {
-            unawaited(_selectNativeTab(id));
-          }
-        } else {
-          _nativePageDialogs[id] = remaining;
+        _parkedPageTabs.remove(id);
+        _clearPageDialogBackground(id);
+        if (_detachedTabs[id] case final window? when mounted) {
+          _syncDetachedSelection(window);
+        } else if (mounted && _active == id) {
+          unawaited(_selectNativeTab(id));
         }
       } else if (showingBackground) {
         _clearPageDialogBackground(id);
@@ -6995,18 +7020,23 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     }
   }
 
-  Widget _tabContent(int id, Widget child) => ExcludeFocus(
-    key: ValueKey('tab-content-$id'),
-    excluding: !_isSelectedTab(id),
-    child: RepaintBoundary(
-      key: _tabThumbnailKeys.putIfAbsent(id, GlobalKey.new),
-      child: Navigator(
-        key: _tabNavigators.putIfAbsent(id, () => GlobalKey<NavigatorState>()),
-        pages: [MaterialPage<void>(key: ValueKey(id), child: child)],
-        onDidRemovePage: (_) {},
+  Widget _tabContent(int id, Widget child) {
+    final navigator = Navigator(
+      key: _tabNavigators.putIfAbsent(id, () => GlobalKey<NavigatorState>()),
+      pages: [MaterialPage<void>(key: ValueKey(id), child: child)],
+      onDidRemovePage: (_) {},
+    );
+    return ExcludeFocus(
+      key: ValueKey('tab-content-$id'),
+      excluding: !_isSelectedTab(id),
+      child: RepaintBoundary(
+        key: _tabThumbnailKeys.putIfAbsent(id, GlobalKey.new),
+        child: id >= 0 && Platform.isWindows
+            ? WebTabDialogScope(tabId: id, show: _showTabDialog, child: navigator)
+            : navigator,
       ),
-    ),
-  );
+    );
+  }
 
   void _select(int id, {bool showPage = true}) {
     if (_detachedTabs[id] case final window?) {
@@ -7125,7 +7155,6 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     }
     final selection = await _showTabDialog<VideoPlaybackSelection>(
       tabId: tabId,
-      keepWebPageVisible: true,
       builder: (_) => VideoPlaybackRecordsDialog(history: _videoPlaybackRecords),
     );
     if (selection != null && mounted) await _playSelectedRecording(tabId, selection);
@@ -7221,7 +7250,6 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     final previous = CastManager.instance.session;
     final session = await _showTabDialog<CastSession>(
       tabId: tabId,
-      keepWebPageVisible: true,
       barrierDismissible: false,
       builder: (_) => picker,
     );
@@ -7776,7 +7804,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         : 88;
     unawaited(
       _sendTabDrag('selectDetachedTab', {
-        'id': _nativePageDialogs.containsKey(id) ? -2 : id,
+        'id': _parkedPageTabs.contains(id) ? -2 : id,
         'viewId': window.viewId,
         'top': toolbarBottom + (_mobilePreviews.containsKey(id) ? 36 : 0),
         'right': window.pageInset,
@@ -8605,7 +8633,6 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       }
       final save = await _showTabDialog<bool>(
         tabId: id,
-        keepWebPageVisible: true,
         builder: (context) => WindowAlertDialog(
           title: const Text('保存此站点的密码？'),
           content: Column(
@@ -8802,7 +8829,11 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       if (!mounted || !_isSelectedTab(tab.id) || siteDataOrigin(tab.url) != origin) return;
       openAdvanced = await _showTabDialog<bool>(
         tabId: tab.id,
-        hideNativePage: _detachedTabs.containsKey(tab.id),
+        hideNativePage: !Platform.isWindows && _detachedTabs.containsKey(tab.id),
+        snapshotOnFallback: false,
+        onFallback: Platform.isWindows
+            ? () => _send('parkCurrentSitePanel', tab.id)
+            : null,
         builder: (dialogContext) => BrowserSiteDataDialog(
           channel: _channel,
           tabId: tab.id,
@@ -9248,7 +9279,6 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     final content = comparison;
     await _showTabDialog<void>(
       tabId: tab.id,
-      keepWebPageVisible: true,
       builder: (_) => PageTranslationComparisonDialog(comparison: content),
     );
   }
@@ -9432,7 +9462,6 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     final options = original == null && !local
         ? await _showTabDialog<PageTranslationOptions>(
             tabId: tab.id,
-            keepWebPageVisible: true,
             builder: (_) => PageTranslationDialog(previous: previous),
           )
         : null;
@@ -9861,6 +9890,14 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                   command: BrowserCommand.settings,
                   desktopStyle: itemStyle,
                   onPressed: () => _openSettings(window: window),
+                ),
+                BrowserMenuItem(
+                  command: BrowserCommand.about,
+                  desktopStyle: itemStyle,
+                  onPressed: () => unawaited(_showTabDialog<void>(
+                    tabId: active,
+                    builder: (_) => const BrowserAboutDialog(),
+                  )),
                 ),
                 if (tab?.url.isNotEmpty == true)
                   SubmenuButton(
@@ -10923,7 +10960,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         builder: (context) {
           var query = '';
           return StatefulBuilder(
-            builder: (context, refresh) => AlertDialog(
+            builder: (context, refresh) => WindowAlertDialog(
               title: TextField(
                 autofocus: true,
                 decoration: const InputDecoration(hintText: '搜索标签页'),

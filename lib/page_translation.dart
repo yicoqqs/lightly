@@ -470,7 +470,7 @@ class _PageTranslationDialogState extends State<PageTranslationDialog> {
   }
 
   @override
-  Widget build(BuildContext context) => AlertDialog(
+  Widget build(BuildContext context) => WindowAlertDialog(
     title: const Text('翻译此页'),
     scrollable: true,
     content: SizedBox(

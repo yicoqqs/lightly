@@ -318,8 +318,14 @@ fn save(task: &Task, state_dir: &Path) -> Result<(), String> {
     fs::rename(temp, file).map_err(|e| e.to_string())
 }
 
+fn failed_quark_share(task: &Task) -> Option<&quark::File> {
+    let file = task.quark_file.as_ref()?;
+    (task.status == "error" && !file.personal && quark::share_id(&task.source).is_some())
+        .then_some(file)
+}
+
 fn summary(task: &Task) -> Value {
-    json!({
+    let mut result = json!({
         "gid": task.gid, "status": task.status, "dir": task.dir,
         "submissionId": task.gid.strip_prefix("http-r-"),
         "totalLength": task.total.to_string(),
@@ -335,7 +341,15 @@ fn summary(task: &Task) -> Value {
         "expectedSha256": task.expected_sha256,
         "integrityStatus": task.integrity_status,
         "files": [{"path": task.output_path, "uris": [{"uri": task.source}]}]
-    })
+    });
+    if let Some(file) = failed_quark_share(task) {
+        // The picker only needs the original identity, never the stored authorization.
+        let size = if file.size > 0 { file.size } else { task.total };
+        result["quarkShareFile"] = json!({
+            "id": file.id, "name": file.name, "size": size, "parentId": file.parent_id,
+        });
+    }
+    result
 }
 
 fn status(task: &Task) -> Value {
@@ -930,6 +944,43 @@ fn check_partial_ranges(segments: &mut [Segment], file_len: u64) -> u64 {
     segments.iter().map(|segment| segment.done).sum()
 }
 
+// Renewing a share must never fall through to the generic "start over"
+// behavior for an unusable checkpoint. Segments may be out of order.
+fn validate_quark_partial(task: &Task) -> Result<(), String> {
+    if task.completed == 0 && task.segments.iter().all(|s| s.done == 0) {
+        return Ok(());
+    }
+    if !task.range_supported || task.total == 0 {
+        return Err("此夸克任务不支持安全续传，已保留原下载进度".into());
+    }
+    let part = Path::new(&task.dir).join(format!("{}.clear-part", task.gid));
+    if Path::new(&task.part_path) != part {
+        return Err("任务分片路径与下载目录不匹配".into());
+    }
+    let metadata = fs::symlink_metadata(part).map_err(|_| "无法读取原下载分片，已保留任务")?;
+    let invalid = "原下载分片不完整或与进度不符，已保留任务";
+    if !metadata.is_file() || metadata.len() > task.total {
+        return Err(invalid.into());
+    }
+    let mut segments = task.segments.iter().collect::<Vec<_>>();
+    segments.sort_unstable_by_key(|s| s.start);
+    let (mut offset, mut completed) = (0, 0);
+    for s in segments {
+        if s.start != offset || s.start > s.end || s.end >= task.total
+            || s.done > s.end - s.start + 1
+            || (s.done > 0 && s.start + s.done > metadata.len())
+        {
+            return Err(invalid.into());
+        }
+        offset = s.end + 1;
+        completed += s.done;
+    }
+    if offset != task.total || completed != task.completed {
+        return Err(invalid.into());
+    }
+    Ok(())
+}
+
 // A persisted segment's completed prefix stays on disk. Adjacent missing
 // ranges become a single gap that the scheduler can subdivide again.
 fn rebuild_range_gaps(segments: &mut Vec<Segment>) {
@@ -1195,12 +1246,19 @@ fn run_inner(
         t.segments = prepared.segments;
         t.preview_request = None;
         if t.range_supported {
-            let len = match fs::metadata(&t.part_path) {
-                Ok(meta) => meta.len(),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
-                Err(err) => return Err(err.to_string()),
-            };
-            t.completed = check_partial_ranges(&mut t.segments, len);
+            if t.completed > 0 && t.quark_file.as_ref().is_some_and(|file| !file.personal)
+                && t.validator.is_some()
+            {
+                // A partial may have moved or been truncated while waiting in the queue.
+                validate_quark_partial(&t)?;
+            } else {
+                let len = match fs::metadata(&t.part_path) {
+                    Ok(meta) => meta.len(),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+                    Err(err) => return Err(err.to_string()),
+                };
+                t.completed = check_partial_ranges(&mut t.segments, len);
+            }
             rebuild_range_gaps(&mut t.segments);
         }
         // Without ranges, resuming requires a clean restart.
@@ -1614,6 +1672,73 @@ impl DownloadQueue {
             }
         }
     }
+}
+
+fn requeue_http(task: &mut Task, queue: &mut DownloadQueue) {
+    task.status = "waiting".to_string();
+    task.queue_order = queue.next_order();
+    task.error.clear();
+    task.generation += 1;
+    task.active_connections = 0;
+    archive_interrupted(task);
+}
+
+fn resume_quark_share(
+    params: &[Value],
+    tasks: &HashMap<String, Shared>,
+    state_dir: &Path,
+    queue: &mut DownloadQueue,
+) -> Result<Value, String> {
+    let [Value::String(gid), Value::String(source), file] = params else {
+        return Err("缺少原任务或夸克分享文件信息".into());
+    };
+    let share = quark::share_id(source).ok_or("无效的夸克分享链接")?;
+    if source != &format!("https://pan.quark.cn/s/{share}") {
+        return Err("请使用原始夸克分享链接".into());
+    }
+    let fresh: quark::File = serde_json::from_value(file.clone())
+        .map_err(|_| "无效的夸克文件信息")?;
+    if fresh.personal || fresh.id.trim().is_empty() || fresh.name.trim().is_empty()
+        || fresh.token.trim().is_empty() || fresh.session.trim().is_empty()
+        || fresh.parent_id.trim().is_empty()
+    {
+        return Err("夸克分享文件信息不完整".into());
+    }
+    let shared = tasks.get(gid).ok_or("任务不存在")?;
+    // Allow any outstanding writer from the failed generation to finish first.
+    let lock = shared.lock().map_err(|e| e.to_string())?.io_lock.clone();
+    let _guard = lock.write().map_err(|e| e.to_string())?;
+    let mut task = shared.lock().map_err(|e| e.to_string())?;
+    let original = failed_quark_share(&task).ok_or("仅可更新下载失败的夸克分享任务")?;
+    let known_size = if original.size > 0 { original.size } else { task.total };
+    if task.gid != *gid || !gid.starts_with("http-")
+        || !gid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || task.source != *source || original.id != fresh.id || original.name != fresh.name
+        || fresh.size == 0 || known_size != fresh.size
+        || (task.total > 0 && task.total != fresh.size)
+    {
+        return Err("所选文件与原夸克分享文件不一致，已保留原下载进度".into());
+    }
+    if task.completed > 0 && task.validator.as_deref().is_none_or(|v| v.trim().is_empty()) {
+        return Err("缺少原文件版本标识，无法安全续传，已保留原下载进度".into());
+    }
+    validate_quark_partial(&task)?;
+
+    // Publish the new authorization and queue position only after the checkpoint
+    // is durable. A failed save must leave the original task retryable.
+    let mut next = task.clone();
+    let updated = next.quark_file.as_mut().ok_or("缺少原夸克文件信息")?;
+    updated.session = fresh.session;
+    updated.token = fresh.token;
+    updated.parent_id = fresh.parent_id;
+    let previous_order = queue.last_order;
+    requeue_http(&mut next, queue);
+    if let Err(error) = save(&next, state_dir) {
+        queue.last_order = previous_order;
+        return Err(error);
+    }
+    *task = next;
+    Ok(json!(gid))
 }
 
 fn rpc(
@@ -2132,6 +2257,7 @@ fn rpc(
             remove_http_task(tasks, state_dir, gid, method == "removeHttpFiles")?;
             Ok(json!(gid))
         }
+        "resumeQuarkShare" => resume_quark_share(params, tasks, state_dir, queue),
         "pause" | "unpause" => {
             let gid = params
                 .first()
@@ -2148,12 +2274,7 @@ fn rpc(
                     archive_interrupted(&mut t);
                 }
             } else if t.status == "paused" || t.status == "error" {
-                t.status = "waiting".to_string();
-                t.queue_order = queue.next_order();
-                t.error.clear();
-                t.generation += 1;
-                t.active_connections = 0;
-                archive_interrupted(&mut t);
+                requeue_http(&mut t, queue);
             }
             save(&t, state_dir)?;
             Ok(json!(gid))
@@ -2431,6 +2552,114 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
+
+    fn expired_share(dir: &Path) -> Task {
+        serde_json::from_value(json!({
+            "gid":"http-test", "source":"https://pan.quark.cn/s/example", "dir":dir,
+            "connections":32, "status":"error", "filename":"movie.mkv",
+            "output_path":dir.join("movie.mkv"), "part_path":dir.join("http-test.clear-part"),
+            "total":100, "completed":20, "speed":0, "generation":4,
+            "range_supported":true, "validator":"\"v1\"", "error":"分享的stoken过期",
+            "segments":[{"start":50,"end":99,"done":8},{"start":0,"end":49,"done":12}],
+            "quark_file":{"id":"file-1", "name":"movie.mkv", "size":100,
+                          "token":"old-file-token", "session":"old-share-token"}
+        })).unwrap()
+    }
+
+    fn share_renewal() -> [Value; 3] {
+        [json!("http-test"), json!("https://pan.quark.cn/s/example"), json!({
+            "id":"file-1", "name":"movie.mkv", "size":100, "parentId":"folder-1",
+            "token":"new-file-token", "session":"new-share-token"
+        })]
+    }
+
+    #[test]
+    fn failed_share_summary_only_reports_identity_for_shared_files() {
+        let mut task = expired_share(Path::new("unused"));
+        task.quark_file.as_mut().unwrap().size = 0;
+        let report = summary(&task);
+        assert_eq!(report["quarkShareFile"], json!({
+            "id":"file-1", "name":"movie.mkv", "size":100, "parentId":""
+        }));
+        assert!(!report.to_string().contains("old-file-token"));
+        assert!(!report.to_string().contains("old-share-token"));
+        task.status = "paused".into();
+        assert!(summary(&task).get("quarkShareFile").is_none());
+        task.status = "error".into();
+        task.quark_file.as_mut().unwrap().personal = true;
+        assert!(summary(&task).get("quarkShareFile").is_none());
+    }
+
+    #[test]
+    fn renewing_a_failed_share_requires_the_same_file_and_intact_checkpoint() {
+        let dir = std::env::temp_dir().join(format!(
+            "lightly-quark-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let original = expired_share(&dir);
+        let part = Path::new(&original.part_path);
+        let checkpoint = dir.join("http-test.json");
+        save(&original, &dir).unwrap();
+        let saved = fs::read(&checkpoint).unwrap();
+        let shared = Arc::new(Mutex::new(original.clone()));
+        let tasks = HashMap::from([(original.gid.clone(), shared.clone())]);
+        let mut queue = DownloadQueue { limit: 1, last_order: 9, http_worker_limit: 2 };
+        let params = share_renewal();
+        for len in [0, 57, 101] {
+            if len > 0 {
+                fs::write(part, vec![1; len]).unwrap();
+            }
+            assert!(resume_quark_share(&params, &tasks, &dir, &mut queue).is_err());
+        }
+        fs::write(part, [1; 58]).unwrap();
+        for (field, value) in [
+            ("id", json!("file-2")), ("name", json!("another.mkv")), ("size", json!(99)),
+            ("token", json!("  ")), ("session", json!("")), ("personal", json!(true)),
+        ] {
+            let mut mismatch = params.clone();
+            mismatch[2][field] = value;
+            assert!(resume_quark_share(&mismatch, &tasks, &dir, &mut queue).is_err());
+        }
+        let mut wrong_share = params.clone();
+        wrong_share[1] = json!("https://pan.quark.cn/s/other");
+        assert!(resume_quark_share(&wrong_share, &tasks, &dir, &mut queue).is_err());
+        shared.lock().unwrap().validator = None;
+        assert!(resume_quark_share(&params, &tasks, &dir, &mut queue).is_err());
+        shared.lock().unwrap().validator = original.validator.clone();
+        let mut altered = original.clone();
+        altered.range_supported = false;
+        assert!(validate_quark_partial(&altered).is_err());
+        altered = original.clone();
+        altered.segments[1].end = 60;
+        assert!(validate_quark_partial(&altered).is_err());
+
+        // Failure to write the replacement checkpoint rolls back the in-memory
+        // authorization and queue order too.
+        assert!(resume_quark_share(&params, &tasks, &dir.join("missing"), &mut queue).is_err());
+        assert_eq!(queue.last_order, 9);
+        assert_eq!(serde_json::to_vec(&*shared.lock().unwrap()).unwrap(), saved);
+        assert_eq!(fs::read(&checkpoint).unwrap(), saved);
+        assert_eq!(resume_quark_share(&params, &tasks, &dir, &mut queue).unwrap(), "http-test");
+        assert!(resume_quark_share(&params, &tasks, &dir, &mut queue).is_err());
+        let refreshed: Task = serde_json::from_slice(&fs::read(&checkpoint).unwrap()).unwrap();
+        assert_eq!(refreshed.status, "waiting");
+        assert!(refreshed.error.is_empty());
+        assert_eq!((refreshed.generation, refreshed.queue_order), (5, 10));
+        assert_eq!(refreshed.validator, original.validator);
+        assert_eq!(refreshed.completed, 20);
+        assert_eq!(refreshed.part_path, original.part_path);
+        assert_eq!(serde_json::to_value(&refreshed.segments).unwrap(),
+                   serde_json::to_value(&original.segments).unwrap());
+        let file = refreshed.quark_file.unwrap();
+        assert_eq!(file.token, "new-file-token");
+        assert_eq!(file.session, "new-share-token");
+        assert_eq!(file.parent_id, "folder-1");
+        assert_eq!(fs::read(part).unwrap(), [1; 58]);
+        fs::remove_file(part).unwrap();
+        fs::remove_file(checkpoint).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn bilibili_uses_backup_audio_after_a_rejected_redirect() {

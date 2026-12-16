@@ -12,6 +12,8 @@ const DOWNLOAD_API: &str =
 #[derive(Clone, Deserialize, Serialize)]
 pub struct File {
     pub id: String,
+    #[serde(default, rename = "parentId", skip_serializing_if = "String::is_empty")]
+    pub parent_id: String,
     #[serde(default)]
     pub token: String,
     #[serde(default)]

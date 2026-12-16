@@ -14,6 +14,29 @@ export 'floating_dialog.dart'
 
 const _channel = MethodChannel('clear_download/dialog_window');
 
+/// Lets shared prompts (e.g. a changed playback file) use the owning web
+/// tab's presentation policy even when launched outside its first dialog.
+class WebTabDialogScope extends InheritedWidget {
+  const WebTabDialogScope({
+    required this.tabId,
+    required this.show,
+    required super.child,
+    super.key,
+  });
+
+  final int tabId;
+  final Future<T?> Function<T>({
+    required int tabId,
+    required bool barrierDismissible,
+    required WidgetBuilder builder,
+  })
+  show;
+
+  @override
+  bool updateShouldNotify(WebTabDialogScope oldWidget) =>
+      tabId != oldWidget.tabId || show != oldWidget.show;
+}
+
 Future<T?> showAppDialog<T>({
   required BuildContext context,
   required WidgetBuilder builder,
@@ -21,6 +44,7 @@ Future<T?> showAppDialog<T>({
   bool barrierDismissible = true,
   bool useNativeWindow = false,
 }) async {
+  if (!context.mounted) return null;
   if (useNativeWindow) {
     final native = await openWindowsDialog<T>(
       context: context,
@@ -28,9 +52,21 @@ Future<T?> showAppDialog<T>({
       barrierDismissible: barrierDismissible,
     );
     if (native != null) return native.result;
+  } else if (!useRootNavigator &&
+      context.getInheritedWidgetOfExactType<FloatingDialogPresentation>() ==
+          null) {
+    final tab = context.getInheritedWidgetOfExactType<WebTabDialogScope>();
+    if (tab != null) {
+      return tab.show<T>(
+        tabId: tab.tabId,
+        builder: builder,
+        barrierDismissible: barrierDismissible,
+      );
+    }
   }
   if (!context.mounted) return null;
-  final floating = !useNativeWindow &&
+  final floating =
+      !useNativeWindow &&
       (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
   return showDialog<T>(
     context: context,
@@ -56,9 +92,10 @@ Future<WindowsDialogResult<T>?> openWindowsDialog<T>({
 }
 
 class WindowsDialogResult<T> {
-  const WindowsDialogResult(this.result);
+  const WindowsDialogResult(this.result, this.navigator);
 
   final Future<T?> result;
+  final GlobalKey<NavigatorState> navigator;
 }
 
 class WindowsDialogHost extends StatefulWidget {
@@ -87,6 +124,8 @@ class _WindowsDialogHostState extends State<WindowsDialogHost> {
           await _finish(dialog, null);
         }
       } else if (call.method == 'closed') {
+        // The tab can be destroyed while a nested prompt is still waiting.
+        dialog.navigator.currentState?.popUntil((route) => route.isFirst);
         await _finish(dialog, null, closeWindow: false);
       }
     });
@@ -148,7 +187,7 @@ class _WindowsDialogHostState extends State<WindowsDialogHost> {
       await _finish(dialog, null);
       return null;
     }
-    return WindowsDialogResult(dialog.completion.future);
+    return WindowsDialogResult(dialog.completion.future, dialog.navigator);
   }
 
   Future<void> _finish<T>(

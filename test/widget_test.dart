@@ -478,28 +478,28 @@ void main() {
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
     final engine = FakeDownloadEngine();
+    final history = TaskHistoryStore.memory();
     await tester.pumpWidget(
       MaterialApp(
         theme: ThemeData(splashFactory: InkRipple.splashFactory),
         home: DownloadHome(
           downloadEngine: engine,
-          historyStore: TaskHistoryStore.memory(),
+          historyStore: history,
           settingsStore: testSettings(),
         ),
       ),
     );
     await tester.tap(find.text('新建下载').first);
     await tester.pumpAndSettle();
-    await tester.enterText(
-      newTaskFields.first,
-      '分享给你一个视频\n打开抖音 https://www.douyin.com/jingxuan?modal_id=7706444912656534810 复制观看',
-    );
+    const share = '打开抖音 https://www.douyin.com/jingxuan?modal_id=7706444912656534810 复制观看';
+    await tester.enterText(newTaskFields.first, '分享给你一个视频\n$share');
     await tester.pump();
     await tester.tap(find.text('解析抖音视频'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.byType(LinearProgressIndicator), findsOneWidget);
     expect(find.text('正在读取抖音作品页并等待视频地址…'), findsOneWidget);
+    expect(history.downloadLinks.load(), isEmpty);
     parsing.complete(
       '{"options":[{"url":"https://v3-web.douyinvod.com/high.mp4","width":1080,"height":1920},'
       '{"url":"https://v3-web.douyinvod.com/media.mp4","width":720,"height":1280}],'
@@ -507,6 +507,8 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(resolvedPage, 'https://www.douyin.com/video/7706444912656534810');
+    final entry = history.downloadLinks.load().single;
+    expect((entry.name, entry.address), ('测试作品', share));
     expect(find.text('测试作品'), findsOneWidget);
     expect(find.text('作者'), findsOneWidget);
     await tester.tap(find.text('1080P（1080 × 1920）'));
@@ -518,6 +520,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(engine.submittedUrl, 'https://v3-web.douyinvod.com/media.mp4');
     expect(engine.submittedDouyinTitle, '测试作品');
+    expect(history.downloadLinks.load(), [entry]);
   }, skip: !Platform.isWindows);
 
   testWidgets('Douyin login refreshes results in the same dialog', (

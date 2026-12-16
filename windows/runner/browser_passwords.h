@@ -15,7 +15,7 @@ void CacheBrowserLoginIcon(CefRefPtr<CefBrowser> browser, const CefString& page,
 void ShowBrowserLoginSuggestions(CefRefPtr<CefBrowser> browser,
                                  const std::string& origin, int x, int y,
                                  const std::wstring& query);
-void HideBrowserLoginSuggestions(CefRefPtr<CefBrowser> browser);
+void HideBrowserLoginSuggestions(CefRefPtr<CefBrowser> browser, bool keep_pending = false);
 void FillBrowserPassword(
     CefRefPtr<CefBrowser> browser, const std::string& id,
     std::weak_ptr<int> window_lifetime,

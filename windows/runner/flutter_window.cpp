@@ -748,20 +748,37 @@ class FlutterWindow::DialogWindow final : public Win32Window {
     const auto bounds = owner_.DialogClientArea(parent, tab_);
     visible = visible && !IsRectEmpty(&bounds);
     if (!visible || parent != parent_) {
+      if (barrier_) ShowWindow(barrier_, SW_HIDE);
       if (shadow_) ShowWindow(shadow_, SW_HIDE);
       if (IsWindowVisible(GetHandle())) ShowWindow(GetHandle(), SW_HIDE);
     }
     if (parent != parent_) {
       parent_ = parent;
       SetWindowLongPtrW(GetHandle(), GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(parent_));
+      if (barrier_) {
+        SetWindowLongPtrW(barrier_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(parent_));
+      }
       if (shadow_) {
         SetWindowLongPtrW(shadow_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(parent_));
       }
     }
     if (!visible || !ready_) return;
     Layout();
-    // Leave focus on the page until the user interacts with the dialog.
-    if (!IsWindowVisible(GetHandle())) ShowWindow(GetHandle(), SW_SHOWNOACTIVATE);
+    // Autofocused fields must receive the first keystroke, but a background
+    // download must never take focus from another application.
+    if (!IsWindowVisible(GetHandle())) {
+      const bool activate = !presented_ && GetForegroundWindow() == parent_;
+      presented_ = true;
+      ShowWindow(GetHandle(), SW_SHOWNOACTIVATE);
+      if (activate) Activate();
+    }
+    if (barrier_) {
+      RECT area{};
+      GetWindowRect(GetHandle(), &area);
+      SetWindowPos(barrier_, GetHandle(), area.left, area.top,
+                   area.right - area.left, area.bottom - area.top,
+                   SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
     UpdateCardShadow();
   }
 
@@ -853,11 +870,27 @@ class FlutterWindow::DialogWindow final : public Win32Window {
         static_cast<int>(area.right), static_cast<int>(area.bottom)};
     controller_ = FlutterDesktopEngineCreateViewController(engine_, &size);
     if (!controller_) return false;
-    SetChildContent(view_handle());
+    SetChildContent(view_handle(), /*focus=*/false);
+    if (tab_) {
+      // CEF can dispatch a click outside the runner's message loop. Keep the
+      // tab's hit-test surface below the card and above the live browser.
+      // A layered window with alpha zero would also pass through mouse input.
+      barrier_ = CreateWindowExW(
+          WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED, L"STATIC", nullptr,
+          WS_POPUP | SS_BLACKRECT | SS_NOTIFY, 0, 0, 0, 0, parent_, nullptr,
+          GetModuleHandleW(nullptr), nullptr);
+      if (!barrier_ || !SetLayeredWindowAttributes(barrier_, 0, 1, LWA_ALPHA) ||
+          !SetWindowSubclass(barrier_, BarrierProc, 1, reinterpret_cast<DWORD_PTR>(this))) {
+        return false;
+      }
+    }
     return true;
   }
 
   void OnDestroy() override {
+    if (const HWND barrier = std::exchange(barrier_, nullptr)) {
+      DestroyWindow(barrier);
+    }
     if (const HWND shadow = std::exchange(shadow_, nullptr)) {
       DestroyWindow(shadow);
     }
@@ -895,6 +928,33 @@ class FlutterWindow::DialogWindow final : public Win32Window {
   }
 
  private:
+  static LRESULT CALLBACK BarrierProc(HWND window, UINT message, WPARAM wparam,
+                                      LPARAM lparam, UINT_PTR id, DWORD_PTR data) {
+    auto* dialog = reinterpret_cast<DialogWindow*>(data);
+    switch (message) {
+      case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+      case WM_LBUTTONDOWN:
+      case WM_RBUTTONDOWN:
+      case WM_MBUTTONDOWN:
+        SetCapture(window);
+        return 0;
+      case WM_LBUTTONUP:
+      case WM_RBUTTONUP:
+      case WM_MBUTTONUP:
+        if (GetCapture() == window) {
+          ReleaseCapture();
+          if (dialog->dismiss_on_page_input()) dialog->RequestClose();
+          else dialog->Activate();
+        }
+        return 0;
+      case WM_NCDESTROY:
+        RemoveWindowSubclass(window, BarrierProc, id);
+        break;
+    }
+    return DefSubclassProc(window, message, wparam, lparam);
+  }
+
   void UpdateCardShadow() {
     if (IsRectEmpty(&card_bounds_)) {
       if (shadow_) ShowWindow(shadow_, SW_HIDE);
@@ -999,6 +1059,8 @@ class FlutterWindow::DialogWindow final : public Win32Window {
   FlutterDesktopViewControllerRef controller_ = nullptr;
   bool disabled_parent_ = false;
   bool ready_ = false;
+  bool presented_ = false;
+  HWND barrier_ = nullptr;
   RECT card_bounds_{};
   int card_radius_ = 0;
   HWND shadow_ = nullptr;
@@ -1210,13 +1272,14 @@ bool FlutterWindow::DismissBrowserPopupForInput(const MSG& message) {
        message.message == WM_MBUTTONDOWN ||
        (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE))) {
     for (const auto& [view, dialog] : dialog_windows_) {
-      if (!dialog->tab() || !dialog->dismiss_on_page_input() ||
-          !IsWindowVisible(dialog->GetHandle())) continue;
+      if (!dialog->tab() || !IsWindowVisible(dialog->GetHandle())) continue;
       const auto tab = browser_tabs_.find(*dialog->tab());
       if (tab == browser_tabs_.end()) continue;
       const auto pane = tab->second.browser->GetHost()->GetWindowHandle();
       if (pane && (message.hwnd == pane || IsChild(pane, message.hwnd))) {
-        dialog->RequestClose();
+        // A non-dismissible dialog still blocks clicks on the page beneath it.
+        if (dialog->dismiss_on_page_input()) dialog->RequestClose();
+        else dialog->Activate();
         return true;
       }
     }
@@ -1273,7 +1336,7 @@ bool FlutterWindow::ApplyBrowserCutouts(
 bool FlutterWindow::SetTabPreviewRegion(const std::vector<BrowserCutout>& cutouts) {
   const auto active = browser_tabs_.find(active_browser_tab_);
   if (cutouts.empty() || active == browser_tabs_.end() ||
-      active->second.site_panel_visible || !active->second.failed_url.empty()) {
+      active->second.site_panel == SitePanel::parked || !active->second.failed_url.empty()) {
     ClearTabPreviewRegion();
     return true;
   }
@@ -1762,7 +1825,7 @@ void FlutterWindow::LayoutBrowserTab() {
   const auto area = GetClientArea();
   const auto dpi = GetDpiForWindow(GetHandle());
   const LONG right = std::max<LONG>(0, area.right - MulDiv(quick_transfer_right_, dpi, 96));
-  if (right == 0 || active->second.site_panel_visible || !active->second.failed_url.empty()) {
+  if (right == 0 || active->second.site_panel == SitePanel::parked || !active->second.failed_url.empty()) {
     ParkBrowserPane(active->second.browser->GetHost()->GetWindowHandle());
     if (docked_devtools_ && docked_devtools_tab_ == active_browser_tab_ &&
         devtools_dock_ != DevToolsDock::window) {
@@ -2366,7 +2429,7 @@ void FlutterWindow::LayoutDetachedTab(int32_t id) {
     if (!SetParent(pane, handle)) return;
   }
   if (detached->active_tab != id || !browser->second.has_navigation ||
-      browser->second.site_panel_visible || !browser->second.failed_url.empty()) {
+      browser->second.site_panel == SitePanel::parked || !browser->second.failed_url.empty()) {
     ParkBrowserPane(pane);
     return;
   }
@@ -2444,7 +2507,7 @@ bool FlutterWindow::MoveBrowserTab(int32_t id, FlutterWindow& target, double x,
     auto tab = browser_tabs_.extract(active);
     tab.key() = target_id;
     auto& state = tab.mapped();
-    state.site_panel_visible = false;
+    state.site_panel = SitePanel::closed;
     *state.route = BrowserTabRoute{&target, target_id, target.browser_lifetime_};
     target.browser_tabs_.insert(std::move(tab));
   }
@@ -3219,7 +3282,7 @@ void FlutterWindow::ConfigureBrowserTabs() {
         result->Error("page_unavailable");
         return;
       }
-      if (found == browser_tabs_.end() || !found->second.site_panel_visible || !expected) {
+      if (found == browser_tabs_.end() || found->second.site_panel == SitePanel::closed || !expected) {
         result->Error("page_unavailable");
         return;
       }
@@ -3251,7 +3314,8 @@ void FlutterWindow::ConfigureBrowserTabs() {
       else reply->Error("diagnostic_unavailable");
       return;
     }
-    if (method == "openCurrentSitePanel" || method == "closeCurrentSitePanel") {
+    if (method == "openCurrentSitePanel" || method == "closeCurrentSitePanel" ||
+        method == "parkCurrentSitePanel") {
       const auto found = browser_tabs_.find(id);
       if (found == browser_tabs_.end()) {
         result->Success();
@@ -3259,10 +3323,19 @@ void FlutterWindow::ConfigureBrowserTabs() {
       }
       auto& tab = found->second;
       if (method == "closeCurrentSitePanel") {
-        tab.site_panel_visible = false;
+        tab.site_panel = SitePanel::closed;
         tab.microphone_test_registration = nullptr;
         if (id == active_browser_tab_) LayoutBrowserTab();
         LayoutDetachedTab(id);
+        result->Success();
+        return;
+      }
+      if (method == "parkCurrentSitePanel") {
+        if (tab.site_panel == SitePanel::live) {
+          tab.site_panel = SitePanel::parked;
+          if (id == active_browser_tab_) LayoutBrowserTab();
+          LayoutDetachedTab(id);
+        }
         result->Success();
         return;
       }
@@ -3294,13 +3367,9 @@ void FlutterWindow::ConfigureBrowserTabs() {
           }
         }
       }
-      tab.site_panel_visible = true;
-      ParkBrowserPane(host->GetWindowHandle());
-      if (docked_devtools_ && docked_devtools_tab_ == id &&
-          devtools_dock_ != DevToolsDock::window) {
-        ShowWindow(docked_devtools_->GetHost()->GetWindowHandle(), SW_HIDE);
-        if (devtools_splitter_) ShowWindow(devtools_splitter_, SW_HIDE);
-      }
+      // The tab-owned dialog stays above CEF. Only the fallback route needs
+      // the page parked, with the tab still selected for site diagnostics.
+      tab.site_panel = SitePanel::live;
       result->Success(EncodableValue(connection));
       return;
     }
@@ -3661,7 +3730,7 @@ void FlutterWindow::ConfigureBrowserTabs() {
       }
       auto& tab = existing->second;
       const auto frame = GetLiveBrowserMainFrame(tab.browser);
-      if (!frame || !tab.failed_url.empty() || tab.site_panel_visible ||
+      if (!frame || !tab.failed_url.empty() || tab.site_panel == SitePanel::parked ||
           !IsWindowVisible(tab.browser->GetHost()->GetWindowHandle())) {
         result->Success();
         return;

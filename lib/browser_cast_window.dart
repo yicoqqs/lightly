@@ -397,7 +397,7 @@ class _DesktopCasting {
         }
         final choice = await home._showTabDialog<CastCloseChoice>(
           tabId: tabId,
-          keepWebPageVisible: !home._nativePageDialogs.containsKey(tabId),
+          allowNested: true,
           builder: (context) {
             _closePrompt = ModalRoute.of(context);
             return CastCloseDialog(
@@ -504,7 +504,6 @@ class _DesktopCasting {
       final last = interrupted;
       final action = await home._showTabDialog<CastHubAction>(
         tabId: tabId,
-        keepWebPageVisible: true,
         builder: (_) => CastHubDialog(
           recovery: last,
           history: home._showsVideoPlaybackRecords,
@@ -620,8 +619,6 @@ class _DesktopCasting {
     if (douyin == null && bili == null) return;
     final selection = await home._showTabDialog<VideoSelection>(
       tabId: tabId,
-      keepWebPageVisible: true,
-      keepPageLive: true,
       builder: (_) => douyin != null
           ? DouyinVideoDialog(link: douyin, forCasting: true)
           : BilibiliVideoDialog(
