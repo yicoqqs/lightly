@@ -209,7 +209,16 @@ try:
  }
  time.sleep(2)
  downloaded = sum(int(status(task)['completedLength']) for task in downloads.values())
- assert limit // 2 <= downloaded <= (time.monotonic() - start) * limit + 128 * 1024, downloaded
+ assert limit <= downloaded <= (time.monotonic() - start) * limit + 128 * 1024, downloaded
+ # A high limit must be reachable even if the OS schedules reads in ~10 ms ticks.
+ # Keep both tasks running so this also checks a live change to the shared budget.
+ raised = 10 * 1024 * 1024
+ start = time.monotonic()
+ rpc('setHttpDownloadLimit', raised)
+ time.sleep(1.5)
+ delta = sum(int(status(task)['completedLength']) for task in downloads.values()) - downloaded
+ elapsed = time.monotonic() - start
+ assert raised * elapsed * .75 <= delta <= raised * elapsed + 128 * 1024, (delta, elapsed)
  rpc('setHttpDownloadLimit', 0)
  deadline = time.monotonic() + 15
  for name, task in downloads.items():
@@ -220,7 +229,7 @@ try:
     raise RuntimeError('Download did not complete after clearing the speed limit: ' + str(current))
    time.sleep(.05)
   assert hashlib.sha256((folder / name).read_bytes()).hexdigest() == expected
- print('PASS: simultaneous HTTP downloads share a speed limit and finish after it is cleared', flush=True)
+ print('PASS: HTTP downloads share a limit, reach the raised limit and finish after it is cleared', flush=True)
  # An active-task removal can race with publication. Never unlink the final
  # path on the strength of a task id, even when the engine reports complete.
  published = folder / 'limited-a.bin'

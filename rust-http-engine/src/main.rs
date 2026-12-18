@@ -223,23 +223,40 @@ struct HttpLimit {
 }
 
 impl HttpLimit {
-    fn take(&mut self, max: usize) -> Option<(usize, bool)> {
-        if self.bytes_per_second == 0 {
-            return Some((max, false));
+    fn set_rate(&mut self, rate: u64, now: Instant) {
+        if self.bytes_per_second != rate {
+            self.bytes_per_second = rate;
+            self.credit = 0.0;
+            self.updated = Some(now);
         }
-        let now = Instant::now();
+    }
+
+    fn take(&mut self, max: usize, now: Instant) -> Option<(usize, u64)> {
+        let rate = self.bytes_per_second;
+        if rate == 0 {
+            return Some((max, 0));
+        }
         let elapsed = self
             .updated
             .replace(now)
             .map_or(0.0, |at| now.duration_since(at).as_secs_f64());
-        let burst = (self.bytes_per_second / 10).clamp(1, 64 * 1024);
-        self.credit = (self.credit + elapsed * self.bytes_per_second as f64).min(burst as f64);
-        let block = max.min(burst as usize);
+        // Keep 100 ms of shared credit, independently of the per-read cap.
+        // After a delayed wake-up, several reads can use the elapsed time.
+        let capacity = (rate / 10).max(1);
+        self.credit = (self.credit + elapsed * rate as f64).min(capacity as f64);
+        let block = max.min((rate / 50).clamp(1, 64 * 1024) as usize);
         if self.credit < block as f64 {
             return None;
         }
         self.credit -= block as f64;
-        Some((block, true))
+        Some((block, rate))
+    }
+
+    fn refund(&mut self, rate: u64, unused: usize) {
+        // A setting change can happen while the network read is in flight.
+        if self.bytes_per_second == rate {
+            self.credit += unused as f64;
+        }
     }
 }
 
@@ -692,8 +709,8 @@ fn download_segment_once(
         let allowance = http_limit
             .lock()
             .map_err(|e| e.to_string())?
-            .take(buffer.len());
-        let Some((allowed, limited)) = allowance else {
+            .take(buffer.len(), Instant::now());
+        let Some((allowed, rate)) = allowance else {
             thread::sleep(Duration::from_millis(10));
             continue;
         };
@@ -710,10 +727,12 @@ fn download_segment_once(
         let read_started = Instant::now();
         let read_result = response.read(&mut buffer[..allowed]);
         let read_us = read_started.elapsed().as_micros() as u64;
-        if limited {
-            let used = read_result.as_ref().copied().unwrap_or_default();
-            let mut limit = http_limit.lock().map_err(|e| e.to_string())?;
-            limit.credit += (allowed - used) as f64;
+        let used = read_result.as_ref().copied().unwrap_or_default();
+        if rate != 0 && used < allowed {
+            http_limit
+                .lock()
+                .map_err(|e| e.to_string())?
+                .refund(rate, allowed - used);
         }
         {
             let mut t = task.lock().map_err(|e| e.to_string())?;
@@ -771,10 +790,6 @@ fn download_segment_once(
         }
         written.map_err(|e| e.to_string())?;
         t.segments[index].done += n as u64;
-        if !matches!(t.speed_sample, Some((sample_generation, _, _)) if sample_generation == generation) {
-            t.speed_sample = Some((generation, t.completed, read_started));
-            t.speed = (n as f64 / read_started.elapsed().as_secs_f64().max(0.001)) as u64;
-        }
         t.completed += n as u64;
     }
     file.flush().map_err(|e| e.to_string())?;
@@ -1272,6 +1287,8 @@ fn run_inner(
                 .open(&t.part_path)
                 .map_err(|e| e.to_string())?;
         }
+        // Include time spent waiting for the limiter in the first speed sample.
+        t.speed_sample = Some((generation, t.completed, Instant::now()));
         save(&t, state_dir)?;
     }
     let (count, queue, startup) = {
@@ -1883,11 +1900,10 @@ fn rpc(
                 .and_then(Value::as_u64)
                 .filter(|rate| *rate <= 1024 * 1024 * 1024)
                 .ok_or("HTTP 限速必须为 0 到 1 GiB/s")?;
-            *http_limit.lock().map_err(|e| e.to_string())? = HttpLimit {
-                bytes_per_second: rate,
-                updated: Some(Instant::now()),
-                credit: 0.0,
-            };
+            http_limit
+                .lock()
+                .map_err(|e| e.to_string())?
+                .set_rate(rate, Instant::now());
             Ok(json!(rate))
         }
         "getVersion" => {
@@ -2809,6 +2825,52 @@ mod diagnostic_tests {
             "HEAD.zip"
         );
     }
+    #[test]
+    fn http_limit_keeps_credit_across_delayed_wakeups_and_short_reads() {
+        let start = Instant::now();
+        for kib in [1, 512, 3072, 8192, 16384, 131072] {
+            let rate = kib * 1024;
+            let mut limit = HttpLimit::default();
+            limit.set_rate(rate, start);
+            let mut total = 0_u64;
+            // A Windows worker can wake later than the requested 10 ms.
+            // Several workers may read (and return unused credit) at one tick.
+            for tick in 1..=125 {
+                let now = start + Duration::from_millis(tick * 16);
+                while let Some((allowed, reserved_rate)) = limit.take(512 * 1024, now) {
+                    let read = allowed.min(16 * 1024);
+                    total += read as u64;
+                    limit.refund(reserved_rate, allowed - read);
+                    assert!(total <= rate * tick * 16 / 1000);
+                }
+            }
+            // Two seconds, with at most one read still waiting for credit.
+            assert!(total >= 2 * rate - (rate / 50).clamp(1, 64 * 1024), "{rate}: {total}");
+        }
+    }
+
+    #[test]
+    fn http_limit_bounds_idle_credit_and_resets_on_live_changes() {
+        let mut limit = HttpLimit::default();
+        let start = Instant::now();
+        let now = start + Duration::from_secs(10);
+        let buffer = 512 * 1024;
+        limit.set_rate(10 * 1024 * 1024, start);
+        let (allowed, rate) = limit.take(buffer, now).unwrap();
+        assert_eq!(allowed, 64 * 1024);
+        let mut burst = allowed;
+        while let Some((n, _)) = limit.take(buffer, now) {
+            burst += n;
+        }
+        assert_eq!(burst, 1024 * 1024);
+        limit.set_rate(1024, now);
+        limit.refund(rate, allowed);
+        assert!(limit.take(buffer, now).is_none());
+        assert!(limit.take(buffer, now + Duration::from_millis(20)).is_some());
+        limit.set_rate(0, now + Duration::from_millis(20));
+        assert_eq!(limit.take(buffer, now + Duration::from_millis(20)), Some((buffer, 0)));
+    }
+
     #[test]
     fn throttled_blocks_yield_to_playback_more_often() {
         let mib = 1024 * 1024;
