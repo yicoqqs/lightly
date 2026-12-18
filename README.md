@@ -2,6 +2,8 @@
 
 支持 Windows、Ubuntu 和 Intel macOS 的桌面浏览器与下载器。Flutter 负责界面，Rust 引擎负责 HTTP/HTTPS 直链、磁力链接和 `.torrent` 文件下载。夸克、UC 网盘和蓝奏云的分享支持预览、勾选文件和免转存下载。UC 分享需要登录时，可在「网盘登录会话」连接账号。
 
+Windows 内置播放器支持实时调整画面。右键单击视频选择「画面设置」，或按 `P` 打开面板。可以直接切换 HDR 模式、色调映射和色温，拖动滑块调整亮度、对比度和饱和度。双击滑块可单独归零，点击「恢复默认」可重置全部画面设置。调整会自动保存在本机。原生 HDR 需要 HDR 片源和已开启 HDR 的显示器，不满足条件时使用自动模式。
+
 在「新建下载」粘贴夸克分享链接并点击「预览分享」，可以进入子目录并勾选文件。任务轮到下载时才获取直链，文件保存到所选下载目录。
 
 在「新建下载」粘贴迅雷网盘链接或包含提取码的分享文字，点击「预览迅雷分享」，即可进入迅雷官方分享页勾选文件。下载由迅雷客户端处理，保存位置以迅雷客户端设置为准。
@@ -19,7 +21,7 @@ Windows x64 版随应用分发启用了 H.264 和 AAC 的 GodwinMix CEF 154（80
 
 开发测试时，在项目根目录双击 `运行轻下载.cmd`。脚本增量构建 Flutter 和 Rust 后直接启动程序。代码没有改动时，可以运行 `.\运行轻下载.cmd -SkipBuild` 打开上一次本地构建。本地运行使用现有的账号和任务数据，打开前请先退出其他「轻」窗口。
 
-双击 `dist/lightly-Setup-x64.exe` 安装，然后从开始菜单打开「轻」。也可以从免安装目录 `dist/lightly-1.0.1-cef-windows` 运行 `start.cmd`。程序自动启动 Rust 引擎；关闭程序时，守护脚本会停止引擎并保存任务状态。默认下载目录为 `%USERPROFILE%\Downloads\ClearDownload`。
+双击 `dist/lightly-Setup-x64.exe` 安装，然后从开始菜单打开「轻」。也可以从免安装目录 `dist/lightly-1.0.2-cef-windows` 运行 `start.cmd`。程序自动启动 Rust 引擎，关闭程序时，守护脚本会停止引擎并保存任务状态。默认下载目录为 `%USERPROFILE%\Downloads\ClearDownload`。
 
 任务列表和已完成历史保存在 `%LOCALAPPDATA%\ClearDownload\tasks.json`。Rust 引擎的 HTTP 与 BT 任务状态保存在同目录的 `http-tasks` 文件夹。旧版本由 aria2 创建的任务仍显示在历史中；HTTP 和磁力链接可点击重试并以 Rust 引擎重新开始。旧版 `.torrent` 任务需要重新选择原始种子文件。旧版未完成文件不会自动删除。
 

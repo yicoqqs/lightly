@@ -4451,6 +4451,15 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             (anchor) => _toggleVideoControls(_VideoControls.audio, anchor),
             selected: _videoControls == _VideoControls.audio,
           ),
+          if (video is WindowsVideoTab)
+            IconButton(
+              tooltip: '画面设置 (P)',
+              onPressed: () {
+                if (_videoControls != null) _closeVideoControls();
+                video.showPictureSettings();
+              },
+              icon: const Icon(Icons.tune_rounded),
+            ),
           action(
             Icons.cast,
             '投屏',
@@ -6682,6 +6691,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                 video.adjustVolume(louder: false),
             const SingleActivator(LogicalKeyboardKey.keyM, includeRepeats: false):
                 video.toggleMute,
+            if (video is WindowsVideoTab)
+              const SingleActivator(LogicalKeyboardKey.keyP, includeRepeats: false):
+                  video.showPictureSettings,
           },
           child: Focus(
             focusNode: _videoFocus,

@@ -1,7 +1,7 @@
 name: clear_download
 description: A simple cross-platform download manager.
 publish_to: none
-version: 1.0.1+23
+version: 1.0.2+24
 environment:
   sdk: '>=3.10.0 <4.0.0'
 dependencies:
@@ -22,4 +22,5 @@ flutter:
     - assets/file-icons/
     - assets/douyin_video.js
     - assets/page_translation.js
+    - assets/video_temperature.glsl
     - assets/bergamot/

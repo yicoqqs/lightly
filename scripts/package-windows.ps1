@@ -1,6 +1,6 @@
 ﻿param(
     [ValidatePattern('^(?:lightly|clear-download)-[a-z0-9.-]+$')]
-    [string]$StageName = 'lightly-1.0.1-cef-windows',
+    [string]$StageName = 'lightly-1.0.2-cef-windows',
     [switch]$UseLocalBuild
 )
 
@@ -15,7 +15,7 @@ $rustBinary = if ($UseLocalBuild) {
     Join-Path $projectRoot 'rust-http-engine/target/release/clear_http_engine.exe'
 }
 $package = Join-Path (Join-Path $projectRoot 'dist') $StageName
-foreach ($file in 'lightly.exe', 'lightly.dll', 'lightly_cleanup.exe', 'clear_video_player.dll', 'libmpv-2.dll', 'flutter_windows.dll', 'data/app.so', 'data/icudtl.dat', 'libcef.dll', 'icudtl.dat', 'resources.pak', 'locales/en-US.pak', 'CEF-LICENSE.txt', 'CEF-CREDITS.html') {
+foreach ($file in 'lightly.exe', 'lightly.dll', 'lightly_cleanup.exe', 'clear_video_player.dll', 'libmpv-2.dll', 'flutter_windows.dll', 'data/app.so', 'data/icudtl.dat', 'data/flutter_assets/assets/video_temperature.glsl', 'libcef.dll', 'icudtl.dat', 'resources.pak', 'locales/en-US.pak', 'CEF-LICENSE.txt', 'CEF-CREDITS.html') {
     if (!(Test-Path -LiteralPath (Join-Path $release $file))) {
         throw "Missing Windows build output: $file"
     }

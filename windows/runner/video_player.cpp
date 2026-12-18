@@ -19,6 +19,7 @@
 #include <string>
 #include <thread>
 
+#include "video_picture.h"
 #include "window_cursor.h"
 
 namespace {
@@ -190,6 +191,7 @@ struct VideoTab {
   std::string subtitle_path;
   std::string timeline_json = "null";
   VideoPlaybackDetails video_info;
+  bool picture_requested = false;
   bool closing = false;
 
   void FinishMove(HWND parent, bool moved) {
@@ -241,6 +243,8 @@ struct Mpv {
   int (*option)(MpvHandle*, const char*, const char*) =
       Resolve<decltype(option)>("mpv_set_option_string");
   int (*initialize)(MpvHandle*) = Resolve<decltype(initialize)>("mpv_initialize");
+  int (*set_string)(MpvHandle*, const char*, const char*) =
+      Resolve<decltype(set_string)>("mpv_set_property_string");
   int (*command)(MpvHandle*, uint64_t, const char**) =
       Resolve<decltype(command)>("mpv_command_async");
   int (*property)(MpvHandle*, const char*, int, void*) =
@@ -250,7 +254,8 @@ struct Mpv {
   void (*free_node)(MpvNode*) = Resolve<decltype(free_node)>("mpv_free_node_contents");
 
   bool ready() const {
-    return create && option && initialize && command && property && event && destroy && free_node;
+    return create && option && initialize && set_string && command && property && event &&
+           destroy && free_node;
   }
 };
 
@@ -301,6 +306,9 @@ LRESULT CALLBACK FullscreenHintProc(HWND window, UINT message, WPARAM wparam, LP
 
 struct Player {
   std::shared_ptr<Mpv> api;
+  HMODULE bridge = nullptr;
+  std::filesystem::path temperature_shader;
+  VideoPicture picture;
   std::shared_ptr<VideoTab> tab;
   std::string media;
   std::wstring title;
@@ -383,6 +391,7 @@ struct Player {
   double last_seek_target = 0;
 
   ~Player() {
+    picture.Close();
     KeepDisplayOn(false);
     if (handle) api->destroy(handle);
   }
@@ -426,15 +435,18 @@ struct Player {
     int clip_bottom = 0;
     RECT popup{};
     HWND parent = nullptr;
+    bool request_picture = false;
     {
       std::lock_guard guard(tab->mutex);
       bounds = tab->bounds;
       clip_bottom = tab->clip_bottom;
       popup = tab->popup_clip;
       parent = tab->requested_parent;
+      if (!IsRectEmpty(&bounds)) request_picture = std::exchange(tab->picture_requested, false);
     }
     if (parent) {
       if (parent != tab_parent && IsWindow(parent)) {
+        picture.Close();
         if (fullscreen_host) LeaveFullscreen(window);
         ShowWindow(window, SW_HIDE);
         SetParent(window, parent);
@@ -445,6 +457,7 @@ struct Player {
     const int width = bounds.right - bounds.left;
     const int height = bounds.bottom - bounds.top;
     if (width <= 0 || height <= 0) {
+      picture.Close();
       CancelVideoClick(window);
       if (fullscreen_host) LeaveFullscreen(window);
       ShowWindow(window, SW_HIDE);
@@ -481,6 +494,8 @@ struct Player {
                    SWP_NOACTIVATE | SWP_SHOWWINDOW);
       placed_bounds = bounds;
     }
+    // Initial placement precedes mpv initialization. Dispatch after Start().
+    if (request_picture) PostMessageW(window, WM_KEYDOWN, 'P', 0);
   }
 
   void SetFullscreenDecoration(HWND window) {
@@ -634,6 +649,7 @@ struct Player {
 
   void ToggleFullscreen(HWND window) {
     if (!tab_parent) return;
+    picture.Close();
     if (fullscreen_host) {
       LeaveFullscreen(window);
       return;
@@ -710,6 +726,9 @@ struct Player {
 
   bool HandleKey(HWND window, WPARAM key) {
     switch (key) {
+      case 'P':
+        if (handle && !failed && !closing) picture.Open();
+        return true;
       case VK_F11:
         if (!tab_parent) return false;
         ToggleFullscreen(window);
@@ -780,6 +799,15 @@ struct Player {
       api->option(handle, "start", start.c_str());
     }
     if (api->initialize(handle) < 0) return false;
+    picture.Start(video, bridge, temperature_shader, [this](const char* key) {
+      MpvNode node{};
+      if (!handle || api->property(handle, key, kNode, &node) < 0) return std::string{};
+      std::string result = node.format == kString && node.value.string ? node.value.string : "";
+      api->free_node(&node);
+      return result;
+    }, [this](const char* key, const char* value) {
+      return handle && api->set_string(handle, key, value) >= 0;
+    });
     Send("define-section", "clear-player",
          "F11 script-message clear-player-key fullscreen\n"
          "ESC script-message clear-player-key escape\n"
@@ -1214,10 +1242,12 @@ struct Player {
       }
     }
     if (failed) {
+      picture.Close();
       UpdateFullscreenPlayback();
       ReportFailure(L"无法播放此视频");
       return;
     }
+    picture.Refresh();
     if (!position_ready) {
       const bool waiting = DownloadPreview() && now - opening_started >= 8000;
       SetWindowTextW(status, waiting ? L"正在等待读取视频数据…" : L"正在打开视频…");
@@ -1329,6 +1359,34 @@ LRESULT CALLBACK VideoSurfaceProc(HWND window, UINT message, WPARAM wparam, LPAR
   auto* player = reinterpret_cast<Player*>(GetWindowLongPtrW(window, GWLP_USERDATA));
   if (!player || player->closing) return DefWindowProcW(window, message, wparam, lparam);
   switch (message) {
+    case WM_CONTEXTMENU: {
+      if (!player->handle || player->failed) return 0;
+      const HWND pane = GetParent(window);
+      player->CancelVideoClick(pane);
+      POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+      if (pt.x == -1 && pt.y == -1) {
+        RECT bounds{};
+        GetWindowRect(window, &bounds);
+        pt = {(bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2};
+      }
+      const HMENU menu = CreatePopupMenu();
+      if (!menu) return 0;
+      constexpr UINT kPicture = 1;
+      AppendMenuW(menu, MF_STRING, kPicture, L"画面设置…\tP");
+      AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+      AppendMenuW(menu, MF_STRING, kPlay, player->playback_paused ? L"播放" : L"暂停");
+      if (player->tab_parent) {
+        AppendMenuW(menu, MF_STRING, kFullscreen, player->fullscreen_host ? L"退出全屏" : L"全屏");
+      }
+      const auto selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                                           pt.x, pt.y, 0, window, nullptr);
+      DestroyMenu(menu);
+      if (player->closing || !IsWindowVisible(window)) return 0;
+      if (selected == kPicture) player->picture.Open();
+      if (selected == kPlay) player->TogglePause();
+      if (selected == kFullscreen) player->ToggleFullscreen(pane);
+      return 0;
+    }
     case WM_LBUTTONDBLCLK:
       if (player->tab_parent) {
         const HWND parent = GetParent(window);
@@ -1459,6 +1517,7 @@ LRESULT CALLBACK PlayerProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     case WM_CLOSE:
       if (player->closing) return 0;
       player->closing = true;
+      player->picture.Close();
       player->CancelVideoClick(window);
       KillTimer(window, kRefresh);
       player->LeaveFullscreen(window);
@@ -1599,9 +1658,10 @@ void ShowPlayer(std::unique_ptr<Player> player, HWND owner) {
   }
   MSG message{};
   while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+    if (player->picture.HandleMessage(message)) continue;
     if (message.message == WM_KEYDOWN && !player->UsesControlKeys(message)) {
       const bool toggle_key = message.wParam == VK_SPACE ||
-                              message.wParam == VK_F11 || message.wParam == 'M';
+                              message.wParam == VK_F11 || message.wParam == 'M' || message.wParam == 'P';
       const bool held_toggle = toggle_key && (message.lParam & (1L << 30));
       if (held_toggle || player->HandleKey(window, message.wParam)) continue;
     }
@@ -1664,6 +1724,8 @@ int OpenPlayer(const char* media, const char* title, bool embedded,
     }
     auto player = std::make_unique<Player>();
     player->api = std::move(api);
+    player->bridge = bridge;
+    player->temperature_shader = dll.parent_path() / L"data/flutter_assets/assets/video_temperature.glsl";
     player->media = media;
     player->title = Wide(title);
     player->resume_ms = std::max<int64_t>(0, resume_ms);
@@ -1730,6 +1792,7 @@ extern "C" __declspec(dllexport) void clear_video_tab_geometry_with_popup(
   std::lock_guard guard(tab->mutex);
   if (fullscreen >= 0 && fullscreen != (tab->fullscreen_flags & 1)) return;
   tab->bounds = {left, top, left + width, top + height};
+  if (width <= 0 || height <= 0) tab->picture_requested = false;
   tab->clip_bottom = std::clamp(clip_bottom, 0, std::max(0, height));
   const RECT popup{popup_left, popup_top, popup_right, popup_bottom};
   const RECT viewport{0, 0, width, height};
@@ -1771,7 +1834,10 @@ extern "C" __declspec(dllexport) void clear_video_tab_key(int id, int key) {
   const auto tab = FindTab(id);
   if (!tab) return;
   std::lock_guard guard(tab->mutex);
-  if (tab->window && !tab->closing) {
+  if (tab->closing) return;
+  if (key == 'P' && (!tab->window || IsRectEmpty(&tab->bounds))) {
+    tab->picture_requested = true;
+  } else if (tab->window) {
     PostMessageW(tab->window, WM_KEYDOWN, static_cast<WPARAM>(key), 0);
   }
 }

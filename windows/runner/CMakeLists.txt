@@ -54,12 +54,22 @@ set_property(SOURCE cef_browser.cpp APPEND PROPERTY OBJECT_DEPENDS "${web_playba
 
 include(cef.cmake)
 
-add_library(clear_video_player SHARED video_player.cpp)
+add_library(clear_video_player SHARED
+  video_player.cpp video_picture.cpp video_picture_view.cpp video_picture.rc)
+# The cached Ninja build may not recognize localized MSVC /showIncludes output.
+# Rebuild the player and the panel together when the embedded view changes.
+set_property(SOURCE video_player.cpp video_picture.cpp video_picture_view.cpp
+  APPEND PROPERTY OBJECT_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/video_picture.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/video_picture_view.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/video_picture_resource.h")
+set_property(SOURCE video_picture.rc APPEND PROPERTY OBJECT_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/video_picture_resource.h")
 target_compile_features(clear_video_player PRIVATE cxx_std_17)
 target_compile_options(clear_video_player PRIVATE /W4 /WX /wd4191 /utf-8 /EHsc)
 set_property(TARGET clear_video_player PROPERTY
   MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-target_link_libraries(clear_video_player PRIVATE user32 gdi32 comctl32 dwmapi advapi32)
+target_link_libraries(clear_video_player PRIVATE user32 gdi32 gdiplus comctl32 dwmapi advapi32 dxgi)
 add_dependencies(${BINARY_NAME}_runtime clear_video_player)
 install(TARGETS clear_video_player RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
   COMPONENT Runtime)

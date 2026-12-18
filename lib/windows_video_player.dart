@@ -387,6 +387,10 @@ class WindowsVideoTab implements DesktopVideoTab {
     if (!_disposed) _key(_id, 0x7a);
   }
 
+  void showPictureSettings() {
+    if (!_disposed) _key(_id, 0x50); // P
+  }
+
   @override
   int get speedIndex => _disposed ? 1 : _readSpeed(_id);
 
