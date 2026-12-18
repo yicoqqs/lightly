@@ -329,62 +329,11 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
         _arguments(),
       );
     } on PlatformException {
-      // Keep the browser test available when Windows device details are unavailable.
+      // The panel can still show site permissions without device details.
     } on MissingPluginException {
       // Older builds may not provide Windows device details.
     }
     if (mounted) setState(() => _audioInput = input ?? {});
-  }
-
-  Future<void> _openWindowsSoundSettings() async {
-    try {
-      await widget.channel.invokeMethod<void>(
-        'openWindowsSoundSettings',
-        _arguments(),
-      );
-    } on PlatformException {
-      if (mounted) setState(() => _status = '请手动打开 Windows 设置 → 系统 → 声音。');
-    } on MissingPluginException {
-      if (mounted) setState(() => _status = '请手动打开 Windows 设置 → 系统 → 声音。');
-    }
-  }
-
-  Future<void> _testMicrophone(Uri origin) async {
-    setState(() {
-      _working = true;
-      _status = '正在检测麦克风…';
-    });
-    String? result;
-    try {
-      result = await widget.channel
-          .invokeMethod<String>('testSiteMicrophone', _arguments(origin))
-          .timeout(const Duration(seconds: 12), onTimeout: () => 'Timeout');
-    } on PlatformException {
-      result = 'DiagnosticError';
-    } on MissingPluginException {
-      result = 'DiagnosticError';
-    }
-    if (!mounted) return;
-    setState(() {
-      _working = false;
-      _status = switch (result?.split(':').first) {
-        'NotFoundError' => '未找到浏览器可用的麦克风。请接入麦克风，并在 Windows 声音设置中选择正确的输入设备。',
-        'NotAllowedError' ||
-        'PermissionDeniedError' => '麦克风访问被拒绝。请检查本站权限，以及 Windows 是否允许桌面应用访问麦克风。',
-        'NotReadableError' ||
-        'TrackStartError' ||
-        'AbortError' => '麦克风无法启动。请在 Windows 声音设置中测试输入，或关闭正在独占麦克风的程序后重试。',
-        'SecurityError' => '当前页面的安全限制阻止了麦克风采集。',
-        'ok' => '麦克风打开成功。如果语音搜索仍失败，请检查网站的语音识别功能。',
-        'PermissionRequired' => '请先将此网站的麦克风权限设为允许。',
-        'Timeout' => '麦克风请求超时，内核没有返回结果。',
-        'OriginChanged' => '网页已切换或不是 HTTPS，请在目标网页重新检测。',
-        'MediaUnavailable' => '当前页面无法使用麦克风采集接口。',
-        'DiagnosticError' || null => '无法运行麦克风检测。',
-        _ => '麦克风未打开：$result',
-      };
-    });
-    await _loadAudioInput();
   }
 
   Future<void> _resetPermissions(Uri origin) async {
@@ -575,17 +524,6 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
           spacing: 12,
           runSpacing: 8,
           children: [
-            if (widget.currentOrigin == origin && origin.scheme == 'https')
-              OutlinedButton.icon(
-                onPressed: _working ? null : () => _testMicrophone(origin),
-                icon: const Icon(Icons.mic_none),
-                label: const Text('检测麦克风'),
-              ),
-            if (widget.currentOrigin == origin)
-              TextButton(
-                onPressed: _openWindowsSoundSettings,
-                child: const Text('打开 Windows 声音设置'),
-              ),
             OutlinedButton(
               onPressed: _working ? null : () => _resetPermissions(origin),
               child: const Text('重置权限'),

@@ -433,7 +433,6 @@ void main() {
           'exceptionsWritable': true,
         },
         'openCurrentSitePanel' => 'encrypted',
-        'testSiteMicrophone' => 'NotFoundError: Requested device not found',
         'defaultAudioInput' => {'status': 'present', 'name': '测试麦克风'},
         'sitePermissions' => {'camera': 'block'},
         _ => null,
@@ -485,24 +484,11 @@ void main() {
     await tester.tap(find.text('移除例外'));
     await tester.pumpAndSettle();
     expect(find.text('添加允许例外'), findsOneWidget);
-    await tester.scrollUntilVisible(
-      find.text('打开 Windows 声音设置'),
-      80,
-      scrollable: find.descendant(
-        of: find.byType(FloatingDialogFrame),
-        matching: find.byType(Scrollable),
-      ),
-    );
+    await tester.ensureVisible(find.text('重置权限'));
+    expect(find.text('检测麦克风'), findsNothing);
+    expect(find.text('打开 Windows 声音设置'), findsNothing);
+    expect(find.text('重置权限'), findsOneWidget);
     expect(find.text('清除网站数据'), findsOneWidget);
-    await tester.tap(find.text('打开 Windows 声音设置'));
-    expect(calls.where((call) => call.method == 'openWindowsSoundSettings'), hasLength(1));
-    await tester.ensureVisible(find.text('检测麦克风'));
-    await tester.tap(find.text('检测麦克风'));
-    await tester.pumpAndSettle();
-    expect(
-      find.textContaining('未找到浏览器可用的麦克风'),
-      findsOneWidget,
-    );
     expect(calls.where((call) => call.method == 'siteCookieHosts'), isEmpty);
     expect(
       calls.singleWhere((call) => call.method == 'openCurrentSitePanel')
