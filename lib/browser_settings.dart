@@ -133,8 +133,8 @@ enum _CastControl {
   resolution(
     '默认投屏分辨率',
     CastOption.originalResolution,
-    '原分辨率 画质 兼容模式 720p',
-    '仅在电脑转码时生效。',
+    '原分辨率 画质 帧率 兼容模式 720p fps',
+    '仅在电脑转码时生效。原分辨率跟随片源帧率，兼容模式为 30 fps。',
   );
 
   const _CastControl(

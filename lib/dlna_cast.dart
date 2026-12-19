@@ -21,6 +21,8 @@ class CastDevice {
     required this.controlUrl,
     required this.serviceType,
     this.udn,
+    this.connectionUrl,
+    this.connectionType,
     this.renderingControlUrl,
     this.renderingControlType,
   });
@@ -32,6 +34,8 @@ class CastDevice {
   final Uri controlUrl;
   final String serviceType;
   final String? udn;
+  final Uri? connectionUrl;
+  final String? connectionType;
   final Uri? renderingControlUrl;
   final String? renderingControlType;
 
@@ -45,6 +49,8 @@ class CastDevice {
     'controlUrl': controlUrl.toString(),
     'serviceType': serviceType,
     if (udn != null) 'udn': udn,
+    if (connectionUrl != null) 'connectionUrl': connectionUrl.toString(),
+    if (connectionType != null) 'connectionType': connectionType,
     'renderingControlUrl': renderingControlUrl?.toString(),
     'renderingControlType': renderingControlType,
   };
@@ -63,6 +69,11 @@ class CastDevice {
           json['serviceType'] as String? ??
           'urn:schemas-upnp-org:service:AVTransport:1',
       udn: json['udn'] as String?,
+      connectionUrl: switch (json['connectionUrl']) {
+        String url when url.isNotEmpty => Uri.tryParse(url),
+        _ => null,
+      },
+      connectionType: json['connectionType'] as String?,
       renderingControlUrl: switch (json['renderingControlUrl']) {
         String url when url.isNotEmpty => Uri.tryParse(url),
         _ => null,
@@ -323,6 +334,7 @@ CastDevice? parseDeviceDescription(String xml, String location) {
   final renderingControl = renderingType.isEmpty
       ? null
       : _resolveUri(base, services[renderingType]!);
+  final connection = services.keys.where((type) => type.contains('ConnectionManager')).firstOrNull;
   final name = _unescape(_tag(xml, 'friendlyName'))?.trim();
   return CastDevice(
     name: name == null || name.isEmpty ? base.host : name,
@@ -332,6 +344,8 @@ CastDevice? parseDeviceDescription(String xml, String location) {
     location: base,
     controlUrl: control,
     serviceType: transportType,
+    connectionType: connection,
+    connectionUrl: connection == null ? null : _resolveUri(base, services[connection]!),
     renderingControlUrl: renderingControl,
     renderingControlType: renderingType.isEmpty ? null : renderingType,
   );
@@ -881,6 +895,88 @@ extension CastSessionPolling on CastSession {
   void invalidatePoll() => _readings[this] = null;
 }
 
+enum CastHdrMode {
+  auto('自动'), native('原生 HDR'), sdr('HDR 转 SDR');
+
+  const CastHdrMode(this.label);
+  final String label;
+}
+
+// Only use explicit renderer declarations. HEVC support alone says nothing
+// about the display, and an omitted capability is not a negative answer.
+class _HdrPolicy {
+  _HdrPolicy(this.device) {
+    try {
+      final values = jsonDecode(_file.readAsStringSync());
+      if (values is Map) {
+        mode = CastHdrMode.values.where((m) => m.name == values[_key]).firstOrNull ?? mode;
+      }
+    } on IOException {
+      // First run or unavailable profile.
+    } on FormatException {
+      // Keep automatic mode for malformed preferences.
+    }
+  }
+
+  final CastDevice device;
+  CastHdrMode mode = CastHdrMode.auto;
+  String? _sink;
+  String get _key => device.udn?.trim().isNotEmpty == true
+      ? device.udn!.trim() : '${device.host}/${device.model}';
+  File get _file => CastManager.instance.hdrPreferencesForTest ??
+      File.fromUri(CastManager._castDeviceFile().parent.uri.resolve('cast-hdr.json'));
+
+  void save() {
+    try {
+      final file = _file;
+      file.parent.createSync(recursive: true);
+      final values = file.existsSync() ? jsonDecode(file.readAsStringSync()) : {};
+      if (values is! Map) return;
+      values[_key] = mode.name;
+      final temp = File('${file.path}.$pid.tmp');
+      temp.writeAsStringSync(jsonEncode(values), flush: true);
+      temp.renameSync(file.path);
+    } on IOException {
+      // A profile write failure must not interrupt playback.
+    } on FormatException {
+      // Leave unreadable preferences intact.
+    }
+  }
+
+  Future<bool> convert(CastHdr hdr) async {
+    if (_sink == null) {
+      _sink = '';
+      final url = device.connectionUrl;
+      final type = device.connectionType;
+      if (url != null && url.host == device.host && type != null) {
+        final controller = DlnaController(device);
+        try {
+          final body = await controller._actionAt(url, type, 'GetProtocolInfo', {})
+              .timeout(const Duration(milliseconds: 1200));
+          _sink = _unescape(_tag(body, 'Sink'))?.toUpperCase() ?? '';
+        } catch (_) {
+          // Optional service, frequently missing on TV boxes.
+        } finally {
+          await controller.dispose();
+        }
+      }
+    }
+    return forceSdr;
+  }
+
+  bool get forceSdr {
+    if (mode != CastHdrMode.auto) return mode == CastHdrMode.sdr;
+    final sink = _sink ?? '';
+    return RegExp(r'\bSDR[ _-]ONLY\b|\bHDR=(?:0|FALSE)\b').hasMatch(sink) &&
+        !RegExp(r'HDR10|HLG|SMPTE2084').hasMatch(sink);
+  }
+
+  bool preserve(CastHdr? hdr) => mode == CastHdrMode.native ||
+      (mode == CastHdrMode.auto && (hdr == CastHdr.hlg
+          ? (_sink ?? '').contains('HLG')
+          : RegExp(r'HDR10|SMPTE2084').hasMatch(_sink ?? '')));
+}
+
 /// One active cast: the local media server plus the renderer session.
 class CastSession extends ChangeNotifier {
   CastSession._(
@@ -926,6 +1022,40 @@ class CastSession extends ChangeNotifier {
   }
 
   DlnaController _controller;
+  late _HdrPolicy _hdrPolicy = _HdrPolicy(device);
+  CastHdr? get sourceHdr => _server.hdr;
+  CastHdrMode get hdrMode => _hdrPolicy.mode;
+
+  Future<void> setHdrMode(CastHdrMode mode) async {
+    if (!active || switching || sourceHdr == null || mode == hdrMode) return;
+    final policy = _hdrPolicy;
+    final previous = policy.mode;
+    final volume = _lastVolume;
+    policy.mode = mode;
+    try {
+      final convert = policy.forceSdr ||
+          (_playbackSpeed != CastPlaybackSpeed.normal &&
+              transcodesVideo && !policy.preserve(sourceHdr));
+      if (convert != (_server.transcode?.toneMaps ?? false) ||
+          (_playbackSpeed == CastPlaybackSpeed.normal && transcodesVideo && !convert)) {
+        await _changeLocalStream(preferOriginal: !policy.forceSdr);
+        if (!active) return;
+        if (volume != null && identical(policy, _hdrPolicy)) {
+          try {
+            await _setVolume(volume);
+          } catch (_) {
+            // Some renderers do not implement volume control.
+          }
+        }
+      }
+      policy.save();
+    } catch (_) {
+      policy.mode = previous;
+      rethrow;
+    } finally {
+      if (active) notifyListeners();
+    }
+  }
   CastServer _server;
   VideoPlaylist? _playlist;
   final int Function(String)? _resumePosition;
@@ -1291,6 +1421,7 @@ class CastSession extends ChangeNotifier {
   }
 
   Future<Duration?> _changeLocalStream({
+    bool preferOriginal = false,
     Duration? position,
     CastTranscodeResolution? resolution,
   }) async {
@@ -1304,7 +1435,7 @@ class CastSession extends ChangeNotifier {
         _readPosition(),
         _readPaused(_controller, _lastTransport == 'PAUSED_PLAYBACK'),
       ).wait;
-      final previousPosition = current ?? Duration.zero;
+      final previousPosition = current ?? _lastPosition ?? Duration.zero;
       if (!active) return null;
       await _checkControl();
       final seekOriginal = _server.canSeekBytes;
@@ -1332,7 +1463,7 @@ class CastSession extends ChangeNotifier {
         previousPosition,
         paused,
         resolution: resolution,
-        tryOriginal: !transcodesVideo,
+        tryOriginal: preferOriginal || !transcodesVideo,
         remuxAtPosition: position != null,
         restoreOnError: seekOriginal && position != null,
       );
@@ -1590,16 +1721,24 @@ class CastSession extends ChangeNotifier {
   Future<CastServer> _startTranscodedStream(
     CastPlaybackSpeed speed,
     Duration position,
-    CastTranscodeResolution resolution,
-  ) => _server.transcodeFrom(
-    device.host,
-    CastTranscode(
+    CastTranscodeResolution resolution, {
+    bool? preserveHdr,
+  }) async {
+    final settings = CastTranscode(
+      hdr: sourceHdr,
+      preserveHdr: preserveHdr ?? _hdrPolicy.preserve(sourceHdr),
       start: position,
       rate: speed.rate,
       resolution: resolution,
       sourceDuration: _lastDuration,
-    ),
-  );
+    );
+    return _server.transcodeFrom(
+      device.host,
+      resolution == CastTranscodeResolution.source
+          ? settings.withSourceFormat(await videoFormat)
+          : settings,
+    );
+  }
 
   Future<void> _replaceLocalStream(
     CastPlaybackSpeed speed,
@@ -1622,7 +1761,7 @@ class CastSession extends ChangeNotifier {
     var changingRenderer = restoreOnError;
     try {
       Duration? resumedAt;
-      if (normal || tryOriginal) {
+      if ((normal || tryOriginal) && !(sourceHdr != null && _hdrPolicy.forceSdr)) {
         var remux = remuxAtPosition;
         try {
           while (active) {
@@ -1663,7 +1802,9 @@ class CastSession extends ChangeNotifier {
         try {
           next = await _startTranscodedStream(speed, position, nextResolution);
         } catch (_) {
-          throw CastTranscodeFailed('电脑无法生成倍速视频');
+          throw CastTranscodeFailed(sourceHdr == null
+              ? '电脑无法生成倍速视频'
+              : '电脑无法转换 HDR 视频，请尝试切换 HDR 模式');
         }
         if (!active) return;
         changingRenderer = true;
@@ -1760,6 +1901,7 @@ class CastSession extends ChangeNotifier {
                 _playbackSpeed,
                 position,
                 transcode.resolution,
+                preserveHdr: transcode.preserveHdr,
               );
       }
       final speed = _rendererSpeed;
@@ -1872,6 +2014,9 @@ class CastSession extends ChangeNotifier {
       final speed = _playbackSpeed;
       final original = await CastServer.start(
         media: item.path,
+        hdrPolicy: _hdrPolicy.convert,
+        hdrRate: speed.rate,
+        hdrResolution: _transcodeResolution,
         page: '',
         title: item.name,
         host: device.host,
@@ -1885,13 +2030,14 @@ class CastSession extends ChangeNotifier {
       Duration? duration;
       Duration? resumedAt;
       try {
+        final toneMapped = original.transcode?.toneMaps == true;
         resumedAt = await _playServer(
           original,
           item.name,
           resume,
           false,
-          speed: speed,
-          verifySpeed: speed != CastPlaybackSpeed.normal,
+          speed: toneMapped ? CastPlaybackSpeed.normal : speed,
+          verifySpeed: !toneMapped && speed != CastPlaybackSpeed.normal,
         );
       } on CastPlaybackSpeedUnsupported {
         format = await probeCastVideo(item.path, remote: false);
@@ -1902,10 +2048,12 @@ class CastSession extends ChangeNotifier {
           device.host,
           CastTranscode(
             start: start,
+            hdr: original.hdr,
+            preserveHdr: _hdrPolicy.preserve(original.hdr),
             rate: speed.rate,
             resolution: _transcodeResolution,
             sourceDuration: duration,
-          ),
+          ).withSourceFormat(format),
         );
         try {
           if (!active) return;
@@ -2031,8 +2179,11 @@ class CastSession extends ChangeNotifier {
         _readPaused(previousController, _lastTransport == 'PAUSED_PLAYBACK'),
       ).wait;
       await _checkControl();
+      final policy = _HdrPolicy(device);
       final server = await previousServer.forDevice(
         device.host,
+        hdrPolicy: policy.convert,
+        hdrResolution: _transcodeResolution,
         position: position,
         remux: previousServer.isIndexed,
         indexCopy: previousServer.isIndexed,
@@ -2063,6 +2214,7 @@ class CastSession extends ChangeNotifier {
         stopPrevious = false;
       }
       _controller = controller;
+      _hdrPolicy = policy;
       _rejoined = false;
       _anotherTrack = _lastTrackVerified = false;
       _foreignSample = null;
@@ -2402,6 +2554,9 @@ class CastManager {
 
   static final CastManager instance = CastManager._();
 
+  @visibleForTesting
+  File? hdrPreferencesForTest;
+
   CastTranscodeResolution defaultResolution = CastTranscodeResolution.source;
   bool restoreSpeed = true;
   bool restoreVolume = true;
@@ -2545,8 +2700,11 @@ class CastManager {
       settings = current._playbackSettings;
       preparation?.report('正在检查视频格式…');
     }
+    final policy = _HdrPolicy(device);
     var server = await CastServer.start(
       media: media,
+      hdrPolicy: !webVideo && page.isEmpty && isWindowsVideoFileName(media) ? policy.convert : null,
+      hdrResolution: initialResolution ?? defaultResolution,
       page: page,
       title: title,
       host: device.host,
@@ -2647,6 +2805,7 @@ class CastManager {
       savePlayback: savePlayback,
       onPlaybackStarted: onPlaybackStarted,
     );
+    session._hdrPolicy = policy;
     _session = session;
     session._notifyPlaybackStarted();
     if (settings != null && (restoreSpeed || restoreVolume)) {

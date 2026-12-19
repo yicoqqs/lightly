@@ -10,7 +10,7 @@ import 'desktop_paths.dart';
 enum CastTranscodeResolution { compatible, source }
 
 class CastTranscode {
-  static const encodedFrameRate = 30;
+  static const compatibleFrameRate = 30.0;
   static const compatibleWidth = 1280;
   static const compatibleHeight = 720;
 
@@ -21,6 +21,9 @@ class CastTranscode {
     this.copyVideo = false,
     this.copyAudio = false,
     this.sourceDuration,
+    this.sourceFrameRate,
+    this.hdr,
+    this.preserveHdr = false,
   });
 
   final Duration start;
@@ -29,8 +32,33 @@ class CastTranscode {
   final bool copyVideo;
   final bool copyAudio;
   final Duration? sourceDuration;
+  final double? sourceFrameRate;
+  final CastHdr? hdr;
+  final bool preserveHdr;
+  bool get toneMaps => !copyVideo && hdr != null && !preserveHdr;
 
-  int? get videoFrameRate => copyVideo ? null : encodedFrameRate;
+  double? get videoFrameRate {
+    if (copyVideo) return null;
+    final fps = sourceFrameRate;
+    if (resolution == CastTranscodeResolution.source &&
+        fps != null && fps.isFinite && fps > 0) {
+      return fps;
+    }
+    return compatibleFrameRate;
+  }
+
+  CastTranscode withSourceFormat(CastVideoFormat? format) => CastTranscode(
+    start: start,
+    rate: rate,
+    resolution: resolution,
+    copyVideo: copyVideo,
+    copyAudio: copyAudio,
+    hdr: hdr,
+    preserveHdr: preserveHdr,
+    sourceDuration: sourceDuration ?? format?.duration,
+    sourceFrameRate: format?.fps ?? compatibleFrameRate,
+  );
+
   int? get maxVideoWidth =>
       !copyVideo && resolution == CastTranscodeResolution.compatible
       ? compatibleWidth
@@ -121,7 +149,20 @@ class _CastEncoder {
     }
     final rate = settings.rate;
     final compatible = settings.resolution == CastTranscodeResolution.compatible;
-    final filter = 'setpts=PTS/$rate,fps=${CastTranscode.encodedFrameRate}';
+    // Speed changes the timeline, not the target frame rate. Keep fractional
+    // rates for FFmpeg and round only the number of frames in a one-second GOP.
+    final fps = settings.videoFrameRate;
+    var filter = 'setpts=PTS/$rate,fps=$fps';
+    final nativeHdr = settings.hdr != null && settings.preserveHdr;
+    if (settings.toneMaps) {
+      // Linearize PQ/HLG before mapping highlights and converting to Rec.709.
+      filter += ',zscale=pin=bt2020:min=bt2020nc:tin=${settings.hdr!.transfer}'
+          ':t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,'
+          'tonemap=tonemap=mobius:desat=2,'
+          'zscale=t=bt709:m=bt709:r=limited:dither=error_diffusion,'
+          'format=yuv420p,sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA,'
+          'sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL';
+    }
     final maxWidth = settings.maxVideoWidth;
     return Process.start(ffmpegExecutable, [
       '-hide_banner', '-loglevel', 'error', '-nostdin',
@@ -129,20 +170,31 @@ class _CastEncoder {
       if (settings.copyVideo) '-noaccurate_seek',
       '-protocol_whitelist', 'file', '-i', media,
       '-map', '0:V:0', '-map', audioStream == null ? '0:a:0?' : '0:$audioStream',
-      if (settings.copyVideo) ...['-c:v', 'copy'] else ...[
+      if (fps == null) ...['-c:v', 'copy'] else ...[
         '-vf',
         maxWidth != null
             ? "$filter,scale=w='min($maxWidth,iw)'"
                 ":h='min(${CastTranscode.compatibleHeight},ih)'"
                 ':force_original_aspect_ratio=decrease:force_divisible_by=2'
             : filter,
-        '-c:v', 'libx264', '-preset', compatible ? 'veryfast' : 'superfast',
-        '-tune', 'zerolatency', '-pix_fmt', 'yuv420p',
-        '-profile:v', compatible ? 'baseline' : 'high',
-        if (compatible) ...['-level:v', '3.1'],
-        // An IDR with its own headers lets the TV recover quickly after tuning in.
-        '-g', '30', '-refs', '1',
-        '-x264-params', 'scenecut=0:repeat-headers=1:aud=1:sliced-threads=0',
+        if (nativeHdr) ...[
+          '-c:v', 'libx265', '-preset', 'ultrafast', '-tune', 'zerolatency',
+          '-pix_fmt', 'yuv420p10le', '-color_primaries', 'bt2020',
+          '-color_trc', settings.hdr!.transfer, '-colorspace', 'bt2020nc',
+          '-x265-params', 'repeat-headers=1:log-level=error',
+        ] else ...[
+          if (settings.toneMaps) ...[
+            '-color_primaries', 'bt709', '-color_trc', 'bt709',
+            '-colorspace', 'bt709', '-color_range', 'tv',
+          ],
+          '-c:v', 'libx264', '-preset', compatible ? 'veryfast' : 'superfast',
+          '-tune', 'zerolatency', '-pix_fmt', 'yuv420p',
+          '-profile:v', compatible ? 'baseline' : 'high',
+          if (compatible) ...['-level:v', '3.1'],
+          // An IDR with its own headers lets the TV recover quickly after tuning in.
+          '-g', max(1, fps.round()).toString(), '-refs', '1',
+          '-x264-params', 'scenecut=0:repeat-headers=1:aud=1:sliced-threads=0',
+        ],
         '-crf', '20',
         '-maxrate', compatible ? '5M' : '24M',
         '-bufsize', compatible ? '5M' : '24M',
@@ -250,15 +302,21 @@ class CastServer {
     Map<String, String> upstreamHeaders = const {},
     String? upstreamProxy,
     CastTranscode? transcode,
+    FutureOr<bool> Function(CastHdr)? hdrPolicy,
+    CastTranscodeResolution hdrResolution = CastTranscodeResolution.source,
     Duration? position,
+    double hdrRate = 1,
     bool indexCopy = false,
     CastPreparation? preparation,
   }) async {
-    final tracks = page.isEmpty && media.toLowerCase().endsWith('.mkv')
+    final tracks = page.isEmpty && File(media).isAbsolute &&
+        (hdrPolicy != null || media.toLowerCase().endsWith('.mkv') || transcode != null)
         ? await probeCastLocalTracks(media)
         : null;
     final settings = transcode ??
-        await _normalStream(media, tracks, position, remux: false);
+        await _hdrStream(tracks, hdrPolicy, position, hdrResolution, rate: hdrRate) ??
+        await _normalStream(media, media.toLowerCase().endsWith('.mkv') ? tracks : null,
+            position, remux: false);
     return _start(
       media: media,
       page: page,
@@ -271,6 +329,26 @@ class CastServer {
       localTracks: tracks,
       indexCopy: indexCopy,
       preparation: preparation,
+    );
+  }
+
+  CastHdr? get hdr => _localTracks?.hdr;
+
+  static Future<CastTranscode?> _hdrStream(
+    CastLocalTracks? tracks,
+    FutureOr<bool> Function(CastHdr)? policy,
+    Duration? position,
+    CastTranscodeResolution resolution, {
+    double rate = 1,
+  }) async {
+    final hdr = tracks?.hdr;
+    if (hdr == null || policy == null || !await policy(hdr)) return null;
+    return CastTranscode(
+      start: position ?? Duration.zero,
+      rate: rate,
+      resolution: resolution,
+      hdr: hdr,
+      sourceDuration: tracks?.duration,
     );
   }
 
@@ -314,6 +392,12 @@ class CastServer {
     CastPreparation? preparation,
   }) async {
     preparation?.check();
+    if (transcode != null && !transcode.copyVideo &&
+        transcode.resolution == CastTranscodeResolution.source &&
+        transcode.sourceFrameRate == null) {
+      transcode = transcode.withSourceFormat(await probeCastVideo(media, remote: false));
+      preparation?.check();
+    }
     final localAddress = await _resolveLocalAddress(host);
     preparation?.check();
     final server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
@@ -407,18 +491,16 @@ class CastServer {
   Future<CastServer> forDevice(
     String host, {
     Duration? position,
+    FutureOr<bool> Function(CastHdr)? hdrPolicy,
+    CastTranscodeResolution hdrResolution = CastTranscodeResolution.source,
     bool remux = false,
     bool indexCopy = false,
     CastPreparation? preparation,
   }) async {
     final tracks = _localTracks ??
         (remux ? await probeCastLocalTracks(_media) : null);
-    final settings = await _normalStream(
-      _media,
-      tracks,
-      position,
-      remux: remux,
-    );
+    final settings = await _hdrStream(tracks, hdrPolicy, position, hdrResolution) ??
+        await _normalStream(_media, tracks, position, remux: remux);
     return _forMedia(host, settings, tracks, indexCopy: indexCopy, preparation: preparation);
   }
 
@@ -562,7 +644,8 @@ class CastServer {
   };
 
   static String _mediaName(String title, String media) {
-    final mediaPath = Uri.tryParse(media)?.path ?? media;
+    // A # in a local filename is part of the path, not a URI fragment.
+    final mediaPath = File(media).isAbsolute ? media : Uri.tryParse(media)?.path ?? media;
     final mediaExtension = mediaPath.contains('.')
         ? mediaPath.split('.').last.toLowerCase()
         : '';

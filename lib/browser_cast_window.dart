@@ -466,34 +466,68 @@ class _DesktopCasting {
     if (current.diagnostics.reconnecting) '正在重连',
   ].join(' · ');
 
+  // CEF and the video player are native windows above Flutter. Keep the
+  // entire hint beside the button, inside the toolbar or the shorter tab row.
+  static Offset _tipPosition(TooltipPositionContext layout) {
+    final left = layout.target.dx - layout.targetSize.width / 2;
+    return Offset(
+      (left - 6 - layout.tooltipSize.width).clamp(4.0, double.infinity),
+      layout.target.dy - layout.tooltipSize.height / 2,
+    );
+  }
+
   Widget button(int tabId) {
     final current = session;
     if (current == null) {
-      return IconButton(
-        tooltip: interrupted == null ? '投屏管理' : '继续上次投屏',
-        visualDensity: VisualDensity.compact,
-        color: BrowserChrome.ink,
-        icon: Badge(
-          isLabelVisible: interrupted != null,
-          child: const Icon(Icons.cast, size: 18),
+      return Tooltip(
+        message: interrupted == null ? '投屏管理' : '继续上次投屏',
+        positionDelegate: _tipPosition,
+        child: IconButton(
+          visualDensity: VisualDensity.compact,
+          color: BrowserChrome.ink,
+          icon: Badge(
+            isLabelVisible: interrupted != null,
+            child: const Icon(Icons.cast, size: 18),
+          ),
+          onPressed: () => unawaited(openHub(tabId)),
         ),
-        onPressed: () => unawaited(openHub(tabId)),
       );
     }
     return ListenableBuilder(
       listenable: current,
-      builder: (_, _) => IconButton(
-        tooltip: [
-          '投屏遥控 · ${current.device.name}',
-          current.title,
-          _progress(current),
-        ].where((line) => line.isNotEmpty).join('\n'),
+      child: IconButton(
         visualDensity: VisualDensity.compact,
         color: const Color(0xffbb2434),
         icon: const Icon(Icons.cast_connected, size: 19),
         onPressed: () =>
             home._openCastRemote(window: home._detachedTabs[tabId]),
       ),
+      builder: (_, button) {
+        final device = current.device.name;
+        final title = current.title;
+        final progress = _progress(current);
+        return RawTooltip(
+          semanticsTooltip: [
+            '投屏遥控 · $device',
+            if (title.isNotEmpty) title,
+            if (progress.isNotEmpty) progress,
+          ].join('\n'),
+          ignorePointer: true,
+          positionDelegate: _tipPosition,
+          tooltipBuilder: (_, animation) => FadeTransition(
+            opacity: animation,
+            child: LayoutBuilder(
+              builder: (_, bounds) => _CastToolbarTip(
+                width: (bounds.maxWidth / 2).clamp(0.0, 380.0),
+                device: device,
+                title: title,
+                progress: progress,
+              ),
+            ),
+          ),
+          child: button!,
+        );
+      },
     );
   }
 
@@ -763,6 +797,75 @@ class _DesktopCasting {
           ),
           Expanded(child: content),
         ],
+      ),
+    );
+  }
+}
+
+class _CastToolbarTip extends StatelessWidget {
+  const _CastToolbarTip({
+    required this.width,
+    required this.device,
+    required this.title,
+    required this.progress,
+  });
+
+  final double width;
+  final String device;
+  final String title;
+  final String progress;
+
+  @override
+  Widget build(BuildContext context) {
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxHeight: 40),
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Container(
+          width: width,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          decoration: BoxDecoration(
+            color: const Color(0xff393344),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: DefaultTextStyle(
+            style: Theme.of(context).textTheme.bodySmall!.copyWith(
+              fontSize: 12,
+              height: 1.3,
+              color: Colors.white,
+            ),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(width < 300 ? device : '投屏遥控 · $device'),
+                    ),
+                    if (progress.isNotEmpty) ...[
+                      const SizedBox(width: 8),
+                      ConstrainedBox(
+                        constraints: BoxConstraints(maxWidth: width * .58),
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text(
+                            progress,
+                            style: const TextStyle(color: Color(0xffe2d6ff)),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                if (title.isNotEmpty)
+                  Text(title.replaceAll(RegExp(r'\s+'), ' ')),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

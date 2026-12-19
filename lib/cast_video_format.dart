@@ -17,15 +17,26 @@ bool hasCastVideoDetails(CastVideoFormat? format) =>
         format.fps != null ||
         format.bitrate != null);
 
+enum CastHdr {
+  pq('smpte2084', 'HDR (PQ)'),
+  hlg('arib-std-b67', 'HDR (HLG)');
+
+  const CastHdr(this.transfer, this.label);
+  final String transfer;
+  final String label;
+}
+
 class CastLocalTracks {
   const CastLocalTracks(
     this.audioStream,
     this.audioCodec,
     this.videoCodec,
     this.startTimestamp,
-    this.duration,
-  );
+    this.duration, {
+    this.hdr,
+  });
 
+  final CastHdr? hdr;
   final int? audioStream;
   final String? audioCodec;
   final String? videoCodec;
@@ -65,7 +76,7 @@ Future<CastLocalTracks?> probeCastLocalTracks(String source) async {
   if (!File(source).isAbsolute) return null;
   final json = await _probeCastMedia(source, [
     '-show_entries',
-    'stream=index,codec_name,codec_type:'
+    'stream=index,codec_name,codec_type,color_transfer:'
         'stream_disposition=default,attached_pic:format=start_time,duration',
   ], remote: false);
   if (json == null) return null;
@@ -92,6 +103,7 @@ Future<CastLocalTracks?> probeCastLocalTracks(String source) async {
     length == null || length <= 0
         ? null
         : Duration(microseconds: (length * 1000000).round()),
+    hdr: CastHdr.values.where((h) => h.transfer == picture?['color_transfer']).firstOrNull,
   );
 }
 

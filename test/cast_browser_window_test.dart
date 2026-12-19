@@ -9,6 +9,7 @@ import 'package:clear_download/cast_window_dialogs.dart';
 import 'package:clear_download/dlna_cast.dart';
 import 'package:clear_download/native_dialog.dart';
 import 'package:clear_download/video_playback_records.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -106,6 +107,9 @@ class _Window {
         title: 'movie.mp4',
       );
     }, _LoopbackHttp());
+    // FFprobe uses real process I/O and a timeout. Resolve it before the
+    // widget test installs its fake clock, even for this invalid fixture.
+    await session.videoFormat;
   }
 
   Future<CastSession> open(WidgetTester driver) async {
@@ -174,6 +178,48 @@ void main() {
     window = _Window();
     await window.start().timeout(const Duration(seconds: 8));
   });
+
+  testWidgets(
+    'cast hint stays beside the button above the native page at narrow widths',
+    (tester) async {
+      await window.preferences.setEnabled(CastOption.autoOpenRemote, false);
+      await tester.runAsync(window.session.positionInfo);
+      await window.open(tester);
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer();
+      final device = find.textContaining('测试电视');
+      for (final width in [1200.0, 500.0]) {
+        await tester.binding.setSurfaceSize(Size(width, 800));
+        await tester.pumpAndSettle();
+        final button = tester.getRect(window.toolbar);
+        final beforeHover = window.native.length;
+        await mouse.moveTo(button.center);
+        await tester.pumpAndSettle();
+        expect(device, findsOneWidget);
+        expect(find.text('movie.mp4'), findsOneWidget);
+        expect(find.textContaining('20:00 · 倍速 1×'), findsOneWidget);
+        final hint = tester.getRect(
+          find
+              .ancestor(of: device, matching: find.byType(FadeTransition))
+              .first,
+        );
+        expect(hint.left, greaterThanOrEqualTo(0));
+        expect(hint.right, lessThan(button.left));
+        // The native web view starts at 42 + 46 when bookmarks are hidden.
+        expect(hint.top, greaterThanOrEqualTo(42));
+        expect(hint.bottom, lessThanOrEqualTo(88));
+        await mouse.moveTo(const Offset(2, 2));
+        await tester.pumpAndSettle();
+        expect(device, findsNothing);
+        expectPageNotParked(window.native.skip(beforeHover));
+      }
+      await mouse.removePointer();
+      await window.stop();
+      await window.until(() => window.lastState['active'] == false);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    skip: !Platform.isWindows,
+  );
 
   testWidgets('remote tab, window close and tray resume keep the same cast', (
     tester,

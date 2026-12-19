@@ -1,6 +1,6 @@
 ﻿param(
     [ValidatePattern('^(?:lightly|clear-download)-[a-z0-9.-]+$')]
-    [string]$StageName = 'lightly-1.0.2-cef-windows',
+    [string]$StageName = 'lightly-1.0.3-cef-windows',
     [switch]$UseLocalBuild
 )
 

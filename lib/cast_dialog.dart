@@ -737,73 +737,160 @@ class _CastRemotePageState extends State<CastRemotePage> {
   String _metric(double value) =>
       value.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
 
-  Widget _menuLabel(IconData icon, String label) => Padding(
-    padding: const EdgeInsets.all(8),
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(icon, size: 18),
-        const SizedBox(width: 6),
-        Text(label),
-        const Icon(Icons.arrow_drop_down, size: 20),
-      ],
-    ),
-  );
-
-  Widget _speedControls(CastSession session, bool busy) => Wrap(
-    alignment: WrapAlignment.center,
-    children: [
-      PopupMenuButton<CastPlaybackSpeed>(
-        tooltip: '调整投屏倍速',
-        enabled: !busy,
-        initialValue: session.playbackSpeed,
-        onSelected: (speed) => _run(
-          () => session.setPlaybackSpeed(speed),
-          status: '正在切换到 ${speed.label}…',
-          error: '无法调整投屏倍速，请重试',
-        ),
-        itemBuilder: (_) => [
-          for (final speed in CastPlaybackSpeed.values)
-            CheckedPopupMenuItem(
-              value: speed,
-              checked: speed == session.playbackSpeed,
-              child: Text(speed.label),
+  Widget _remoteMenu<T extends Enum>({
+    required IconData icon,
+    required String tooltip,
+    required String label,
+    required T current,
+    required List<T> choices,
+    required String Function(T) title,
+    required ValueChanged<T> onSelected,
+    required bool busy,
+    double width = 148,
+  }) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final foreground = busy ? theme.disabledColor : colors.onSurfaceVariant;
+    final radius = BorderRadius.circular(12);
+    return PopupMenuButton<T>(
+      tooltip: tooltip,
+      enabled: !busy,
+      position: PopupMenuPosition.under,
+      offset: const Offset(0, 5),
+      borderRadius: radius,
+      menuPadding: const EdgeInsets.all(5),
+      constraints: BoxConstraints(minWidth: width, maxWidth: 260),
+      color: colors.surfaceContainerLowest,
+      surfaceTintColor: Colors.transparent,
+      elevation: 6,
+      shadowColor: colors.shadow.withValues(alpha: 0.3),
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(color: colors.outlineVariant),
+      ),
+      onSelected: (value) {
+        if (value != current) onSelected(value);
+      },
+      itemBuilder: (_) => [
+        for (final value in choices)
+          PopupMenuItem<T>(
+            value: value,
+            height: 40,
+            padding: EdgeInsets.zero,
+            child: Semantics(
+              selected: current == value,
+              child: Ink(
+                decoration: BoxDecoration(
+                  borderRadius: radius,
+                  color: current == value ? colors.primaryContainer : null,
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          title(value),
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: current == value ? colors.onPrimaryContainer : colors.onSurface,
+                            fontWeight: current == value ? FontWeight.w600 : FontWeight.w400,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      SizedBox.square(
+                        dimension: 18,
+                        child: current == value
+                            ? Icon(Icons.check_rounded, size: 18, color: colors.onPrimaryContainer)
+                            : null,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             ),
-        ],
-        child: _menuLabel(
-          Icons.speed,
-          '倍速 ${session.playbackSpeed.label}',
+          ),
+      ],
+      child: Ink(
+        decoration: BoxDecoration(
+          color: colors.surfaceContainerLow,
+          border: Border.all(color: colors.outlineVariant),
+          borderRadius: radius,
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 16, color: foreground),
+            const SizedBox(width: 4),
+            Text(label, style: theme.textTheme.labelMedium?.copyWith(color: foreground)),
+            const SizedBox(width: 2),
+            Icon(Icons.keyboard_arrow_down_rounded, size: 16, color: foreground),
+          ],
         ),
       ),
-      PopupMenuButton<CastTranscodeResolution>(
-        tooltip: '调整转码分辨率',
-        enabled: !busy,
-        initialValue: session.transcodeResolution,
-        onSelected: (resolution) => _run(
-          () => session.setTranscodeResolution(resolution),
-          status: '正在应用转码分辨率…',
-          error: '无法切换转码分辨率，请重试',
+    );
+  }
+
+  Widget _speedControls(CastSession session, bool busy) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 5),
+    child: Wrap(
+      alignment: WrapAlignment.center,
+      spacing: 6,
+      runSpacing: 6,
+      children: [
+        _remoteMenu<CastPlaybackSpeed>(
+          icon: Icons.speed_rounded,
+          tooltip: '调整投屏倍速',
+          label: '倍速 ${session.playbackSpeed.label}',
+          current: session.playbackSpeed,
+          choices: CastPlaybackSpeed.values,
+          title: (speed) => speed.label,
+          busy: busy,
+          width: 122,
+          onSelected: (speed) => _run(
+            () => session.setPlaybackSpeed(speed),
+            status: '正在切换到 ${speed.label}…',
+            error: '无法调整投屏倍速，请重试',
+          ),
         ),
-        itemBuilder: (_) => [
-          for (final resolution in CastTranscodeResolution.values)
-            CheckedPopupMenuItem(
-              value: resolution,
-              checked: resolution == session.transcodeResolution,
-              child: Text(switch (resolution) {
-                CastTranscodeResolution.compatible => '兼容模式（最高 720p）',
-                CastTranscodeResolution.source => '原分辨率',
-              }),
-            ),
-        ],
-        child: _menuLabel(
-          Icons.high_quality_outlined,
-          switch (session.transcodeResolution) {
-            CastTranscodeResolution.compatible => '兼容 720p',
+        _remoteMenu<CastTranscodeResolution>(
+          icon: Icons.high_quality_outlined,
+          tooltip: '调整转码分辨率',
+          label: session.transcodeResolution == CastTranscodeResolution.source
+              ? '原分辨率' : '兼容 720p',
+          current: session.transcodeResolution,
+          choices: CastTranscodeResolution.values,
+          title: (resolution) => switch (resolution) {
+            CastTranscodeResolution.compatible => '兼容模式（最高 720p）',
             CastTranscodeResolution.source => '原分辨率',
           },
+          busy: busy,
+          width: 212,
+          onSelected: (resolution) => _run(
+            () => session.setTranscodeResolution(resolution),
+            status: '正在应用转码分辨率…',
+            error: '无法切换转码分辨率，请重试',
+          ),
         ),
-      ),
-    ],
+        if (session.sourceHdr != null)
+          _remoteMenu<CastHdrMode>(
+            icon: Icons.hdr_on_rounded,
+            tooltip: 'HDR 模式',
+            label: session.hdrMode.label,
+            current: session.hdrMode,
+            choices: CastHdrMode.values,
+            title: (mode) => mode.label,
+            busy: busy,
+            onSelected: (mode) => _run(
+              () => session.setHdrMode(mode),
+              status: '正在切换 HDR 模式…',
+              error: '无法切换 HDR 模式，请重试',
+            ),
+          ),
+      ],
+    ),
   );
 
   Widget _sourceFormat(CastSession session, TextStyle? style) =>
@@ -896,13 +983,15 @@ class _CastRemotePageState extends State<CastRemotePage> {
           Builder(builder: (_) => _sourceFormat(session, style)),
         const SizedBox(height: 8),
         Text('推送输出', style: theme.textTheme.labelMedium),
+        if (session.sourceHdr case final hdr?)
+          Text('色彩  ${hdr.label} → ${transcode?.toneMaps == true ? 'SDR (BT.709)' : hdr.label}', style: style),
         Text(
           configuredFps == null
               ? streamDescription
               : '${configuredWidth == null
                     ? '保留源分辨率'
                     : '最高 $configuredWidth × ${CastTranscode.compatibleHeight}，保持比例'}'
-                    ' · $configuredFps fps',
+                    ' · ${_metric(configuredFps)} fps',
           style: style,
         ),
         if (speed != null && speed.isFinite && speed > 0)

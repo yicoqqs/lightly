@@ -4,8 +4,54 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:clear_download/cast_server.dart';
+import 'package:clear_download/cast_video_format.dart';
 
 void main() {
+  for (final hdr in CastHdr.values) {
+    test('maps ${hdr.name} to Rec.709 and preserves native HDR at 2x', () async {
+      final dir = await Directory.systemTemp.createTemp('cast-hdr-');
+      addTearDown(() => dir.delete(recursive: true));
+      final file = File.fromUri(dir.uri.resolve('hdr.mp4'));
+      final sample = await Process.run('ffmpeg', [
+        '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=60',
+        '-t', '2', '-pix_fmt', 'yuv420p10le', '-c:v', 'libx265',
+        '-preset', 'ultrafast', '-color_trc', hdr.transfer,
+        '-color_primaries', 'bt2020', '-colorspace', 'bt2020nc', file.path,
+      ]);
+      expect(sample.exitCode, 0, reason: '${sample.stderr}');
+      for (final native in [false, true]) {
+        final server = await CastServer.start(
+          media: file.path, page: '', title: 'hdr', host: '127.0.0.1',
+          hdrPolicy: (_) => true,
+          transcode: native ? CastTranscode(
+            start: Duration.zero, rate: 2, hdr: hdr, preserveHdr: true,
+            resolution: CastTranscodeResolution.source,
+          ) : null,
+        );
+        addTearDown(server.close);
+        expect(server.hdr, hdr);
+        final client = HttpClient();
+        addTearDown(() => client.close(force: true));
+        final output = File.fromUri(dir.uri.resolve('out-$native.ts'));
+        final response = await (await client.getUrl(Uri.parse(server.playUrl))).close();
+        await response.pipe(output.openWrite());
+        final probe = await Process.run('ffprobe', [
+          '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+          'stream=color_transfer,color_space,color_primaries,r_frame_rate,pix_fmt',
+          '-of', 'json', output.path,
+        ]);
+        expect(probe.exitCode, 0, reason: '${probe.stderr}');
+        expect(jsonDecode(probe.stdout)['streams'].single, {
+          'color_transfer': native ? hdr.transfer : 'bt709',
+          'color_space': native ? 'bt2020nc' : 'bt709',
+          'color_primaries': native ? 'bt2020' : 'bt709',
+          'r_frame_rate': '60/1',
+          'pix_fmt': native ? 'yuv420p10le' : 'yuv420p',
+        });
+      }
+    }, skip: Platform.environment['LIGHTLY_TEST_TRANSCODE'] != '1');
+  }
+
   test('parses range headers', () {
     expect(CastServer.parseRangeForTest(null, 1000), (0, 1000));
     expect(CastServer.parseRangeForTest('bytes=0-99', 1000), (0, 100));
@@ -19,7 +65,7 @@ void main() {
   test('serves a local file with range requests', () async {
     final directory = await Directory.systemTemp.createTemp('cast-test');
     addTearDown(() => directory.delete(recursive: true));
-    final file = File('${directory.path}/video.mp4');
+    final file = File('${directory.path}/video#60.mov');
     final bytes = List<int>.generate(1000, (index) => index % 256);
     await file.writeAsBytes(bytes);
 
@@ -30,6 +76,8 @@ void main() {
       host: '127.0.0.1',
     );
     addTearDown(server.close);
+    expect(server.playUrl, endsWith('.mov'));
+    expect(server.contentType, 'video/quicktime');
 
     final client = HttpClient();
     addTearDown(() => client.close(force: true));
@@ -81,25 +129,30 @@ void main() {
       ? 'Requires FFmpeg on PATH'
       : false);
 
-  test('4K double-speed transcode serves a live stream without TV seeking', () async {
-    final directory = await Directory.systemTemp.createTemp('cast-4k-');
+  Future<void> checkDoubleSpeedStream({
+    required String frameRate,
+    int width = 320,
+    int height = 180,
+    CastTranscodeResolution resolution = CastTranscodeResolution.source,
+  }) async {
+    final directory = await Directory.systemTemp.createTemp('cast-fps-');
     addTearDown(() => directory.delete(recursive: true));
     final source = File.fromUri(directory.uri.resolve('source.mp4'));
     final sample = await Process.run('ffmpeg', [
-      '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=3840x2160:rate=12',
+      '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=${width}x$height:rate=$frameRate',
       '-t', '2', '-c:v', 'libx264', '-preset', 'ultrafast', source.path,
     ]);
     expect(sample.exitCode, 0, reason: '${sample.stderr}');
     final server = await CastServer.start(
       media: source.path,
       page: '',
-      title: '4K',
+      title: 'double speed',
       host: '127.0.0.1',
-      transcode: const CastTranscode(
+      transcode: CastTranscode(
         start: Duration.zero,
         rate: 2.0,
-        resolution: CastTranscodeResolution.source,
-        sourceDuration: Duration(seconds: 2),
+        resolution: resolution,
+        sourceDuration: const Duration(seconds: 2),
       ),
     );
     addTearDown(server.close);
@@ -120,9 +173,9 @@ void main() {
     expect(probe.exitCode, 0, reason: '${probe.stderr}');
     final metadata = jsonDecode(probe.stdout as String) as Map;
     expect((metadata['streams'] as List).single, {
-      'width': 3840,
-      'height': 2160,
-      'r_frame_rate': '30/1',
+      'width': width,
+      'height': height,
+      'r_frame_rate': resolution == CastTranscodeResolution.source ? frameRate : '30/1',
     });
     expect(
       double.parse((metadata['format'] as Map)['duration'] as String),
@@ -136,6 +189,18 @@ void main() {
     expect(head.headers.value('TimeSeekRange.dlna.org'), isNull);
     await head.drain<void>();
     expect(server.remoteSeek, isNull);
+  }
+
+  group('double-speed live transcode', () {
+    test('keeps 4K 60 fps without TV seeking', () => checkDoubleSpeedStream(
+      frameRate: '60/1', width: 3840, height: 2160,
+    ));
+    test('preserves fractional source frame rates', () => checkDoubleSpeedStream(
+      frameRate: '24000/1001',
+    ));
+    test('keeps compatibility mode at 30 fps', () => checkDoubleSpeedStream(
+      frameRate: '60/1', resolution: CastTranscodeResolution.compatible,
+    ));
   }, skip: Platform.environment['LIGHTLY_TEST_TRANSCODE'] != '1'
       ? 'Requires FFmpeg and FFprobe on PATH'
       : false);

@@ -1398,13 +1398,15 @@ void main() {
     final sourceResolutionStream = await captureStream(session.mediaUrl);
     final dimensions = await Process.run('ffprobe', [
       '-v', 'error', '-select_streams', 'v:0',
-      '-show_entries', 'stream=width,height', '-of', 'json',
+      '-show_entries', 'stream=width,height,r_frame_rate', '-of', 'json',
       sourceResolutionStream.path,
     ]);
     expect(dimensions.exitCode, 0, reason: '${dimensions.stderr}');
     final sourcePicture = (jsonDecode(dimensions.stdout as String)['streams'] as List).single;
     expect(sourcePicture, containsPair('width', 1440));
     expect(sourcePicture, containsPair('height', 800));
+    expect(sourcePicture, containsPair('r_frame_rate', '60/1'));
+    expect(session.streamTranscode?.videoFrameRate, 60);
     await session.resume();
     rejectSeek = false;
     applySeek = true;
@@ -1420,6 +1422,7 @@ void main() {
     );
     expect(session.mediaUrl, isNot(beforeSeek));
     final afterSeek = await captureStream(session.mediaUrl);
+    expect(session.streamTranscode?.videoFrameRate, 60);
     final remaining = await Process.run('ffprobe', [
       '-v', 'error', '-show_entries', 'format=duration',
       '-of', 'default=noprint_wrappers=1:nokey=1', afterSeek.path,
@@ -1618,6 +1621,86 @@ void main() {
   }, skip: Platform.environment['LIGHTLY_TEST_TRANSCODE'] != '1'
       ? 'Requires FFmpeg and FFprobe on PATH'
       : false);
+
+  test('HDR mode keeps position and volume and is remembered per renderer', () async {
+    final dir = await Directory.systemTemp.createTemp('cast-hdr-remote-');
+    addTearDown(() => dir.delete(recursive: true));
+    final media = File.fromUri(dir.uri.resolve('hdr.mp4'));
+    final sample = await Process.run('ffmpeg', [
+      '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24',
+      '-t', '12', '-c:v', 'libx264', '-preset', 'ultrafast',
+      '-color_trc', 'smpte2084', '-color_primaries', 'bt2020',
+      '-colorspace', 'bt2020nc', media.path,
+    ]);
+    expect(sample.exitCode, 0, reason: '${sample.stderr}');
+    final tv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => tv.close(force: true));
+    final client = HttpClient();
+    addTearDown(() => client.close(force: true));
+    var url = '';
+    var state = 'STOPPED';
+    var volume = 0;
+    var sink = 'http-get:*:video/mp4:*';
+    tv.listen((request) async {
+      final action = request.headers.value('SOAPACTION')!.split('#').last.replaceAll('"', '');
+      final body = await utf8.decoder.bind(request).join();
+      switch (action) {
+        case 'SetAVTransportURI':
+          url = RegExp(r'<CurrentURI>([^<]+)').firstMatch(body)![1]!;
+          volume = 0;
+        case 'Play':
+          state = 'PLAYING';
+          if (url.endsWith('.ts')) {
+            final response = await (await client.getUrl(Uri.parse(url))).close();
+            await response.drain<void>();
+          }
+        case 'Pause':
+          state = 'PAUSED_PLAYBACK';
+        case 'SetVolume':
+          volume = int.parse(RegExp(r'<DesiredVolume>(\d+)').firstMatch(body)![1]!);
+      }
+      request.response.write(
+        '<response><Sink>$sink</Sink><TrackURI>$url</TrackURI>'
+        '<CurrentTransportState>$state</CurrentTransportState>'
+        '<CurrentSpeed>1</CurrentSpeed><RelTime>00:00:04</RelTime>'
+        '<TrackDuration>00:00:12</TrackDuration></response>',
+      );
+      await request.response.close();
+    });
+    final manager = CastManager.instance;
+    manager.hdrPreferencesForTest = File.fromUri(dir.uri.resolve('hdr.json'));
+    addTearDown(() => manager.hdrPreferencesForTest = null);
+    addTearDown(manager.stop);
+    Future<CastSession> start(String id) => manager.start(
+      device: parseDeviceDescription(
+        description.replaceAll('local-test-tv', id),
+        'http://127.0.0.1:${tv.port}/device.xml',
+      )!,
+      media: media.path, title: 'HDR', page: '',
+    );
+    final session = await start('first');
+    expect(session.transcodesVideo, isFalse);
+    await session.setVolume(34);
+    await session.pause();
+    await session.setHdrMode(CastHdrMode.sdr);
+    expect(session.streamTranscode?.toneMaps, isTrue);
+    expect(session.streamTranscode?.start, const Duration(seconds: 4));
+    expect(state, 'PAUSED_PLAYBACK');
+    expect(volume, 34);
+    await session.setPlaybackSpeed(CastPlaybackSpeed.fast);
+    expect(session.streamTranscode?.toneMaps, isTrue);
+    expect(session.streamTranscode?.rate, 1.5);
+    expect(session.playbackSpeed, CastPlaybackSpeed.fast);
+    await manager.stop();
+    final resumed = await start('first');
+    expect(resumed.hdrMode, CastHdrMode.sdr);
+    expect(resumed.streamTranscode?.toneMaps, isTrue);
+    await manager.stop();
+    expect((await start('second')).transcodesVideo, isFalse);
+    await manager.stop();
+    sink = 'http-get:*:video/mp4:HDR=0';
+    expect((await start('third')).streamTranscode?.toneMaps, isTrue);
+  }, skip: Platform.environment['LIGHTLY_TEST_TRANSCODE'] != '1');
 
   test('saves cast progress periodically without a remote or playlist', () async {
     final renderer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);

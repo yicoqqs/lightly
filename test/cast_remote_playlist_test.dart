@@ -14,6 +14,16 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _RemoteSession extends Fake implements CastSession {
+  @override
+  CastHdr? sourceHdr;
+  @override
+  CastHdrMode hdrMode = CastHdrMode.auto;
+  @override
+  Future<void> setHdrMode(CastHdrMode mode) async {
+    hdrMode = mode;
+    changes.notifyListeners();
+  }
+
   _RemoteSession(this.playlist, {this.webMode, this.hasVolume = false});
 
   @override
@@ -94,6 +104,7 @@ class _RemoteSession extends Fake implements CastSession {
           start: Duration.zero,
           rate: playbackSpeed.rate,
           resolution: transcodeResolution,
+          sourceFrameRate: 30000 / 1001,
         )
       : null;
   Duration? lastSeek;
@@ -229,6 +240,29 @@ Future<VideoPlaylist> _twoEpisodes(WidgetTester tester) async {
 }
 
 void main() {
+  testWidgets('HDR menu only appears for HDR content', (tester) async {
+    final session = _RemoteSession(await _twoEpisodes(tester));
+    addTearDown(session.changes.dispose);
+    await tester.pumpWidget(MaterialApp(home: Scaffold(
+      body: CastRemotePage(session: session, onStop: () async {}),
+    )));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('HDR 模式'), findsNothing);
+    session.sourceHdr = CastHdr.pq;
+    session.changes.notifyListeners();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('HDR 模式'));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.check_rounded), findsOneWidget);
+    expect(find.descendant(
+      of: find.widgetWithText(PopupMenuItem<CastHdrMode>, '自动'),
+      matching: find.byIcon(Icons.check_rounded),
+    ), findsOneWidget);
+    await tester.tap(find.widgetWithText(PopupMenuItem<CastHdrMode>, 'HDR 转 SDR'));
+    await tester.pumpAndSettle();
+    expect(session.hdrMode, CastHdrMode.sdr);
+  });
+
   testWidgets('Stop does not wait for a pending volume adjustment', (tester) async {
     final volume = Completer<void>();
     final session = _RemoteSession(null, hasVolume: true)..pendingVolume = volume;
@@ -571,7 +605,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(
         find.widgetWithText(
-          CheckedPopupMenuItem<CastTranscodeResolution>,
+          PopupMenuItem<CastTranscodeResolution>,
           '兼容模式（最高 720p）',
         ),
       );
@@ -581,7 +615,7 @@ void main() {
       await tester.tap(find.text('倍速 1×'));
       await tester.pumpAndSettle();
       await tester.tap(
-        find.widgetWithText(CheckedPopupMenuItem<CastPlaybackSpeed>, '1.5×'),
+        find.widgetWithText(PopupMenuItem<CastPlaybackSpeed>, '1.5×'),
       );
       await tester.pumpAndSettle();
       expect(session.playbackSpeed, CastPlaybackSpeed.fast);
@@ -589,7 +623,7 @@ void main() {
       await tester.tap(find.text('倍速 1.5×'));
       await tester.pumpAndSettle();
       await tester.tap(
-        find.widgetWithText(CheckedPopupMenuItem<CastPlaybackSpeed>, '2×'),
+        find.widgetWithText(PopupMenuItem<CastPlaybackSpeed>, '2×'),
       );
       await tester.pumpAndSettle();
       expect(find.text('倍速 2×'), findsOneWidget);
@@ -607,6 +641,9 @@ void main() {
       expect(find.text('推送输出'), findsOneWidget);
       expect(find.text('最高 1280 × 720，保持比例 · 30 fps'), findsOneWidget);
       expect(find.text('电视计时 0:03 / 0:20'), findsOneWidget);
+      await session.setTranscodeResolution(CastTranscodeResolution.source);
+      await tester.pumpAndSettle();
+      expect(find.text('保留源分辨率 · 29.97 fps'), findsOneWidget);
       await tester.tap(details);
       await tester.pumpAndSettle();
       await tester.tapAt(tester.getCenter(find.byType(Slider)));
