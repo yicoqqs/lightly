@@ -44,6 +44,15 @@ bool _sameSession(VideoPlaybackRecord a, VideoPlaybackRecord b) =>
 
 int? _duration(Object? value) => value is int && value > 0 ? value : null;
 
+String playbackClock(int ms) {
+  final duration = Duration(milliseconds: ms);
+  String two(int n) => n.toString().padLeft(2, '0');
+  final minutes = duration.inMinutes;
+  final seconds = two(duration.inSeconds.remainder(60));
+  if (minutes < 60) return '$minutes:$seconds';
+  return '${duration.inHours}:${two(minutes.remainder(60))}:$seconds';
+}
+
 class VideoPlaybackRecords extends ChangeNotifier {
   VideoPlaybackRecords({this.file, this.backgroundCheckpoints = false});
 
@@ -56,6 +65,8 @@ class VideoPlaybackRecords extends ChangeNotifier {
   final File? file;
   List<_Stored> _entries = const [];
   Map<String, _Stored> _byId = const {};
+  Map<String, VideoPlaybackRecord> _byDownload = const {};
+  Map<String, VideoPlaybackRecord> _byPath = const {};
   Map<String, _Stored> _lastRemoved = const {};
   List<VideoPlaybackRecord> _records = const [];
   bool _disposed = false;
@@ -73,21 +84,37 @@ class VideoPlaybackRecords extends ChangeNotifier {
   int? durationMs(VideoPlaybackRecord record) => _entry(record)?.durationMs;
   String? fileIdentity(VideoPlaybackRecord record) => _entry(record)?.identity;
 
-  VideoPlaybackRecord? recordForPath(String path) {
+  VideoPlaybackRecord? recordForDownload(String? path, String? gid) {
+    if (!_ensureLoaded()) return null;
+    final key = path == null ? null : videoPathKey(path);
+    final byPath = _byPath[key];
+    final byTask = _byDownload[gid];
+    if (byTask == null ||
+        (byTask.path != null && key != null && videoPathKey(byTask.path!) != key)) {
+      return byPath;
+    }
+    return byPath != null && byPath.playedAt.isAfter(byTask.playedAt) ? byPath : byTask;
+  }
+
+  bool _ensureLoaded() {
     // The first local file can be opened before the history tab is visited.
     if (!_loaded && !_disposed && file != null) {
       try {
         refresh();
       } on FileSystemException {
         // A temporarily unavailable history file must not block opening media.
-        return null;
+        return false;
       }
     }
+    return true;
+  }
+
+  VideoPlaybackRecord? recordForPath(String path) {
+    if (!_ensureLoaded()) return null;
     final key = videoPathKey(path);
     final byId = _byId[key]?.record;
     if (byId != null && byId.path != null && videoPathKey(byId.path!) == key) return byId;
-    return _records.where((record) => record.path != null &&
-        videoPathKey(record.path!) == key).firstOrNull;
+    return _byPath[key];
   }
 
   String? identityForPath(String path) {
@@ -517,6 +544,13 @@ class VideoPlaybackRecords extends ChangeNotifier {
     _entries = List.unmodifiable(entries);
     _byId = {for (final item in entries) item.record.id: item};
     _records = List.unmodifiable(entries.map((item) => item.record));
+    // Newest entries come first. Prefer them when multiple sessions share a file.
+    _byDownload = {};
+    _byPath = {};
+    for (final record in _records) {
+      if (record.downloadId case final id?) _byDownload.putIfAbsent(id, () => record);
+      if (record.path case final path?) _byPath.putIfAbsent(videoPathKey(path), () => record);
+    }
     notifyListeners();
   }
 }
@@ -785,19 +819,10 @@ class _VideoPlaybackRecordsDialogState extends State<VideoPlaybackRecordsDialog>
     }
   }
 
-  String _clock(int ms) {
-    final duration = Duration(milliseconds: ms);
-    String two(int n) => n.toString().padLeft(2, '0');
-    final minutes = duration.inMinutes;
-    final seconds = two(duration.inSeconds.remainder(60));
-    if (minutes < 60) return '$minutes:$seconds';
-    return '${duration.inHours}:${two(minutes.remainder(60))}:$seconds';
-  }
-
   Widget _progress(VideoPlaybackRecord record, int total) {
     final position = (record.positionMs ?? 0).clamp(0, total);
     final remaining = total - position;
-    final label = remaining == 0 ? '已播完' : '剩余 ${_clock(remaining)}';
+    final label = remaining == 0 ? '已播完' : '剩余 ${playbackClock(remaining)}';
     return Row(
       children: [
         Expanded(
@@ -818,7 +843,7 @@ class _VideoPlaybackRecordsDialogState extends State<VideoPlaybackRecordsDialog>
   String _recordSubtitle(VideoPlaybackRecord record) {
     final time = _formatTime(record.playedAt);
     final position = record.positionMs ?? 0;
-    return position > 0 ? '$time · 播放到 ${_clock(position)}' : time;
+    return position > 0 ? '$time · 播放到 ${playbackClock(position)}' : time;
   }
 
   Map<String, String> _directories(List<VideoPlaybackRecord> records) {

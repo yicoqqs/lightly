@@ -467,7 +467,7 @@ class _DesktopCasting {
   ].join(' · ');
 
   // CEF and the video player are native windows above Flutter. Keep the
-  // entire hint beside the button, inside the toolbar or the shorter tab row.
+  // entire hint beside the button, inside the tab row.
   static Offset _tipPosition(TooltipPositionContext layout) {
     final left = layout.target.dx - layout.targetSize.width / 2;
     return Offset(
@@ -502,7 +502,7 @@ class _DesktopCasting {
         onPressed: () =>
             home._openCastRemote(window: home._detachedTabs[tabId]),
       ),
-      builder: (_, button) {
+      builder: (anchor, button) {
         final device = current.device.name;
         final title = current.title;
         final progress = _progress(current);
@@ -514,17 +514,20 @@ class _DesktopCasting {
           ].join('\n'),
           ignorePointer: true,
           positionDelegate: _tipPosition,
-          tooltipBuilder: (_, animation) => FadeTransition(
-            opacity: animation,
-            child: LayoutBuilder(
-              builder: (_, bounds) => _CastToolbarTip(
-                width: (bounds.maxWidth / 2).clamp(0.0, 380.0),
+          tooltipBuilder: (_, animation) {
+            // Leave room for the screen margin and the gap in _tipPosition.
+            final box = anchor.findRenderObject()! as RenderBox;
+            final left = box.localToGlobal(Offset.zero).dx;
+            return FadeTransition(
+              opacity: animation,
+              child: _CastToolbarTip(
+                width: (left - 10).clamp(0.0, 380.0),
                 device: device,
                 title: title,
                 progress: progress,
               ),
-            ),
-          ),
+            );
+          },
           child: button!,
         );
       },

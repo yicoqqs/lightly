@@ -9599,12 +9599,40 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
           ? _translationHost(tab) != null
           : !tab.loading && tab.pendingUrl == null && _pageOrigin(tab.url) != null);
 
+  List<Widget> _titleBarTools(
+    BuildContext context, {
+    _DetachedBrowserWindow? window,
+  }) {
+    // Internal pages have a tab navigator and an ID, but no web tab.
+    final active = window?.active ?? _active;
+    final width = MediaQuery.sizeOf(context).width < 640 ? 32.0 : 36.0;
+    return [
+      for (final tool in [
+        if (Platform.isWindows) _casting.button(active),
+        _downloadsButton(window),
+        _quickTransferButton(),
+        if (_showsVideoPlaybackRecords)
+          IconButton(
+            tooltip: '播放记录',
+            visualDensity: VisualDensity.compact,
+            color: _ink,
+            onPressed: () => unawaited(_openVideoPlaybackRecords(active)),
+            icon: const Icon(Icons.history, size: 20),
+          ),
+        _buildBrowserMenu(window: window),
+      ])
+        SizedBox(width: width, height: 32, child: tool),
+    ];
+  }
+
   Widget _buildBrowserToolbar(
     BuildContext context,
     _BrowserTab tab, {
     _DetachedBrowserWindow? window,
   }) {
     final address = window?.address ?? _address;
+    final rightInset = ((MediaQuery.sizeOf(context).width - 500) * .3)
+        .clamp(8.0, 256.0);
     final canStopTranslation = Platform.isWindows &&
         tab.translating != null &&
         !tab.stoppingTranslation &&
@@ -9668,12 +9696,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                 });
                 unawaited(_send('close', tab.id));
               }),
-              SizedBox(
-                width: (MediaQuery.sizeOf(context).width * .07).clamp(
-                  12.0,
-                  132.0,
-                ),
-              ),
+              // Center the address field when there is room for the four
+              // navigation buttons on the left, keeping small windows usable.
+              SizedBox(width: (rightInset - 4 * 32).clamp(8.0, 128.0)),
               Expanded(
                 child: SizedBox(
                   height: 32,
@@ -9779,25 +9804,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                   ),
                 ),
               ),
-              const SizedBox(width: 8),
-              if (Platform.isWindows) _casting.button(tab.id),
-              _downloadsButton(window),
-              _quickTransferButton(),
-              if (_showsVideoPlaybackRecords)
-                IconButton(
-                  tooltip: '播放记录',
-                  visualDensity: VisualDensity.compact,
-                  color: _ink,
-                  onPressed: () => unawaited(_openVideoPlaybackRecords(tab.id)),
-                  icon: const Icon(Icons.history, size: 20),
-                ),
-              SizedBox(
-                width: ((MediaQuery.sizeOf(context).width - 640) * .14).clamp(
-                  0.0,
-                  210.0,
-                ),
-              ),
-              _buildBrowserMenu(window: window),
+              SizedBox(width: rightInset),
             ],
           ),
         ),
@@ -10349,6 +10356,8 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   }) {
     final selected = id == (window?.active ?? _active);
     final tab = _tabs.where((tab) => tab.id == id).firstOrNull;
+    final audio = tab != null && (tab.playingAudio || tab.audioMuted);
+    const tabButtonStyle = ButtonStyle(tapTargetSize: MaterialTapTargetSize.shrinkWrap);
     return Container(
       width: width - 4,
       margin: const EdgeInsets.only(right: 4),
@@ -10380,9 +10389,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                       padding: const EdgeInsets.only(left: 9),
                       child: Row(
                         children: [
-                          _tabIcon(id, icon),
-                          if (tab != null && (tab.playingAudio || tab.audioMuted))
+                          if (!audio || width >= 110) _tabIcon(id, icon),
+                          if (audio)
                             IconButton(
+                              style: tabButtonStyle,
                               tooltip: tab.audioMuted ? '取消标签页静音' : '将标签页静音',
                               constraints: const BoxConstraints.tightFor(
                                 width: 22,
@@ -10411,6 +10421,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                   if (selected || width >= 150)
                     IconButton(
                       tooltip: '关闭标签页',
+                      style: tabButtonStyle,
                       visualDensity: VisualDensity.compact,
                       constraints: const BoxConstraints.tightFor(width: 28, height: 28),
                       padding: EdgeInsets.zero,
@@ -10649,7 +10660,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                           final pinned = _pinnedTabCount;
                           final pinnedWidth = pinned * _pinnedTabWidth;
                           final count = _tabCount - pinned;
-                          final stripWidth = (constraints.maxWidth - 72).clamp(
+                          // Keep the new-tab button and a draggable gap, leaving
+                          // room for a full 80 px tab and two scroll arrows.
+                          final reserved = (constraints.maxWidth - 128).clamp(52.0, 72.0);
+                          final stripWidth = (constraints.maxWidth - reserved).clamp(
                             0.0,
                             pinnedWidth + count * 229.0,
                           );
@@ -10778,6 +10792,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                         },
                       ),
                     ),
+                    ..._titleBarTools(context),
                     SizedBox(
                       width: 36,
                       child: KeyedSubtree(
@@ -10788,9 +10803,6 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                         ),
                       ),
                     ),
-                    if (Platform.isWindows && tab == null && _ownedCastSession != null &&
-                        _active != _castRemoteTab)
-                      _casting.button(_active),
                     if (!Platform.isMacOS) ...[
                       _captionButton('最小化', Icons.remove, 'minimize', size: 14),
                       _captionButton(
@@ -11099,12 +11111,11 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                   onToggleMaximized: () =>
                       _detachedWindowCommand(window, 'maximize'),
                   actions: [
+                    ..._titleBarTools(context, window: window),
                     _tool(
                       BrowserCommand.tabSearch,
                       () => _findDetachedTab(window),
                     ),
-                    if (tab == null && _ownedCastSession != null && active != _castRemoteTab)
-                      _casting.button(active),
                     caption('最小化', Icons.remove, 'minimize'),
                     caption('最大化或还原', Icons.crop_square, 'maximize'),
                     caption('关闭窗口', Icons.close, 'exit'),
@@ -11164,7 +11175,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     String command, {
     required double size,
   }) => SizedBox(
-    width: 46,
+    width: MediaQuery.sizeOf(context).width < 540 ? 38 : 46,
     height: 32,
     child: IconButton(
       tooltip: label,

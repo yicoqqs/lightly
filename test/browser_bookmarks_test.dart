@@ -68,7 +68,25 @@ void main() {
     }
     expect(find.byIcon(Icons.star_border), findsOneWidget);
     final menu = find.byTooltip('浏览器菜单');
-    expect(tester.getRect(menu).right, greaterThan(450));
+    final actions = [
+      if (Platform.isWindows) find.byTooltip('投屏管理'),
+      find.byTooltip('打开下载标签页'),
+      find.byTooltip('文件快传'),
+      if (Platform.isWindows || Platform.isLinux) find.byTooltip('播放记录'),
+      menu,
+      tabSearch,
+    ];
+    final search = tester.getRect(tabSearch);
+    expect(search.bottom, lessThanOrEqualTo(42));
+    var previous = tester.getRect(find.byTooltip('新建标签页'));
+    for (final action in actions) {
+      expect(action.hitTestable(), findsOneWidget);
+      final rect = tester.getRect(action);
+      expect(rect.left, greaterThanOrEqualTo(previous.right));
+      expect(rect.center.dy, closeTo(search.center.dy, 1));
+      previous = rect;
+    }
+    expect(tester.getRect(find.byTooltip('打开网页后即可收藏')).top, greaterThan(42));
     await tester.tap(menu);
     await tester.pumpAndSettle();
     expect(find.text('浏览历史'), findsOneWidget);
@@ -95,6 +113,79 @@ void main() {
     addTearDown(() => directory.deleteSync(recursive: true));
     return File('${directory.path}/bookmarks.json');
   }
+
+  testWidgets('Windows title bar tools stay fixed on internal tabs', (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final count = ValueNotifier(3);
+    addTearDown(count.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: NoSplash.splashFactory),
+        home: Scaffold(
+          body: BrowserHome(
+            downloads: const Center(child: Text('下载任务样本')),
+            downloadTaskCount: count,
+            bookmarksFile: createBookmarksFile(),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final downloads = find.byTooltip('打开下载标签页');
+    final records = find.byTooltip('播放记录');
+    final menu = find.byTooltip('浏览器菜单');
+    final tools = [
+      find.byTooltip('投屏管理'),
+      downloads,
+      find.byTooltip('文件快传'),
+      records,
+      menu,
+      find.byTooltip('搜索所有标签页 (Ctrl+Shift+A)'),
+    ];
+    final positions = tools.map(tester.getRect).toList();
+    void checkTools(String page) {
+      expect(find.text(page), findsOneWidget);
+      for (final (index, tool) in tools.indexed) {
+        expect(tool.hitTestable(), findsOneWidget, reason: page);
+        expect(tester.getRect(tool), positions[index], reason: page);
+      }
+    }
+
+    await tester.tap(downloads);
+    await tester.pumpAndSettle();
+    checkTools('下载任务样本');
+    count.value = 6;
+    await tester.pump();
+    expect(find.descendant(of: downloads, matching: find.text('6')), findsOneWidget);
+    await tester.tap(records);
+    await tester.pumpAndSettle();
+    expect(find.text('暂无播放记录'), findsOneWidget);
+
+    for (final (item, page) in const [
+      ('书签管理', '还没有书签'),
+      ('设置', '主页网址'),
+      ('浏览历史', '还没有浏览记录'),
+    ]) {
+      await tester.tap(menu);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, item));
+      await tester.pumpAndSettle();
+      checkTools(page);
+      expect(find.text('暂无播放记录'), findsNothing);
+    }
+
+    // The records dialog belongs to Downloads, even though its button is global.
+    await tester.tap(downloads);
+    await tester.pumpAndSettle();
+    expect(find.text('暂无播放记录'), findsOneWidget);
+    await tester.tap(find.widgetWithText(TextButton, '关闭'));
+    await tester.pumpAndSettle();
+    checkTools('下载任务样本');
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, skip: !Platform.isWindows);
 
   testWidgets('Linux bookmark bar restores and updates the native page bounds', (
     tester,

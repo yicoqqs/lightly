@@ -176,6 +176,33 @@ void main() {
     expect(dragStarts, 4);
   });
 
+  testWidgets('a narrow title bar keeps the active tab and tools usable', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(500, 700);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(_browser, (_) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(_browser, null));
+    await _openBrowser(tester);
+    final search = find.byTooltip(BrowserCommand.tabSearch.label);
+    final searchRect = tester.getRect(search);
+    for (var i = 1; i <= 3; i++) {
+      await tester.tap(find.byTooltip('新建标签页'));
+      await tester.pumpAndSettle();
+      await _nativeEvent(tester, 'tabAudio', {'id': i, 'playing': true});
+      expect(tester.getRect(search), searchRect);
+      final tab = tester.getRect(_tab(i));
+      expect(tab.left, greaterThanOrEqualTo(tester.getRect(find.byTooltip('向左滚动标签')).right));
+      expect(tab.right, lessThanOrEqualTo(tester.getRect(find.byTooltip('向右滚动标签')).left));
+      expect(find.byTooltip('关闭标签页').hitTestable(), findsOneWidget);
+    }
+    await tester.tap(search);
+    await tester.pumpAndSettle();
+    expect(find.text('搜索所有标签页'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, skip: !Platform.isWindows);
+
   testWidgets('reorders browser tabs by mouse without selecting them', (
     tester,
   ) async {

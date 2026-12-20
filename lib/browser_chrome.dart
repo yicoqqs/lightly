@@ -113,7 +113,20 @@ class BrowserActionButton extends StatelessWidget {
       style: selected == true
           ? IconButton.styleFrom(backgroundColor: const Color(0xffd4c6ef))
           : null,
-      icon: badgeCount > 0 ? Badge.count(count: badgeCount, child: icon) : icon,
+      icon: badgeCount > 0
+          ? Badge.count(
+              count: badgeCount,
+              largeSize: 14,
+              padding: const EdgeInsets.symmetric(horizontal: 3),
+              textStyle: Theme.of(context).textTheme.labelSmall?.copyWith(
+                fontSize: 10,
+                height: 1,
+                fontWeight: FontWeight.w600,
+              ),
+              offset: Offset(badgeCount < 10 ? 7 : badgeCount < 100 ? 4 : 0, -8),
+              child: icon,
+            )
+          : icon,
       onPressed: onPressed,
     );
   }

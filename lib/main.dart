@@ -249,7 +249,9 @@ class DownloadHome extends StatefulWidget {
     this.historyStore,
     this.settingsStore,
     this.downloadTaskCount,
+    this.playbackRecords,
   });
+  final VideoPlaybackRecords? playbackRecords;
   final DownloadEngine? downloadEngine;
   final TaskHistoryStore? historyStore;
   final DownloadSettingsStore? settingsStore;
@@ -621,6 +623,8 @@ class _DownloadHomeState extends State<DownloadHome> {
     String? folderPath,
   }) async {
     final verified = <DownloadTask, Map<String, String>>{};
+    // Temporary snapshots only. Never persist these as original download IDs.
+    final legacy = <DownloadTask, String>{};
     final pending = <DownloadTask>{};
     final paths = <(DownloadTask, String, bool)>[];
     for (final task in targets) {
@@ -629,7 +633,21 @@ class _DownloadHomeState extends State<DownloadHome> {
         continue;
       }
       if (task.completedFiles.isEmpty) {
-        paths.add((task, task.outputPath ?? task.filename ?? task.kind, false));
+        final path = task.outputPath;
+        final root = task.downloadDirectory;
+        if (path != null && root != null && File(path).isAbsolute &&
+            Directory(root).isAbsolute &&
+            File(path).uri.normalizePath().toString().startsWith(
+                Directory(root).uri.normalizePath().toString()) &&
+            FileSystemEntity.typeSync(path, followLinks: false) == FileSystemEntityType.file) {
+          final stamp = await downloadFileIdentity(File(path));
+          if (!mounted) return;
+          if (stamp != null && (task.playbackIdentity == null || task.playbackIdentity == stamp)) {
+            legacy[task] = path;
+            verified[task] = {path: stamp};
+          }
+        }
+        paths.add((task, path ?? task.filename ?? task.kind, false));
       }
       for (final entry in task.completedFiles.entries) {
         final file = File(entry.key);
@@ -640,7 +658,7 @@ class _DownloadHomeState extends State<DownloadHome> {
         paths.add((task, entry.key, matches));
       }
     }
-    final protected = paths.where((item) => !item.$3).length;
+    final protected = paths.where((item) => !item.$3 && !legacy.containsKey(item.$1)).length;
     final canDelete = verified.isNotEmpty || pending.isNotEmpty;
     var deleteFiles = withFiles && canDelete;
     final folderName = folderPath?.split('/').last;
@@ -695,7 +713,7 @@ class _DownloadHomeState extends State<DownloadHome> {
                           )),
                           if (!matches) Padding(
                             padding: const EdgeInsets.only(left: 8),
-                            child: Text(task.completedFiles.isEmpty ? '无文件标识' : '文件已变更或不可用',
+                            child: Text(legacy.containsKey(task) ? '无文件标识' : '文件已变更或不可用',
                                 style: Theme.of(context).textTheme.labelMedium),
                           ),
                           IconButton(
@@ -712,13 +730,15 @@ class _DownloadHomeState extends State<DownloadHome> {
                     padding: const EdgeInsets.only(top: 8),
                     child: Text('有 $protected 项无法确认是下载时的原文件，将保留本地文件。'),
                   ),
+                if (legacy.isNotEmpty)
+                  Text('有 ${legacy.length} 项缺少原文件标识，删除文件前需要再次确认。'),
                 CheckboxListTile(
                   contentPadding: EdgeInsets.zero,
                   controlAffinity: ListTileControlAffinity.leading,
                   title: const Text('同时删除本地文件'),
                   subtitle: verified.isEmpty ? null : Text(Platform.isWindows
-                      ? '已核对的文件将移到回收站，无法回收时保留文件。'
-                      : '已核对的文件将从磁盘删除。'),
+                      ? '文件将移到回收站，无法回收时保留文件。'
+                      : '文件将从磁盘永久删除。'),
                   value: deleteFiles,
                   onChanged: canDelete
                       ? (value) => updateDialog(() => deleteFiles = value ?? false)
@@ -744,11 +764,56 @@ class _DownloadHomeState extends State<DownloadHome> {
       ),
     );
     if (confirmed != true || !mounted) return;
+    if (deleteFiles && legacy.isNotEmpty) {
+      final files = legacy.values.toList();
+      final accepted = await showAppDialog<bool>(
+        context: context,
+        useRootNavigator: false,
+        builder: (dialog) => WindowAlertDialog(
+          title: const Text('确认删除无标识文件？'),
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('无法确认以下文件是否为下载时的原文件。请核对完整路径，避免误删同名文件。'),
+                const SizedBox(height: 12),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 180),
+                  child: ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: files.length,
+                    itemBuilder: (_, i) => Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Text(files[i]),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            OutlinedButton(
+              onPressed: () => Navigator.pop(dialog, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: Theme.of(dialog).colorScheme.error),
+              onPressed: () => Navigator.pop(dialog, true),
+              child: Text(Platform.isWindows ? '确认移入回收站' : '确认永久删除'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || accepted != true) return;
+    }
     var kept = 0;
     Future<void> remove(DownloadTask task, String? folder) => removeTask(
       task,
       deleteFiles && (pending.contains(task) || verified.containsKey(task)),
       approved: verified[task] ?? const {},
+      legacyPath: legacy[task],
       inBatch: batch || folderPath != null,
       onKept: () => kept++,
       selectedFolder: folder,
@@ -774,6 +839,7 @@ class _DownloadHomeState extends State<DownloadHome> {
     DownloadTask task,
     bool deleteFiles, {
     required Map<String, String> approved,
+    required String? legacyPath,
     required bool inBatch,
     required VoidCallback onKept,
     String? selectedFolder,
@@ -845,7 +911,11 @@ class _DownloadHomeState extends State<DownloadHome> {
         if (complete && entries.isEmpty) onKept();
         for (final entry in entries.entries) {
           final file = File(entry.key);
-          if ((complete && task.completedFiles[entry.key] != entry.value) ||
+          final authorized = legacyPath == null
+              ? task.completedFiles[entry.key] == entry.value
+              : task.completedFiles.isEmpty && task.outputPath == legacyPath &&
+                  entry.key == legacyPath;
+          if ((complete && !authorized) ||
               !await removeVerifiedDownload(file, entry.value)) {
             onKept();
           } else if (selectedFolder != null) {
@@ -959,6 +1029,7 @@ class _DownloadHomeState extends State<DownloadHome> {
   }
 
   Future<void> _saveTaskPlayback(DownloadTask task) async {
+    if (mounted) setState(() {});
     if (!historyLoaded) return;
     task.playbackRevision++;
     try {
@@ -3528,6 +3599,52 @@ class _DownloadHomeState extends State<DownloadHome> {
     }
   }
 
+  Widget _taskWatchProgress(DownloadTask task) {
+    final records = widget.playbackRecords ?? BrowserHome.playbackRecordsOf(context);
+    final path = task.outputPath == null ? null : _completedVideoFile(task).path;
+    Widget progress(BuildContext context, Widget? _) {
+      final record = records?.recordForDownload(path, task.gid);
+      final identity = record == null ? null : records?.fileIdentity(record);
+      final expected = path == null ? null : _taskPlaybackIdentity(task, path);
+      if (identity != null && expected != null && identity != expected) {
+        return const SizedBox.shrink();
+      }
+      final position = record?.positionMs ?? task.playbackPositionMs;
+      if (position <= 0) return const SizedBox.shrink();
+      final total = record == null ? null : records?.durationMs(record);
+      final label = total == null
+          ? '播放到 ${playbackClock(position)}'
+          : position >= total
+          ? '已播完 · ${playbackClock(total)}'
+          : '播放到 ${playbackClock(position)} / ${playbackClock(total)}';
+      final color = Theme.of(context).colorScheme.primary;
+      return Padding(
+        padding: const EdgeInsets.only(top: 5),
+        child: Wrap(
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          runSpacing: 4,
+          children: [
+            Text(label, style: TextStyle(fontSize: 12, color: color)),
+            if (total != null)
+              SizedBox(
+                width: 108,
+                child: LinearProgressIndicator(
+                  value: (position / total).clamp(0.0, 1.0),
+                  minHeight: 4,
+                  borderRadius: BorderRadius.circular(4),
+                  semanticsLabel: '${task.displayName} 播放进度',
+                ),
+              ),
+          ],
+        ),
+      );
+    }
+    return records == null
+        ? progress(context, null)
+        : ListenableBuilder(listenable: records, builder: progress);
+  }
+
   Widget buildTaskRow(DownloadTask task) {
     final colors = Theme.of(context).colorScheme;
     final muted = colors.onSurfaceVariant;
@@ -3643,6 +3760,7 @@ class _DownloadHomeState extends State<DownloadHome> {
                         style: TextStyle(fontSize: 12, color: task.state == 'error' ? colors.error : muted),
                       ),
                     ),
+                    if (playable) _taskWatchProgress(task),
                   ],
                 ),
               ),

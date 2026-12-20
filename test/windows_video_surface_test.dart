@@ -25,6 +25,9 @@ class _VideoTab implements WindowsVideoTab {
   void toggleFullscreen() => fullscreenToggles++;
 
   @override
+  void hide() => place(Rect.zero);
+
+  @override
   String timelineSnapshot() =>
       '{"position":1,"duration":20,"paused":true,"ranges":[],"volume":100}';
 
@@ -45,6 +48,29 @@ class _VideoTab implements WindowsVideoTab {
 }
 
 void main() {
+  testWidgets('tab dialogs hide and restore native video without pausing', (
+    tester,
+  ) async {
+    final tab = _VideoTab();
+    await tester.pumpWidget(
+      MaterialApp(home: WindowsVideoSurface(tab: tab, visible: true)),
+    );
+    final bounds = tab.bounds;
+    expect(bounds.isEmpty, isFalse);
+    final context = tester.element(find.byType(WindowsVideoSurface));
+    final closed = showDialog<void>(
+      context: context,
+      builder: (_) => const AlertDialog(title: Text('播放记录')),
+    );
+    await tester.pumpAndSettle();
+    expect(tab.bounds, Rect.zero);
+    Navigator.of(context).pop();
+    await tester.pumpAndSettle();
+    await closed;
+    expect(tab.bounds, bounds);
+    expect(tab.pauseToggles, 0);
+  });
+
   testWidgets('video information refreshes in the playback surface popup', (
     tester,
   ) async {

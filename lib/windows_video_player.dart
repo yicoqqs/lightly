@@ -586,6 +586,7 @@ class _WindowsVideoSurfaceState extends State<WindowsVideoSurface> {
   final _popupKey = GlobalKey();
   Widget? _leavingPlaylist;
   bool _geometryScheduled = false;
+  bool _routeCurrent = true;
 
   @override
   void didUpdateWidget(covariant WindowsVideoSurface oldWidget) {
@@ -603,7 +604,7 @@ class _WindowsVideoSurfaceState extends State<WindowsVideoSurface> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _geometryScheduled = false;
       if (!mounted) return;
-      if (!widget.visible) {
+      if (!widget.visible || !_routeCurrent) {
         widget.tab.hide();
         return;
       }
@@ -698,6 +699,8 @@ class _WindowsVideoSurfaceState extends State<WindowsVideoSurface> {
 
   @override
   Widget build(BuildContext context) {
+    // Native video sits above Flutter. Keep tab dialogs accessible while open.
+    _routeCurrent = ModalRoute.isCurrentOf(context) ?? true;
     MediaQuery.devicePixelRatioOf(context);
     final duration = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero

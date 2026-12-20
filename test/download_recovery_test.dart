@@ -10,6 +10,7 @@ import 'package:clear_download/download_engine.dart';
 import 'package:clear_download/download_settings.dart';
 import 'package:clear_download/main.dart';
 import 'package:clear_download/task_history.dart';
+import 'package:clear_download/video_playback_records.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -205,6 +206,7 @@ void main() {
   Future<void> openDownloads(
     WidgetTester tester, {
     ValueNotifier<int>? badge,
+    VideoPlaybackRecords? records,
   }) async {
     await tester.binding.setSurfaceSize(const Size(1100, 900));
     addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -216,6 +218,7 @@ void main() {
           historyStore: history,
           settingsStore: settings,
           downloadTaskCount: badge,
+          playbackRecords: records,
         ),
       ),
     );
@@ -495,6 +498,64 @@ void main() {
     },
   );
 
+  testWidgets('video task progress updates from history and hides unplayed rows', (tester) async {
+    final records = VideoPlaybackRecords();
+    addTearDown(records.dispose);
+    final path = File.fromUri(directory.uri.resolve('video.mp4')).path;
+    await history.save([{
+      ..._video, 'gid': 'http-video', 'state': 'complete',
+      'outputPath': path, 'filename': 'video.mp4',
+    }]);
+    await openDownloads(tester, records: records);
+    await tester.tap(find.text('已完成').first);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('播放到'), findsNothing);
+    records.recordPlayback(path, 'video.mp4', positionMs: 632000, durationMs: 3800000);
+    await tester.pumpAndSettle();
+    expect(find.text('播放到 10:32 / 1:03:20'), findsOneWidget);
+    final bar = tester.widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator));
+    expect(bar.value, closeTo(632 / 3800, 0.001));
+    records.recordPlayback(path, 'video.mp4', positionMs: 3800000, durationMs: 3800000);
+    await tester.pumpAndSettle();
+    expect(find.text('已播完 · 1:03:20'), findsOneWidget);
+    records.recordPlayback(path, 'video.mp4', positionMs: 0);
+    await tester.pumpAndSettle();
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+  });
+
+  testWidgets('delete menu preselects files and requires legacy confirmation', (tester) async {
+    useFixtureRecycleBin(directory);
+    final file = File.fromUri(directory.uri.resolve('video.mp4'))..writeAsStringSync('finished');
+    await history.save([{
+      ..._video, 'gid': 'http-finished', 'state': 'complete',
+      'outputPath': file.path, 'downloadDirectory': directory.path,
+    }]);
+    await openDownloads(tester);
+    await tester.tap(find.text('已完成').first);
+    await tester.pumpAndSettle();
+    for (final cancel in [true, false]) {
+      await openTaskMenu(tester);
+      await tester.tap(find.text('删除任务和文件'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<CheckboxListTile>(find.byType(CheckboxListTile)).value, isTrue);
+      await tester.tap(find.widgetWithText(FilledButton, '删除'));
+      await tester.pumpAndSettle();
+      expect(find.text('确认删除无标识文件？'), findsOneWidget);
+      expect(file.existsSync(), isTrue);
+      expect(history.load(), isNotEmpty);
+      if (cancel) {
+        await tester.tap(find.widgetWithText(OutlinedButton, '取消'));
+      } else {
+        await tester.runAsync(() => tester.tap(find.text(
+          Platform.isWindows ? '确认移入回收站' : '确认永久删除',
+        )));
+      }
+      await tester.pumpAndSettle();
+      expect(file.existsSync(), cancel);
+      expect(history.load().isNotEmpty, cancel);
+    }
+  });
+
   for (final legacy in [true, false]) {
     testWidgets('protect completed file after replacement (legacy: $legacy)', (
       tester,
@@ -523,8 +584,14 @@ void main() {
       final check = tester.widget<CheckboxListTile>(
         find.byType(CheckboxListTile),
       );
-      expect(check.onChanged == null, legacy);
-      if (!legacy) await tester.tap(find.text('同时删除本地文件'));
+      expect(check.value, isFalse);
+      expect(check.onChanged, isNotNull);
+      await tester.tap(find.text('同时删除本地文件'));
+      if (legacy) {
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, '删除'));
+        await tester.pumpAndSettle();
+      }
       final originalPath = file.path;
       file.renameSync('$originalPath.old');
       final replacement = File(originalPath)
@@ -532,7 +599,8 @@ void main() {
       await tester.pumpAndSettle();
       await tester.runAsync(
         () => tester.tap(
-          find.widgetWithText(FilledButton, legacy ? '仅移除任务' : '删除'),
+          find.widgetWithText(FilledButton, legacy
+              ? (Platform.isWindows ? '确认移入回收站' : '确认永久删除') : '删除'),
         ),
       );
       await tester.pumpAndSettle();

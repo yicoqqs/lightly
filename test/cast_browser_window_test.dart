@@ -205,9 +205,9 @@ void main() {
         );
         expect(hint.left, greaterThanOrEqualTo(0));
         expect(hint.right, lessThan(button.left));
-        // The native web view starts at 42 + 46 when bookmarks are hidden.
-        expect(hint.top, greaterThanOrEqualTo(42));
-        expect(hint.bottom, lessThanOrEqualTo(88));
+        expect(hint.center.dy, closeTo(button.center.dy, 1));
+        expect(hint.top, greaterThanOrEqualTo(0));
+        expect(hint.bottom, lessThanOrEqualTo(42));
         await mouse.moveTo(const Offset(2, 2));
         await tester.pumpAndSettle();
         expect(device, findsNothing);
