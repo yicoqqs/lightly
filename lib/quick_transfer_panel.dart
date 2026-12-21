@@ -223,6 +223,9 @@ class _QuickTransferPanelState extends State<QuickTransferPanel> {
     );
     if (!_transfer.visible ||
         !_transfer.canSelectSources ||
+        FocusManager.instance.primaryFocus?.context
+                ?.findAncestorStateOfType<EditableTextState>() !=
+            null ||
         _codeFocus.hasFocus ||
         _ticketFocus.hasFocus ||
         !paste.accepts(event, HardwareKeyboard.instance)) {

@@ -2959,13 +2959,15 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       },
       child: Focus(
         focusNode: _bookmarkListFocus,
-        child: GestureDetector(
-          behavior: HitTestBehavior.translucent,
-          onTap: () {
-            _bookmarkFolderSelectedFromTree = false;
-            _bookmarkListFocus.requestFocus();
-          },
-          child: child,
+        child: DefaultTextEditingShortcuts(
+          child: GestureDetector(
+            behavior: HitTestBehavior.translucent,
+            onTap: () {
+              _bookmarkFolderSelectedFromTree = false;
+              _bookmarkListFocus.requestFocus();
+            },
+            child: child,
+          ),
         ),
       ),
     );
@@ -10935,18 +10937,20 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
           View(
             key: ValueKey(entry.value.viewId),
             view: entry.value,
-            child: Navigator(
-              onDidRemovePage: (_) {},
-              pages: [
-                MaterialPage<void>(
-                  key: ValueKey(entry.key),
-                  child: Builder(
-                    builder: (context) => _buildDetachedWindow(
-                      context, windows[entry.key]!, pages,
+            child: DefaultTextEditingShortcuts(
+              child: Navigator(
+                onDidRemovePage: (_) {},
+                pages: [
+                  MaterialPage<void>(
+                    key: ValueKey(entry.key),
+                    child: Builder(
+                      builder: (context) => _buildDetachedWindow(
+                        context, windows[entry.key]!, pages,
+                      ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
       ]),

@@ -8,6 +8,7 @@ import 'package:clear_download/browser_list_search.dart';
 import 'package:clear_download/floating_dialog.dart';
 import 'package:clear_download/native_dialog.dart' show WindowsDialogHost;
 import 'package:flutter/gestures.dart';
+import 'package:clear_download/editing_localizations.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -990,6 +991,7 @@ void main() {
 
     await tester.pumpWidget(
       MaterialApp(
+        localizationsDelegates: const [EditingLocalizationsDelegate()],
         builder: hostDialogs ? (_, child) => WindowsDialogHost(child: child!) : null,
         theme: ThemeData(splashFactory: NoSplash.splashFactory),
         home: Scaffold(
@@ -2419,6 +2421,51 @@ void main() {
     await tester.pumpAndSettle();
     final title = find.text('已添加书签');
     expect(View.of(tester.element(title)).viewId, view.viewId);
+    String? clipboard;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          clipboard = call.arguments['text'] as String;
+        }
+        if (call.method == 'Clipboard.hasStrings') {
+          return {'value': clipboard != null};
+        }
+        return null;
+      },
+    );
+    for (final label in ['名称', '网址']) {
+      final field = find.widgetWithText(TextField, label);
+      await tester.tap(field);
+      await tester.pumpAndSettle();
+      final controller = tester.widget<TextField>(field).controller!;
+      final original = controller.text;
+      expect(original, isNotEmpty);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+      expect(controller.selection.textInside(original), original);
+      final editable = tester.state<EditableTextState>(
+        find.descendant(of: field, matching: find.byType(EditableText)),
+      );
+      editable.showToolbar();
+      await tester.pumpAndSettle();
+      expect(find.text('复制'), findsOneWidget);
+      expect(find.text('剪切'), findsOneWidget);
+      editable.hideToolbar();
+      await tester.pumpAndSettle();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+      expect(clipboard, original);
+      await tester.sendKeyEvent(LogicalKeyboardKey.delete);
+      await tester.pump();
+      expect(controller.text, isEmpty);
+      await tester.enterText(field, original);
+      await tester.pumpAndSettle();
+    }
     expect(nativeCalls.first.arguments, containsPair('tab', 0));
     expect(nativeCalls.map((call) => call.method), contains('layout'));
 

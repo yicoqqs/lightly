@@ -224,12 +224,14 @@ class _WindowsDialogHostState extends State<WindowsDialogHost> {
   Widget _view<T>(_WindowDialog<T> dialog) => View(
     key: ValueKey(dialog.view.viewId),
     view: dialog.view,
-    child: Directionality(
-      textDirection: dialog.direction,
-      child: dialog.themes.wrap(
-        _DialogContent<T>(
-          dialog: dialog,
-          onClosed: (result) => _finish(dialog, result),
+    child: DefaultTextEditingShortcuts(
+      child: Directionality(
+        textDirection: dialog.direction,
+        child: dialog.themes.wrap(
+          _DialogContent<T>(
+            dialog: dialog,
+            onClosed: (result) => _finish(dialog, result),
+          ),
         ),
       ),
     ),

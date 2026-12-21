@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:ui' show AppExitResponse;
 
 import 'package:clock/clock.dart';
+import 'package:clear_download/editing_localizations.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -202,6 +203,7 @@ class _DownloadAppState extends State<DownloadApp> {
 
   @override
   Widget build(BuildContext context) => MaterialApp(
+    localizationsDelegates: const [EditingLocalizationsDelegate()],
     title: '轻',
     debugShowCheckedModeBanner: false,
     theme: _theme(),

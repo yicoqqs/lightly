@@ -123,7 +123,14 @@ class BrowserActionButton extends StatelessWidget {
                 height: 1,
                 fontWeight: FontWeight.w600,
               ),
-              offset: Offset(badgeCount < 10 ? 7 : badgeCount < 100 ? 4 : 0, -8),
+              offset: Offset(
+                badgeCount < 10
+                    ? 7
+                    : badgeCount < 100
+                    ? 4
+                    : 0,
+                -8,
+              ),
               child: icon,
             )
           : icon,
@@ -228,45 +235,47 @@ class BrowserAddressField extends StatelessWidget {
       borderRadius: BorderRadius.circular(16),
       borderSide: const BorderSide(color: Color(0xffd9d0e0)),
     );
-    return TextField(
-      controller: controller,
-      focusNode: focusNode,
-      onSubmitted: onSubmitted,
-      autocorrect: false,
-      enableSuggestions: false,
-      keyboardType: TextInputType.url,
-      textInputAction: TextInputAction.go,
-      textAlignVertical: TextAlignVertical.center,
-      cursorColor: BrowserChrome.accent,
-      style: TextStyle(fontSize: compact ? 13 : 15),
-      decoration: InputDecoration(
-        hintText: '使用 Bing 搜索，或者输入网址',
-        hintStyle: TextStyle(
-          fontSize: compact ? 13 : 14,
-          color: const Color(0xff786d88),
-        ),
-        prefixIcon:
-            leading ??
-            const Icon(Icons.search, size: 20, color: BrowserChrome.ink),
-        prefixIconConstraints: compact
-            ? const BoxConstraints.tightFor(width: 41)
-            : null,
-        suffixIcon: trailing,
-        suffixIconConstraints: compact
-            ? BoxConstraints.tightFor(width: trailingWidth, height: 30)
-            : null,
-        filled: true,
-        fillColor: const Color(0xfff8f4fa),
-        isDense: true,
-        contentPadding: compact
-            ? const EdgeInsets.only(right: 12)
-            : const EdgeInsets.symmetric(vertical: 10),
-        enabledBorder: border,
-        disabledBorder: border.copyWith(
-          borderSide: const BorderSide(color: BrowserChrome.outline),
-        ),
-        focusedBorder: border.copyWith(
-          borderSide: const BorderSide(color: BrowserChrome.accent, width: 2),
+    return DefaultTextEditingShortcuts(
+      child: TextField(
+        controller: controller,
+        focusNode: focusNode,
+        onSubmitted: onSubmitted,
+        autocorrect: false,
+        enableSuggestions: false,
+        keyboardType: TextInputType.url,
+        textInputAction: TextInputAction.go,
+        textAlignVertical: TextAlignVertical.center,
+        cursorColor: BrowserChrome.accent,
+        style: TextStyle(fontSize: compact ? 13 : 15),
+        decoration: InputDecoration(
+          hintText: '使用 Bing 搜索，或者输入网址',
+          hintStyle: TextStyle(
+            fontSize: compact ? 13 : 14,
+            color: const Color(0xff786d88),
+          ),
+          prefixIcon:
+              leading ??
+              const Icon(Icons.search, size: 20, color: BrowserChrome.ink),
+          prefixIconConstraints: compact
+              ? const BoxConstraints.tightFor(width: 41)
+              : null,
+          suffixIcon: trailing,
+          suffixIconConstraints: compact
+              ? BoxConstraints.tightFor(width: trailingWidth, height: 30)
+              : null,
+          filled: true,
+          fillColor: const Color(0xfff8f4fa),
+          isDense: true,
+          contentPadding: compact
+              ? const EdgeInsets.only(right: 12)
+              : const EdgeInsets.symmetric(vertical: 10),
+          enabledBorder: border,
+          disabledBorder: border.copyWith(
+            borderSide: const BorderSide(color: BrowserChrome.outline),
+          ),
+          focusedBorder: border.copyWith(
+            borderSide: const BorderSide(color: BrowserChrome.accent, width: 2),
+          ),
         ),
       ),
     );
