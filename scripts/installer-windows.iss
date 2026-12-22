@@ -2,7 +2,7 @@
 AppId={{08B4C1C3-493A-4368-9406-14562447D2D7}
 AppName=轻
 #ifndef StageName
-  #define StageName "lightly-1.0.5-cef-windows"
+  #define StageName "lightly-1.0.7-cef-windows"
 #endif
 ; Keep the Flutter build number in the numeric file version only.
 #define VersionNumbers GetVersionNumbersString(AddBackslash(SourcePath) + "..\dist\" + StageName + "\lightly.exe")
@@ -48,6 +48,10 @@ Name: "{userprograms}\轻"; Filename: "{app}\lightly.exe"; WorkingDir: "{app}"; 
 Name: "{userdesktop}\轻"; Filename: "{app}\lightly.exe"; WorkingDir: "{app}"; IconFilename: "{app}\lightly.dll"; Tasks: desktopicon
 
 [Registry]
+Root: HKCU; Subkey: "Software\Classes\.clear-part"; ValueType: string; ValueData: "Lightly.Partial"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\Lightly.Partial"; ValueType: string; ValueData: "轻下载续传文件"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Lightly.Partial\DefaultIcon"; ValueType: string; ValueData: "{app}\lightly.dll,0"
+Root: HKCU; Subkey: "Software\Classes\Lightly.Partial\shell\open\command"; ValueType: string; ValueData: """{app}\lightly.exe"" --open-part ""%1"""
 ; Register the browser as an available handler. Windows Settings records the user's choice.
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Lightly"; ValueData: "Software\Clients\StartMenuInternet\Lightly\Capabilities"; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Lightly"; ValueType: string; ValueData: "{cm:AppName}"; Flags: uninsdeletekey

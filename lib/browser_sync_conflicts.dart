@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'browser_sync_merge.dart';
 import 'browser_sync_state.dart';
+import 'download_settings.dart';
 import 'quark_session_sync.dart';
 
 class SyncConflictOption {
@@ -133,6 +134,7 @@ class SyncConflictReview {
     'directory': '下载目录',
     'connections': '下载连接数',
     'httpLimitKiB': '下载限速',
+    'httpVerification': 'HTTP 续传校验',
     'taskLimit': '同时下载任务数',
     'sortByName': '书签按名称排序',
     'openInNewTab': '在新标签页打开书签',
@@ -190,6 +192,11 @@ class SyncConflictReview {
       return '已保存的凭据（内容已隐藏）';
     }
     final item = value['value'];
+    if (path.first == 'file:settings.json' && path.last == 'httpVerification') {
+      for (final mode in HttpVerification.values) {
+        if (item == mode.name) return mode.label;
+      }
+    }
     if (path.length == 3 &&
         path.first == 'file:bookmarks.json' &&
         path[1] == 'entries' &&

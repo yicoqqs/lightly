@@ -13,7 +13,7 @@ enum DownloadFilter {
 
 class DownloadTask {
   DownloadTask(this.source, this.kind);
-  final String source;
+  String source;
   final String kind;
   _NewDownloadInput? _newDownloadInput;
   String? gid;
@@ -54,7 +54,23 @@ class DownloadTask {
   String speed = '';
   int downloadBytesPerSecond = 0;
   String progressDetail = '';
-  String? pendingAction;
+  // These fields are valid only for the latest live engine status.
+  int? _remoteVerificationGeneration;
+  String? _verificationDetail;
+  String get _displayProgress => _verificationDetail ?? progressDetail;
+  int _statusRevision = 0;
+  String? _pendingAction;
+  String? get pendingAction => _pendingAction;
+  set pendingAction(String? value) {
+    if (value != null) {
+      // Even a completed action invalidates earlier in-flight status queries.
+      _statusRevision++;
+      _remoteVerificationGeneration = null;
+      _verificationDetail = null;
+    }
+    _pendingAction = value;
+  }
+
   String? _streamStatus;
   Future<void>? _streamDownload;
   String? errorMessage;

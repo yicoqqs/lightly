@@ -4,7 +4,9 @@ import 'dart:io';
 
 import 'package:ffi/ffi.dart';
 
+import 'cast_preparation.dart' show availableCastSpace;
 import 'quick_transfer_protocol.dart';
+import 'quick_transfer_sparse.dart' show quickTransferWindowsPath;
 
 /// Publishes completed top-level items together with their actual saved names.
 List<String> publishQuickTransferFiles(
@@ -106,21 +108,23 @@ final _darwinErrno = _darwin
       '__error',
     );
 
-String _windowsLongPath(String path) {
-  if (path.startsWith(r'\\?\')) return path;
-  if (path.startsWith(r'\\')) return r'\\?\UNC\' + path.substring(2);
-  return r'\\?\' + path;
-}
-
 bool _moveWithoutReplacing(String source, String target) => using((arena) {
   final int code;
   if (Platform.isWindows) {
     final error = _getLastError;
-    final from = _windowsLongPath(source).toNativeUtf16(allocator: arena);
-    final to = _windowsLongPath(target).toNativeUtf16(allocator: arena);
+    final from = quickTransferWindowsPath(
+      source,
+    ).toNativeUtf16(allocator: arena);
+    final to = quickTransferWindowsPath(target).toNativeUtf16(allocator: arena);
     if (_moveFile(from, to) != 0) return true;
     code = error();
     if (code == 80 || code == 183) return false;
+    // The Dart runtime can clear the thread's last error between FFI calls.
+    // Only retry an occupied name. MoveFileW still enforces no replacement.
+    if (FileSystemEntity.typeSync(target, followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      return false;
+    }
   } else if (Platform.isMacOS) {
     const exclusive = 4; // RENAME_EXCL
     final errno = _darwinErrno();
@@ -144,3 +148,67 @@ bool _moveWithoutReplacing(String source, String target) => using((arena) {
   }
   throw FileSystemException('无法保存快传文件', target, OSError('', code));
 });
+
+/// Maps nested entries to their post-publication names, including collisions.
+List<String> quickTransferPublishedPaths(
+  Directory root,
+  List<QuickTransferEntry> entries,
+  List<String> published,
+  List<QuickTransferEntry> selected,
+) {
+  if (selected.isEmpty) return const [];
+  String key(String s) => Platform.isWindows ? s.toLowerCase() : s;
+  final top = entries.where((entry) => entry.path.length == 1);
+  final names = {
+    for (final (index, entry) in top.indexed)
+      key(entry.path.single): published[index],
+  };
+  return List.unmodifiable([
+    for (final entry in selected)
+      File.fromUri(
+        root.absolute.uri.resolveUri(
+          Uri(
+            pathSegments: [
+              names[key(entry.path.first)]!,
+              ...entry.path.skip(1),
+            ],
+          ),
+        ),
+      ).path,
+  ]);
+}
+
+// Check logical lengths, not compressed lengths. On filesystems without
+// sparse support a seek followed by a tiny write can allocate the entire gap.
+Future<void> checkQuickTransferSpace(
+  Directory root,
+  List<QuickTransferEntry> entries,
+) async {
+  int? free;
+  if (Platform.isWindows) {
+    free = availableCastSpace(root.absolute);
+  } else if (Platform.isLinux || Platform.isMacOS) {
+    final result = await Process.run(
+      '/bin/df',
+      ['-Pk', root.absolute.path],
+      environment: {'LC_ALL': 'C'},
+    );
+    if (result.exitCode == 0) {
+      final available = RegExp(
+        r'\s(\d+)\s+\d+%\s+',
+      ).firstMatch(result.stdout as String);
+      if (available != null) free = int.parse(available[1]!) * 1024;
+    }
+  }
+  if (free == null) throw const FormatException('无法检查续传文件的接收空间，请更换保存目录');
+  // Keep a small margin for allocation granularity, directory entries, etc.
+  var available = free - 16 * 1024 * 1024;
+  for (final entry in entries) {
+    if (entry.directory) continue;
+    final size = entry.partial?.fileBytes ?? entry.bytes;
+    if (size == null || size > available) {
+      throw const FormatException('接收目录空间不足，请为还原后的续传文件预留空间');
+    }
+    available -= size;
+  }
+}

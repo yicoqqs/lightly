@@ -5,6 +5,10 @@ import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 
+import 'quick_transfer_sparse.dart' show createSparseTransferFile;
+
+part 'quick_transfer_partial.dart';
+
 const quickTransferPort = 47654;
 const quickTransferTicketLimit = 2500;
 const quickTransferChunk = 128 * 1024;
@@ -111,6 +115,7 @@ class QuickTransferOffer {
     this.queue = false,
     this.thumbnails = false,
     this.selectFiles = false,
+    this.partialRanges = false,
     this.deviceType,
   });
 
@@ -124,6 +129,7 @@ class QuickTransferOffer {
   final bool queue;
   final bool thumbnails;
   final bool selectFiles;
+  final bool partialRanges;
   final String? deviceType;
 
   static QuickTransferOffer? parse(Object? json, InternetAddress address) {
@@ -155,6 +161,7 @@ class QuickTransferOffer {
       queue: json['queue'] == true,
       thumbnails: json['thumbnails'] == true,
       selectFiles: json['selectFiles'] == true,
+      partialRanges: json['partialRanges'] == true,
       deviceType:
           deviceType is String &&
               (deviceType == 'desktop' || deviceType == 'mobile')
@@ -198,6 +205,7 @@ class QuickTransferOffer {
     'queue': queue,
     if (thumbnails) 'thumbnails': true,
     if (selectFiles) 'selectFiles': true,
+    if (partialRanges) 'partialRanges': true,
     if (deviceType != null) 'deviceType': deviceType!,
     if (ticket) 'host': address.address,
   };
@@ -209,16 +217,28 @@ String quickTransferDeviceName(String input) {
 }
 
 class QuickTransferEntry {
-  const QuickTransferEntry(this.path, this.directory, this.bytes);
+  const QuickTransferEntry(
+    this.path,
+    this.directory,
+    this.bytes, {
+    this.partial,
+  });
 
   final List<String> path;
   final bool directory;
   final int? bytes;
+  final QuickTransferPartial? partial;
+
+  QuickTransferEntry forPeer({required bool partialRanges}) {
+    if (partialRanges || partial == null) return this;
+    return QuickTransferEntry(path, directory, partial!.fileBytes);
+  }
 
   Map<String, Object?> toJson() => {
     'path': path,
     'directory': directory,
     'size': bytes,
+    if (partial != null) 'partial': partial!.toJson(),
   };
 }
 
@@ -270,6 +290,7 @@ List<int> quickTransferSelectionWithParents(
 List<QuickTransferEntry> parseQuickTransferEntries(
   Object? value, {
   required bool windows,
+  bool partialRanges = false,
 }) {
   if (value is! List ||
       value.isEmpty ||
@@ -314,7 +335,21 @@ List<QuickTransferEntry> parseQuickTransferEntries(
     }
     final directory = item['directory'] as bool;
     seen[key] = directory;
-    return QuickTransferEntry(path, directory, item['size'] as int?);
+    final size = item['size'] as int?;
+    if (item['partial'] == null) {
+      return QuickTransferEntry(path, directory, size);
+    }
+    if (!partialRanges ||
+        directory ||
+        !path.last.toLowerCase().endsWith('.clear-part')) {
+      throw _badPartial;
+    }
+    return QuickTransferEntry(
+      path,
+      directory,
+      size,
+      partial: QuickTransferPartial._parse(item['partial'], size),
+    );
   }, growable: false);
 }
 
@@ -403,15 +438,14 @@ class QuickTransferWire {
   Future<int> sendFile(
     File file,
     int? expected,
-    void Function(int) progress,
-  ) async {
+    void Function(int) progress, {
+    QuickTransferPartial? partial,
+  }) async {
     final hash = _sha256.newHashSink();
     final input = await file.open();
     var bytes = 0;
     try {
-      while (true) {
-        final data = await input.read(quickTransferChunk);
-        if (data.isEmpty) break;
+      Future<void> sendChunk(Uint8List data) async {
         bytes += data.length;
         if (expected != null && bytes > expected) {
           throw const FileSystemException('发送期间文件大小已变化');
@@ -421,6 +455,37 @@ class QuickTransferWire {
         socket.add(data);
         await flush();
         progress(bytes);
+      }
+
+      if (partial == null) {
+        while (true) {
+          final data = await input.read(quickTransferChunk);
+          if (data.isEmpty) break;
+          await sendChunk(data);
+        }
+      } else {
+        final layout = await _PartialLayout.read(input);
+        if (layout == null) throw _badPartial;
+        layout.check(partial, expected);
+        hash.add(layout.trailer);
+        socket.add(layout.trailer);
+        await flush();
+        bytes = layout.trailer.length;
+        for (final (offset, length) in layout.ranges) {
+          await input.setPosition(offset);
+          var left = length;
+          while (left > 0) {
+            final data = await input.read(left.clamp(1, quickTransferChunk));
+            if (data.isEmpty) throw _badPartial;
+            await sendChunk(data);
+            left -= data.length;
+          }
+        }
+        // Resume detaches the trailer. Do not publish a transfer if the
+        // sender resumed, replaced, or truncated this task while reading.
+        final after = await _PartialLayout.read(input);
+        if (after == null) throw _badPartial;
+        after.check(partial, expected);
       }
     } finally {
       await input.close();
@@ -438,17 +503,26 @@ class QuickTransferWire {
   Future<int> receiveFile(
     File file,
     int? expected,
-    void Function(int) progress,
-  ) async {
+    void Function(int) progress, {
+    QuickTransferPartial? partial,
+  }) async {
     final hash = _sha256.newHashSink();
-    await file.create(exclusive: true);
-    final output = await file.open(mode: FileMode.writeOnly);
+    if (Platform.isWindows && partial != null) {
+      createSparseTransferFile(file);
+    } else {
+      await file.create(exclusive: true);
+    }
+    // Windows truncation clears FILE_ATTRIBUTE_SPARSE_FILE. Reopen the
+    // exclusively created empty file without truncating, then seek per range.
+    final output = await file.open(
+      mode: Platform.isWindows && partial != null
+          ? FileMode.writeOnlyAppend
+          : FileMode.writeOnly,
+    );
     var bytes = 0;
     try {
-      while (true) {
-        final count = await int32();
-        if (count == 0) break;
-        if (count < 0 ||
+      Future<void> receiveChunk(int count) async {
+        if (count < 1 ||
             count > quickTransferChunk ||
             (expected != null && count > expected - bytes)) {
           throw const FormatException('收到的文件长度无效');
@@ -458,6 +532,33 @@ class QuickTransferWire {
         hash.add(data);
         bytes += count;
         progress(bytes);
+      }
+
+      if (partial == null) {
+        while (true) {
+          final count = await int32();
+          if (count == 0) break;
+          await receiveChunk(count);
+        }
+      } else {
+        final trailer = await read(partial.trailerBytes);
+        final layout = _PartialLayout.parse(partial.fileBytes, trailer);
+        layout.check(partial, expected);
+        hash.add(trailer);
+        bytes = trailer.length;
+        for (final (offset, length) in layout.ranges) {
+          await output.setPosition(offset);
+          var left = length;
+          while (left > 0) {
+            final count = await int32();
+            if (count > left) throw _badPartial;
+            await receiveChunk(count);
+            left -= count;
+          }
+        }
+        if (await int32() != 0) throw _badPartial;
+        await output.setPosition(partial.fileBytes - trailer.length);
+        await output.writeFrom(trailer);
       }
       hash.close();
       if (!transferBytesEqual(await read(32), (await hash.hash()).bytes) ||

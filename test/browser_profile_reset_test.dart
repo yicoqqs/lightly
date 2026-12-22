@@ -13,6 +13,11 @@ import 'package:flutter_test/flutter_test.dart';
 
 class _IdleEngine extends DownloadEngine {
   int resets = 0;
+  HttpVerification? httpVerification;
+  @override
+  Future<void> setHttpVerification(HttpVerification mode) async {
+    httpVerification = mode;
+  }
   @override
   Future<void> ensureReady() async {}
   @override
@@ -120,6 +125,7 @@ void main() {
           directory: 'D:/old-downloads',
           connections: 20,
           taskLimit: 8,
+          httpVerification: HttpVerification.strict,
         ),
       );
       final engine = _IdleEngine();
@@ -138,6 +144,8 @@ void main() {
       await tester.tap(find.text('下载设置').first);
       await tester.pumpAndSettle();
       expect(find.text('D:/old-downloads'), findsOneWidget);
+      expect(engine.httpVerification, HttpVerification.strict);
+      expect(find.textContaining('续传前逐段校验'), findsOneWidget);
       store.save(DownloadSettings.defaults());
       browserProfileResets.value = (
         directory: directory.path,
@@ -147,6 +155,7 @@ void main() {
       expect(find.text('D:/old-downloads'), findsNothing);
       expect(find.text(DownloadSettings.defaults().directory), findsOneWidget);
       expect(engine.resets, 1);
+      expect(find.textContaining('本机续传时复用'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     },
   );

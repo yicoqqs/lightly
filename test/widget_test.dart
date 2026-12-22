@@ -87,6 +87,7 @@ void main() {
           directory: downloadDirectory.path,
           connections: 8,
           httpLimitKiB: 512,
+          httpVerification: HttpVerification.strict,
           taskLimit: 2,
         ),
       );
@@ -111,6 +112,7 @@ void main() {
     expect(attempts, 1);
     expect(engine.taskLimit, 2);
     expect(engine.httpLimitKiB, 512);
+    expect(engine.httpVerification, HttpVerification.strict);
     expect(history.load(), isEmpty);
     await tester.pump(const Duration(seconds: 1));
     expect(attempts, 1);
@@ -1655,6 +1657,13 @@ void main() {
       find.widgetWithText(TextField, '全局 HTTP 限速（KiB/s）'),
       '512',
     );
+    expect(engine.httpVerification, HttpVerification.smart);
+    expect(find.textContaining('本机续传时复用'), findsOneWidget);
+    await tester.ensureVisible(find.text('严格校验'));
+    await tester.tap(find.text('严格校验'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('续传前逐段校验'), findsOneWidget);
+    expect(engine.httpVerification, HttpVerification.smart);
     tester.widget<Slider>(find.byType(Slider)).onChanged!(12);
     expect(
       tester.widget<DropdownButton<int>>(find.byType(DropdownButton<int>))
@@ -1673,10 +1682,12 @@ void main() {
     expect(settingsStore.load().directory, directory.path);
     expect(settingsStore.load().connections, 12);
     expect(settingsStore.load().httpLimitKiB, 512);
+    expect(settingsStore.load().httpVerification, HttpVerification.strict);
     expect(settingsStore.load().taskLimit, 50);
     if (Platform.isWindows) expect(engine.httpLimitKiB, 512);
     if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
       expect(engine.taskLimit, 50);
+      expect(engine.httpVerification, HttpVerification.strict);
     }
 
     await tester.tap(find.text('下载任务').first);
@@ -1712,6 +1723,12 @@ class FakeDownloadEngine extends DownloadEngine {
   List<Map<String, dynamic>> Function()? pendingResponse;
   int? httpLimitKiB;
   int? taskLimit;
+  HttpVerification? httpVerification;
+
+  @override
+  Future<void> setHttpVerification(HttpVerification mode) async {
+    httpVerification = mode;
+  }
 
   @override
   Future<void> setDownloadTaskLimit(int limit) async {

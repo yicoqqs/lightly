@@ -51,13 +51,18 @@ class DownloadEngine {
   });
 
   int _httpLimitBytes = 0;
+  HttpVerification? _httpVerification;
+  bool _supportsHttpVerification = true;
+  bool get supportsHttpVerification => _supportsHttpVerification;
   int _taskLimit = 3;
 
   Future<void> resetConfiguredLimits() async {
     _httpLimitBytes = 0;
+    _httpVerification = HttpVerification.smart;
     _taskLimit = 3;
     if (_ready == null) return;
     await call('setHttpDownloadLimit', [0]);
+    await setHttpVerification(HttpVerification.smart);
     await call('setDownloadTaskLimit', [3]);
   }
 
@@ -78,12 +83,24 @@ class DownloadEngine {
     _httpLimitBytes = bytes;
   }
 
+  Future<void> setHttpVerification(HttpVerification mode) async {
+    await call('setHttpVerification', [mode.name]);
+    _httpVerification = mode;
+  }
+
+  Future<void> _restoreHttpSettings() async {
+    if (_httpLimitBytes > 0) {
+      await _callAt(_port, 'setHttpDownloadLimit', [_httpLimitBytes]);
+    }
+    if (_httpVerification case final mode?) {
+      await _callAt(_port, 'setHttpVerification', [mode.name]);
+    }
+  }
+
   Future<void> _start() async {
     if (_external) {
       await _callAt(_port, 'getVersion');
-      if (_httpLimitBytes > 0) {
-        await _callAt(_port, 'setHttpDownloadLimit', [_httpLimitBytes]);
-      }
+      await _restoreHttpSettings();
       await _callAt(_port, 'setDownloadTaskLimit', [_taskLimit]);
       return;
     }
@@ -130,9 +147,7 @@ class DownloadEngine {
     for (var attempt = 0; attempt < 40; attempt++) {
       try {
         await _callAt(_port, 'getVersion').timeout(const Duration(seconds: 1));
-        if (_httpLimitBytes > 0) {
-          await _callAt(_port, 'setHttpDownloadLimit', [_httpLimitBytes]);
-        }
+        await _restoreHttpSettings();
         if (Platform.isWindows && override == null) {
           await _launchWatchdog(appDir, _ownedPid!, _port);
         }
@@ -239,9 +254,16 @@ class DownloadEngine {
     if (body['error'] != null) {
       final message =
           (body['error'] as Map?)?['message']?.toString() ?? '请检查任务状态';
+      // An older external engine can still list and resume existing jobs.
+      if (method == 'setHttpVerification' &&
+          message.trim() == '不支持的操作：setHttpVerification') {
+        _supportsHttpVerification = false;
+        return null;
+      }
       if (message.trim() == '任务不存在') throw const DownloadTaskNotFound();
       throw StateError('下载引擎操作失败：$message');
     }
+    if (method == 'setHttpVerification') _supportsHttpVerification = true;
     return body['result'];
   }
 
@@ -523,6 +545,20 @@ class DownloadEngine {
   Future<String> saveQuarkAccount(String nickname, String cookie) async =>
       await call('setQuarkAccount', [nickname, cookie]) as String;
   Future<void> clearQuarkAccount() async => call('clearQuarkAccount');
+
+  Future<String> replaceHttpSource(
+    String gid,
+    String url, {
+    bool skipRemoteVerification = false,
+  }) async =>
+      await call('replaceHttpSource', [gid, url, if (skipRemoteVerification) true])
+          as String;
+
+  Future<void> skipHttpVerification(String gid, int generation) async {
+    final result = await call('skipHttpVerification', [gid, generation]);
+    if (result != gid) throw StateError('引擎未确认跳过本次远程核对');
+  }
+
   Future<void> resume(String gid) async {
     try {
       if (gid.startsWith('amule-')) return await _amule.resume(gid);

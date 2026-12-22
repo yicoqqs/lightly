@@ -71,6 +71,7 @@ class QuickTransferController extends ChangeNotifier {
   QuickTransferController({
     required bool privateWindow,
     this.enginePath,
+    this.onPartialsReceived,
     File? historyFile,
   }) : _historyFile = privateWindow
            ? null
@@ -80,6 +81,7 @@ class QuickTransferController extends ChangeNotifier {
                      .toFilePath();
 
   final String? enginePath;
+  final void Function(List<String> paths)? onPartialsReceived;
   final String? _historyFile;
   final _random = Random.secure();
   final _incomingOffers =
@@ -114,6 +116,7 @@ class QuickTransferController extends ChangeNotifier {
   int speed = 0;
   String currentFile = '';
   String? receivedFolder;
+  List<String> receivedPartials = const [];
   List<QuickTransferEntry> incoming = const [];
   bool _incomingSupportsSelection = false;
   Set<QuickTransferEntry> _incomingSelection = const {};
@@ -288,6 +291,7 @@ class QuickTransferController extends ChangeNotifier {
                   existing.requiresCode != offer.requiresCode ||
                   existing.thumbnails != offer.thumbnails ||
                   existing.selectFiles != offer.selectFiles ||
+                  existing.partialRanges != offer.partialRanges ||
                   existing.fingerprint != offer.fingerprint) {
                 _update();
               }
@@ -370,7 +374,7 @@ class QuickTransferController extends ChangeNotifier {
       } else if (type == FileSystemEntityType.file) {
         final file = File(path);
         added.add((
-          entry: QuickTransferEntry(parts, false, await file.length()),
+          entry: await QuickTransferPartial.entryFor(file, parts),
           localPath: path,
           file: file,
         ));
@@ -394,6 +398,7 @@ class QuickTransferController extends ChangeNotifier {
             ...added,
           ].map((source) => source.entry.toJson()).toList(),
           windows: Platform.isWindows,
+          partialRanges: true,
         );
         _selectedPaths.addAll(addedPaths);
         _sources.addAll(added);
@@ -502,6 +507,7 @@ class QuickTransferController extends ChangeNotifier {
         requiresCode: code.isNotEmpty,
         thumbnails: true,
         selectFiles: true,
+        partialRanges: items.any((item) => item.entry.partial != null),
         deviceType: 'desktop',
       );
 
@@ -714,9 +720,22 @@ class QuickTransferController extends ChangeNotifier {
         if (code.isEmpty || value['verifyCode'] != true) return;
       }
       if (request == null || !_current(session)) return;
+      final compact = offer.partialRanges && request['partialRanges'] == true;
+      final peerItems = !offer.partialRanges || compact
+          ? items
+          : [
+              for (final source in items)
+                (
+                  file: source.file,
+                  localPath: source.localPath,
+                  entry: source.entry.forPeer(partialRanges: false),
+                ),
+            ];
       final currentPeer = QuickTransferPeer(
         quickTransferDeviceName(request['name']?.toString() ?? ''),
-        totalBytes: totalBytes,
+        totalBytes: identical(peerItems, items)
+            ? totalBytes
+            : quickTransferTotalBytes(peerItems.map((s) => s.entry)),
       );
       peer = currentPeer;
       if (peers.length >= 24) peers.removeWhere((peer) => peer.finished);
@@ -725,11 +744,11 @@ class QuickTransferController extends ChangeNotifier {
       wire.timeout = const Duration(seconds: 120);
       wire.writeByte(1);
       await wire.writeMessage(
-        items.map((source) => source.entry.toJson()).toList(),
+        peerItems.map((source) => source.entry.toJson()).toList(),
       );
       final accepted = await _awaitAcceptance(
         wire,
-        items,
+        peerItems,
         request['thumbnails'] == true,
         thumbnails,
         selectFiles: offer.selectFiles && request['selectFiles'] == true,
@@ -761,7 +780,7 @@ class QuickTransferController extends ChangeNotifier {
             clock.reset();
             _update();
           }
-        });
+        }, partial: source.entry.partial);
         currentPeer.bytes = sent;
         currentPeer.files++;
         _update();
@@ -863,6 +882,7 @@ class QuickTransferController extends ChangeNotifier {
     final session = ++_session;
     senderName = offer.name;
     receivedFolder = null;
+    receivedPartials = const [];
     incoming = const [];
     _incomingSupportsSelection = false;
     _incomingSelection = const {};
@@ -894,6 +914,7 @@ class QuickTransferController extends ChangeNotifier {
         'queue': offer.queue,
         if (offer.thumbnails) 'thumbnails': true,
         if (offer.selectFiles) 'selectFiles': true,
+        if (offer.partialRanges) 'partialRanges': true,
         if (crossSubnetKey != null) 'crossSubnetKey': crossSubnetKey,
       };
       if (offer.requiresCode) {
@@ -924,6 +945,7 @@ class QuickTransferController extends ChangeNotifier {
       final entries = parseQuickTransferEntries(
         await wire.message(),
         windows: Platform.isWindows,
+        partialRanges: offer.partialRanges,
       );
       if (!_current(session)) return;
       incoming = entries;
@@ -1064,6 +1086,9 @@ class QuickTransferController extends ChangeNotifier {
     required List<int>? selection,
   }) async {
     await root.create(recursive: true);
+    if (entries.any((entry) => entry.partial != null)) {
+      await checkQuickTransferSpace(root, entries);
+    }
     final staging = await root.createTemp('.lightly-transfer-');
     try {
       if (!_current(session)) return;
@@ -1097,6 +1122,7 @@ class QuickTransferController extends ChangeNotifier {
       final clock = Stopwatch()..start();
       var lastReport = 0;
       var received = 0;
+      final partials = <QuickTransferEntry>[];
       for (final entry in entries) {
         if (!_current(session)) return;
         final path = '${staging.path}/${entry.path.join('/')}';
@@ -1113,8 +1139,23 @@ class QuickTransferController extends ChangeNotifier {
               lastReport = elapsed;
               _update();
             }
-          });
+          }, partial: entry.partial);
           if (!_current(session)) return;
+          if (entry.partial != null) {
+            partials.add(entry);
+          } else if (path.toLowerCase().endsWith('.clear-part')) {
+            // Older senders transmit a complete file, even for sparse tasks.
+            // Only offer to resume if a valid task trailer was actually saved.
+            try {
+              final saved = await QuickTransferPartial.entryFor(
+                File(path),
+                entry.path,
+              );
+              if (saved.partial != null) partials.add(entry);
+            } on FormatException {
+              // A legacy or unrelated .clear-part remains an ordinary file.
+            }
+          }
           completed++;
           bytes = received;
           _update();
@@ -1123,6 +1164,12 @@ class QuickTransferController extends ChangeNotifier {
       if (!_current(session)) return;
       final items = publishQuickTransferFiles(staging, root, entries);
       receivedFolder = root.path;
+      receivedPartials = quickTransferPublishedPaths(
+        root,
+        entries,
+        items,
+        partials,
+      );
       final receipt = (
         name: offer.name,
         folder: root.path,
@@ -1143,6 +1190,15 @@ class QuickTransferController extends ChangeNotifier {
         await wire.flush();
       } catch (_) {
         // The completed and verified files remain available if the peer disconnected.
+      }
+      if (_current(session) && receivedPartials.isNotEmpty) {
+        // An optional UI prompt must not turn a published transfer into a
+        // failed transfer or cause the peer to resend already saved files.
+        try {
+          onPartialsReceived?.call(receivedPartials);
+        } catch (cause) {
+          if (kDebugMode) debugPrint('Quick transfer resume prompt: $cause');
+        }
       }
     } finally {
       try {
@@ -1390,6 +1446,7 @@ class QuickTransferController extends ChangeNotifier {
 
   void home() {
     _stopSession();
+    receivedPartials = const [];
     error = null;
     _go(QuickTransferStage.radar);
     if (visible) unawaited(search());

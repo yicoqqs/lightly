@@ -49,18 +49,21 @@ import 'native_dialog.dart';
 part 'download_task.dart';
 part 'download_batch.dart';
 part 'download_input.dart';
+part 'partial_transfer.dart';
 
 bool get _isDesktop => Platform.isWindows || _isUnixDesktop;
 bool get _isUnixDesktop => Platform.isLinux || Platform.isMacOS;
 const _linuxFiles = MethodChannel('clear_download/linux_files');
 
 Future<void> main(List<String> args) async {
+  final partIndex = args.indexOf('--open-part');
   final urlIndex = args.indexOf('--open-url');
   final videoIndex = args.indexOf('--open-video');
   runApp(
     DownloadApp(
       browserOnly: args.contains('--browser-window'),
       privateBrowser: args.contains('--private-window'),
+      initialPartial: partIndex >= 0 && partIndex + 1 < args.length ? args[partIndex + 1] : null,
       initialUrl: urlIndex >= 0 && urlIndex + 1 < args.length
           ? args[urlIndex + 1]
           : null,
@@ -90,11 +93,13 @@ class DownloadApp extends StatefulWidget {
     this.privateBrowser = false,
     this.initialUrl,
     this.initialVideo,
+    this.initialPartial,
   });
   final bool browserOnly;
   final bool privateBrowser;
   final String? initialUrl;
   final String? initialVideo;
+  final String? initialPartial;
 
   @override
   State<DownloadApp> createState() => _DownloadAppState();
@@ -215,6 +220,8 @@ class _DownloadAppState extends State<DownloadApp> {
             privateBrowser: widget.privateBrowser,
             initialUrl: widget.initialUrl,
             initialVideo: widget.initialVideo,
+            initialPartial: widget.initialPartial,
+            onOpenPartial: (path) => _downloadsKey.currentState?._openPartial(path),
             downloadEngine: () => _downloadsKey.currentState?.engine,
             downloads: widget.browserOnly
                 ? null
@@ -263,6 +270,9 @@ class DownloadHome extends StatefulWidget {
 }
 
 class _DownloadHomeState extends State<DownloadHome> {
+  Future<void> _partialDialogs = Future<void>.value();
+  final _pendingPartials = <String>{};
+  void _updatePartial(VoidCallback update) => setState(update);
   int selected = 0;
   DownloadFilter _taskFilter = DownloadFilter.all;
   late CompletedView _completedView = settingsStore.loadCompletedView();
@@ -288,6 +298,7 @@ class _DownloadHomeState extends State<DownloadHome> {
   late final TextEditingController settingsDirectoryController;
   late final TextEditingController httpLimitController;
   int draftConnections = 8;
+  late HttpVerification draftHttpVerification;
   late int draftTaskLimit;
   bool _savingSettings = false;
   String? settingsError;
@@ -321,6 +332,7 @@ class _DownloadHomeState extends State<DownloadHome> {
       text: settings.directory,
     );
     draftConnections = settings.connections;
+    draftHttpVerification = settings.httpVerification;
     draftTaskLimit = settings.taskLimit;
     httpLimitController = TextEditingController(
       text: '${settings.httpLimitKiB}',
@@ -453,11 +465,26 @@ class _DownloadHomeState extends State<DownloadHome> {
         'sourceUrl': data['sourceUrl'],
         'expectedSha256': data['expectedSha256'],
         'integrityStatus': data['integrityStatus'],
+        for (final key in const [
+          'verificationMode',
+          'verificationPhase',
+          'verificationCheckedBytes',
+          'verificationTotalBytes',
+          'verificationBytesPerSecond',
+          'verificationEtaSeconds',
+          'verificationReusedBytes',
+          'verificationBackgroundBytes',
+        ])
+          if (data.containsKey(key)) key: data[key],
+        'damagedBytes': data['damagedBytes'],
         'addressSpeedStats': data['addressStats'],
         'speedUnits':
             'bytes/second; average_connection_bps = bytes / summed request durations (includes response wait); peak = observed per-request sample, not aggregate bandwidth',
         'speedBytesPerSecond': data['downloadSpeed'],
         'connections': data['configuredConnections'],
+        'targetConnections': data['targetConnections'],
+        'connectionAdjustment': data['connectionAdjustment'],
+        'slowReassignments': data['slowReassignments'],
         'active': data['activeConnections'],
         'retries': data['retryCount'],
         'rangeSupported': data['rangeSupported'],
@@ -545,11 +572,12 @@ class _DownloadHomeState extends State<DownloadHome> {
       httpLimitController.text = '${updated.httpLimitKiB}';
       draftConnections = updated.connections;
       draftTaskLimit = updated.taskLimit;
+      draftHttpVerification = updated.httpVerification;
       settingsError = httpLimitError = null;
     });
     unawaited(
       engine.resetConfiguredLimits().catchError((Object _) {
-        if (mounted) setState(() => settingsError = '设置已恢复默认，下载引擎限制将在下次启动时重置');
+        if (mounted) setState(() => settingsError = '设置已恢复默认，下载引擎将在下次启动时应用');
       }),
     );
   }
@@ -562,6 +590,7 @@ class _DownloadHomeState extends State<DownloadHome> {
       if (updated.directory == before.directory &&
           updated.connections == before.connections &&
           updated.taskLimit == before.taskLimit &&
+          updated.httpVerification == before.httpVerification &&
           updated.httpLimitKiB == before.httpLimitKiB) {
         return;
       }
@@ -570,6 +599,9 @@ class _DownloadHomeState extends State<DownloadHome> {
         settingsDirectoryController.text = updated.directory;
         if (draftConnections == before.connections) {
           draftConnections = updated.connections;
+        }
+        if (draftHttpVerification == before.httpVerification) {
+          draftHttpVerification = updated.httpVerification;
         }
         if (draftTaskLimit == before.taskLimit) {
           draftTaskLimit = updated.taskLimit;
@@ -581,6 +613,9 @@ class _DownloadHomeState extends State<DownloadHome> {
       });
       if (before.httpLimitKiB != updated.httpLimitKiB) {
         await engine.setHttpDownloadLimit(updated.httpLimitKiB);
+      }
+      if (before.httpVerification != updated.httpVerification) {
+        await engine.setHttpVerification(updated.httpVerification);
       }
       if (before.taskLimit != updated.taskLimit) {
         await engine.setDownloadTaskLimit(updated.taskLimit);
@@ -1113,6 +1148,7 @@ class _DownloadHomeState extends State<DownloadHome> {
     try {
       await engine.setDownloadTaskLimit(settings.taskLimit);
       await engine.ensureReady();
+      await engine.setHttpVerification(settings.httpVerification);
       if (settings.httpLimitKiB > 0) {
         await engine.setHttpDownloadLimit(settings.httpLimitKiB);
       }
@@ -1188,9 +1224,15 @@ class _DownloadHomeState extends State<DownloadHome> {
         if (!mounted) return;
         if (_pendingRestored) await persistHistory();
       }
-      final ids = [
+      // Capture revisions before the batch request. The same gid survives a
+      // link update or a skip, even when the RPC finishes before this poll.
+      final revisions = {
         for (final task in tasks)
-          if (task.needsStatus && task.refreshDelay <= 0 && task.gid!.startsWith('http-'))
+          if (task.needsStatus) task: task._statusRevision,
+      };
+      final ids = [
+        for (final task in revisions.keys)
+          if (task.refreshDelay <= 0 && task.gid!.startsWith('http-'))
             task.gid!,
       ];
       Map<String, Map<String, dynamic>> batch = const {};
@@ -1205,7 +1247,14 @@ class _DownloadHomeState extends State<DownloadHome> {
         if (!mounted) return;
       }
       Future<void> refreshTask(DownloadTask task) async {
-        if (!task.needsStatus) return;
+        final revision = revisions[task];
+        bool current(String? id) =>
+            mounted &&
+            task._statusRevision == revision &&
+            task.pendingAction == null &&
+            task.gid == id &&
+            tasks.contains(task);
+        if (!task.needsStatus || task._statusRevision != revision) return;
         if (task.refreshDelay > 0) {
           task.refreshDelay--;
           return;
@@ -1229,7 +1278,8 @@ class _DownloadHomeState extends State<DownloadHome> {
         );
         final displayBefore = (
           task.progress,
-          task.progressDetail,
+          task._displayProgress,
+          task._remoteVerificationGeneration,
           task.checkingLocalFiles,
           task.speed,
           task.downloadBytesPerSecond,
@@ -1238,23 +1288,13 @@ class _DownloadHomeState extends State<DownloadHome> {
         try {
           final originalId = task.gid!;
           var data = batch[originalId] ?? await engine.status(originalId);
-          if (!mounted ||
-              !tasks.contains(task) ||
-              task.pendingAction != null ||
-              task.gid != originalId) {
-            return;
-          }
+          if (!current(originalId)) return;
           final directory = data['dir'];
           final followed = data['followedBy'] as List?;
           if (followed != null && followed.isNotEmpty) {
             final nextId = followed.first as String;
             data = await engine.status(nextId);
-            if (!mounted ||
-                !tasks.contains(task) ||
-                task.pendingAction != null ||
-                task.gid != originalId) {
-              return;
-            }
+            if (!current(originalId)) return;
             task.gid = nextId;
           }
           if (directory is String && directory.isNotEmpty) {
@@ -1321,7 +1361,7 @@ class _DownloadHomeState extends State<DownloadHome> {
                 if (item is Map && item['selected'] != 'false' && item['selected'] != false &&
                     item['path'] is String) item['path'] as String,
             ], task.downloadDirectory ?? settings.directory);
-            if (!mounted || !tasks.contains(task) || task.pendingAction != null || task.gid != id) return;
+            if (!current(id)) return;
             task.completedFiles = outputs;
           }
           task.state = '${data['status']}';
@@ -1340,19 +1380,44 @@ class _DownloadHomeState extends State<DownloadHome> {
           if (data['configuredConnections'] is int) {
             task.connections = data['configuredConnections'] as int;
           }
-          if (data['activeConnections'] != null) {
+          final phase = data['verificationPhase'];
+          final generation = data['verificationGeneration'];
+          task._remoteVerificationGeneration =
+              task.state == 'active' &&
+                  data['canSkipRemoteVerification'] == true &&
+                  generation is int &&
+                  (phase == 'remote' || phase == 'stream') &&
+                  _canReplaceSource(task)
+              ? generation
+              : null;
+          final verifying = data['verifyingContent'] == true ||
+              task._remoteVerificationGeneration != null;
+          final background = phase == 'background';
+          if (!verifying && !background && data['activeConnections'] != null) {
             final active = data['activeConnections'];
             final configured = data['configuredConnections'];
             final retries = data['retryCount'];
             final mode = data['rangeSupported'] == true ? '分段' : '单连接';
             task.progressDetail +=
-                ' · $mode · 连接 $active/$configured · 重试 $retries';
+                ' · $mode · 连接 $active/$configured · 累计重试 $retries';
+            final target = data['targetConnections'];
+            if (task.state == 'active' && target is int &&
+                target > 0 && target != configured) {
+              task.progressDetail += ' · 动态目标 $target';
+            }
           }
           final integrity = data['integrityStatus'] as String? ?? '';
-          if (integrity.isNotEmpty) task.progressDetail += ' · $integrity';
+          task._verificationDetail = null;
+          if (background) {
+            task._verificationDetail = '$integrity · ${task.progressDetail}';
+          } else if (verifying) {
+            task._verificationDetail = '${integrity.isEmpty ? '正在核对远程内容' : integrity} · 已下载 ${formatTransferBytes(done)} / ${formatTransferBytes(total)}';
+          } else if (integrity.isNotEmpty) {
+            task.progressDetail += ' · $integrity';
+          }
           final bytes = int.tryParse('${data['downloadSpeed']}') ?? 0;
           if (task.gid!.startsWith('http-')) {
-            if (task.state == 'active') {
+            if (task.state == 'active' && !verifying) {
               task.speedSamples.add(bytes);
               if (task.speedSamples.length > 30) task.speedSamples.removeAt(0);
               final average =
@@ -1364,30 +1429,22 @@ class _DownloadHomeState extends State<DownloadHome> {
               task.speedSamples.clear();
             }
           }
-          task.speed = task.state == 'active' && !task.checkingLocalFiles
+          task.speed = task.state == 'active' && !task.checkingLocalFiles && !verifying
               ? '${formatTransferBytes(bytes)}/s'
               : '';
-          task.downloadBytesPerSecond = bytes;
+          task.downloadBytesPerSecond = verifying ? 0 : bytes;
         } on DownloadTaskNotFound {
-          if (!mounted ||
-              !tasks.contains(task) ||
-              task.pendingAction != null ||
-              task.gid != before.$1) {
-            return;
-          }
+          if (!current(before.$1)) return;
           task.markMissing();
         } catch (_) {
-          if (!mounted ||
-              !tasks.contains(task) ||
-              task.pendingAction != null ||
-              task.gid != before.$1) {
-            return;
-          }
+          if (!current(before.$1)) return;
           task.state = '连接中断';
           task.connectionFailures = min(task.connectionFailures + 1, 5);
           task.refreshDelay = (1 << task.connectionFailures) - 1;
         }
         if (task.state == '连接中断' || task.state == 'error') {
+          task._remoteVerificationGeneration = null;
+          task._verificationDetail = null;
           task.speed = '';
           task.downloadBytesPerSecond = 0;
         }
@@ -1395,7 +1452,8 @@ class _DownloadHomeState extends State<DownloadHome> {
             displayBefore !=
             (
               task.progress,
-              task.progressDetail,
+              task._displayProgress,
+              task._remoteVerificationGeneration,
               task.checkingLocalFiles,
               task.speed,
               task.downloadBytesPerSecond,
@@ -1414,7 +1472,7 @@ class _DownloadHomeState extends State<DownloadHome> {
         }
       }
 
-      final pending = List<DownloadTask>.of(tasks).iterator;
+      final pending = revisions.keys.iterator;
       Future<void> refreshNext() async {
         while (mounted && pending.moveNext()) {
           await refreshTask(pending.current);
@@ -2015,6 +2073,7 @@ class _DownloadHomeState extends State<DownloadHome> {
     if (_savingSettings) return;
     _savingSettings = true;
     var restoreSpeed = false;
+    var restoreVerification = false;
     var restoreTasks = false;
     final previous = settings;
     try {
@@ -2026,11 +2085,16 @@ class _DownloadHomeState extends State<DownloadHome> {
         directory: directory,
         connections: draftConnections,
         httpLimitKiB: limit,
+        httpVerification: draftHttpVerification,
         taskLimit: draftTaskLimit,
       );
       if (_isDesktop && updated.httpLimitKiB != settings.httpLimitKiB) {
         restoreSpeed = true;
         await engine.setHttpDownloadLimit(updated.httpLimitKiB);
+      }
+      if (_isDesktop && updated.httpVerification != settings.httpVerification) {
+        restoreVerification = true;
+        await engine.setHttpVerification(updated.httpVerification);
       }
       if (_isDesktop && updated.taskLimit != settings.taskLimit) {
         restoreTasks = true;
@@ -2053,6 +2117,13 @@ class _DownloadHomeState extends State<DownloadHome> {
           rollbackFailed = true;
         }
       }
+      if (restoreVerification) {
+        try {
+          await engine.setHttpVerification(previous.httpVerification);
+        } catch (_) {
+          rollbackFailed = true;
+        }
+      }
       if (restoreSpeed) {
         try {
           await engine.setHttpDownloadLimit(previous.httpLimitKiB);
@@ -2063,7 +2134,7 @@ class _DownloadHomeState extends State<DownloadHome> {
       if (mounted) {
         setState(
           () => settingsError = rollbackFailed
-              ? '设置未保存，部分限制无法恢复，请重新保存：$error'
+              ? '设置未保存，部分下载设置无法恢复，请重新保存：$error'
               : '无法保存下载设置：$error',
         );
       }
@@ -2207,6 +2278,35 @@ class _DownloadHomeState extends State<DownloadHome> {
                   onChanged: (value) {
                     if (value != null) setState(() => draftTaskLimit = value);
                   },
+                ),
+                const SizedBox(height: 24),
+                const Text(
+                  'HTTP 续传校验',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    for (final mode in HttpVerification.values)
+                      ChoiceChip(
+                        label: Text(mode.label),
+                        selected: draftHttpVerification == mode,
+                        onSelected: (_) =>
+                            setState(() => draftHttpVerification = mode),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  engine.supportsHttpVerification
+                      ? '${draftHttpVerification.description}'
+                          '已开始的任务下次续传时生效。两种模式都会按需核对下载源，并在下载完成前执行完整校验。'
+                      : '当前下载引擎暂不支持切换校验模式，更新引擎后将应用已保存的选择。',
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    fontSize: 12,
+                  ),
                 ),
                 const SizedBox(height: 24),
                 FilledButton.icon(
@@ -3507,9 +3607,195 @@ class _DownloadHomeState extends State<DownloadHome> {
     ),
   );
 
+  bool _canReplaceSource(DownloadTask task) {
+    if (task.gid?.startsWith('http-') != true ||
+        !const {'HTTP 文件', '下载任务'}.contains(task.kind) ||
+        task.hlsPage != null ||
+        !const {'active', 'waiting', 'paused', 'error'}.contains(task.state)) {
+      return false;
+    }
+    final uri = Uri.tryParse(task.source);
+    return uri != null &&
+        uri.host.isNotEmpty &&
+        (uri.scheme == 'http' || uri.scheme == 'https');
+  }
+
+  static const _skipRemoteLabel = '跳过本次远程核对';
+  static const _skipRemoteRisk =
+      '如果新旧内容不同，文件会拼接错误。本地分段校验无法证明是同一版本。'
+      '仍会检查文件大小和下载范围，并在下载完成前进行最终校验。';
+
+  Future<void> _replaceSource(DownloadTask task) async {
+    if (!_canReplaceSource(task) || task.pendingAction != null) return;
+    final gid = task.gid!;
+    final revision = task._statusRevision;
+    final form = GlobalKey<FormState>();
+    var url = '';
+    var skipRemote = false;
+    final confirmed = await showAppDialog<bool>(
+      context: context,
+      useRootNavigator: false,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => WindowAlertDialog(
+          title: const Text('更新下载链接'),
+          constraints: const BoxConstraints.tightFor(width: 500),
+          scrollable: true,
+          content: Form(
+            key: form,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(task.displayName, maxLines: 2, overflow: TextOverflow.ellipsis),
+                const SizedBox(height: 12),
+                const Text(
+                  '请粘贴同一文件的新直链。默认先确认文件版本。无法确认时会从服务器核对已有内容，'
+                  '最多可能重新读取整个文件。发现不一致时会停止并保留原进度。',
+                ),
+                const SizedBox(height: 16),
+                TextFormField(
+                  autofocus: true,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  keyboardType: TextInputType.url,
+                  decoration: const InputDecoration(labelText: '新下载链接'),
+                  onChanged: (value) => url = value.trim(),
+                  validator: (_) {
+                    final uri = Uri.tryParse(url);
+                    if (uri == null || uri.host.isEmpty || uri.userInfo.isNotEmpty ||
+                        !const {'http', 'https'}.contains(uri.scheme)) {
+                      return '请输入有效的 HTTP 或 HTTPS 直链';
+                    }
+                    if (Uri.parse(task.source).scheme == 'https' && uri.scheme != 'https') {
+                      return '原链接使用 HTTPS，请提供 HTTPS 直链';
+                    }
+                    return null;
+                  },
+                ),
+                const SizedBox(height: 8),
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  title: const Text(_skipRemoteLabel),
+                  subtitle: const Text('我已确认新旧链接指向同一文件的同一版本。'),
+                  value: skipRemote,
+                  onChanged: (value) => update(() => skipRemote = value == true),
+                ),
+                if (skipRemote)
+                  Text(
+                    _skipRemoteRisk,
+                    style: TextStyle(color: Theme.of(context).colorScheme.error),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+            FilledButton(
+              onPressed: () {
+                if (form.currentState!.validate()) Navigator.pop(context, true);
+              },
+              child: Text(skipRemote ? '直接续传' : '校验并继续'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirmed != true || !mounted || !tasks.contains(task)) return;
+    if (task.gid != gid || task._statusRevision != revision ||
+        task.pendingAction != null || !_canReplaceSource(task)) {
+      _showTaskMessage('任务状态已变化，未更新下载链接');
+      return;
+    }
+    setState(() => task.pendingAction = '正在更新下载链接…');
+    try {
+      final source = await engine.replaceHttpSource(
+        gid,
+        url,
+        skipRemoteVerification: skipRemote,
+      );
+      if (!mounted || !tasks.contains(task) || task.gid != gid) return;
+      setState(() {
+        task.source = source;
+        task.state = 'waiting';
+        task.queuePosition = null;
+        task.speed = '';
+        task.downloadBytesPerSecond = 0;
+        task.speedSamples.clear();
+        task.errorMessage = null;
+        task.refreshDelay = 0;
+        task.pendingAction = null;
+      });
+      await persistHistory();
+    } catch (error) {
+      if (!mounted || !tasks.contains(task) || task.gid != gid) return;
+      setState(() => task.pendingAction = null);
+      _showTaskMessage('更新下载链接失败：$error');
+    }
+    if (mounted) await refresh();
+  }
+
+  Future<void> _skipRemoteVerification(DownloadTask task, int generation) async {
+    final gid = task.gid;
+    bool current() =>
+        task.gid == gid &&
+        task.state == 'active' &&
+        task.pendingAction == null &&
+        task._remoteVerificationGeneration == generation &&
+        _canReplaceSource(task);
+    if (gid == null || !current()) return;
+    final confirmed = await showAppDialog<bool>(
+      context: context,
+      useRootNavigator: false,
+      builder: (context) => WindowAlertDialog(
+        title: const Text('$_skipRemoteLabel？'),
+        constraints: const BoxConstraints.tightFor(width: 460),
+        scrollable: true,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(task.displayName, maxLines: 2, overflow: TextOverflow.ellipsis),
+            const SizedBox(height: 12),
+            const Text('请确认下载源和已下载的内容属于同一文件的同一版本。'),
+            const SizedBox(height: 8),
+            const Text('本次已校验且未改动的本地分段会直接复用。缺少校验记录时，仍需先检查本地分段。'),
+            const SizedBox(height: 8),
+            Text(
+              _skipRemoteRisk,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('直接续传'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted || !tasks.contains(task)) return;
+    if (!current()) {
+      _showTaskMessage('本次远程核对已结束或任务状态已变化');
+      return;
+    }
+    setState(() => task.pendingAction = '正在跳过远程核对…');
+    try {
+      await engine.skipHttpVerification(gid, generation);
+    } catch (error) {
+      _showTaskMessage('跳过远程核对失败：$error');
+    }
+    if (!mounted || !tasks.contains(task) || task.gid != gid) return;
+    setState(() => task.pendingAction = null);
+    await refresh();
+  }
+
   Future<void> showTaskMenu(DownloadTask task, Offset anchor) async {
     final position = _taskMenuPosition(anchor);
     final available = task.pendingAction == null;
+    final generation = task._remoteVerificationGeneration;
     final http = task.gid?.startsWith('http-') == true;
     final playable = showsTaskPlayback(task);
     final canStartPlayback = available && !_startingPlayback.containsKey(task);
@@ -3547,6 +3833,16 @@ class _DownloadHomeState extends State<DownloadHome> {
         item('copy', '复制下载链接', Icons.link, enabled: task.downloadLink != null),
         if (http) ...[
           const PopupMenuDivider(),
+          if (_canReplaceSource(task))
+            item('replaceSource', '更新下载链接', Icons.edit_outlined, enabled: available),
+          if (generation != null)
+            item('skipRemote', _skipRemoteLabel, Icons.fast_forward_outlined, enabled: available),
+          if (const {'HTTP 文件', '下载任务'}.contains(task.kind) &&
+              const {'active', 'waiting', 'paused', 'error'}.contains(task.state)) ...[
+            item('locatePart', task.state == 'active' ? '暂停并定位续传文件' : '定位续传文件',
+                Icons.folder_copy_outlined, enabled: available),
+            item('sendPart', '发送下载任务到其他设备', Icons.send_outlined, enabled: available),
+          ],
           item('diagnostics', '下载诊断', Icons.monitor_heart_outlined),
           if (canToggleTask(task))
             item('connections', '调整连接数', Icons.tune, enabled: available),
@@ -3568,6 +3864,14 @@ class _DownloadHomeState extends State<DownloadHome> {
         await openTaskFolder(task);
       case 'copy':
         await copyTaskLink(task);
+      case 'replaceSource':
+        await _replaceSource(task);
+      case 'skipRemote':
+        if (generation != null) await _skipRemoteVerification(task, generation);
+      case 'locatePart':
+        await _sharePartial(task, send: false);
+      case 'sendPart':
+        await _sharePartial(task, send: true);
       case 'diagnostics':
         await showTaskDiagnostics(task);
       case 'connections':
@@ -3745,7 +4049,7 @@ class _DownloadHomeState extends State<DownloadHome> {
                     ],
                     const SizedBox(height: 5),
                     Tooltip(
-                      message: '${task.engineLabel} · ${task.statusLabel}  ${task.progressDetail}',
+                      message: '${task.engineLabel} · ${task.statusLabel}  ${task._displayProgress}',
                       child: Text(
                         [
                           if (_waitingPreview.contains(task))
@@ -3756,8 +4060,8 @@ class _DownloadHomeState extends State<DownloadHome> {
                                 : '正在准备播放…'
                           else if (task.speed.isNotEmpty) '${task.statusLabel}  ${task.speed}'
                           else task.statusLabel,
-                          if (task.progressDetail.isNotEmpty)
-                            task.progressDetail.split(' · 近').first,
+                          if (task._displayProgress.isNotEmpty)
+                            task._displayProgress.split(' · 近').first,
                         ].join(' · '),
                         style: TextStyle(fontSize: 12, color: task.state == 'error' ? colors.error : muted),
                       ),
@@ -3786,6 +4090,13 @@ class _DownloadHomeState extends State<DownloadHome> {
                         : Icons.play_circle_outline,
                     size: 18,
                   ),
+                ),
+              if (task._remoteVerificationGeneration case final generation?)
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: _skipRemoteLabel,
+                  onPressed: () => _skipRemoteVerification(task, generation),
+                  icon: const Icon(Icons.fast_forward_outlined, size: 18),
                 ),
               if (canToggleTask(task))
                 IconButton(
@@ -4386,6 +4697,12 @@ class _DownloadHomeState extends State<DownloadHome> {
                       ? buildCompletedBreadcrumb(titleStyle)
                       : Text(titles[selected], style: titleStyle),
                 ),
+                if (selected == 0)
+                  IconButton(
+                    tooltip: '打开续传文件 (.clear-part)',
+                    icon: const Icon(Icons.file_open_outlined),
+                    onPressed: () => _openPartial(),
+                  ),
                 if (selected != 2 && showActionLabels) ...[
                   OutlinedButton.icon(
                     onPressed: pickTorrent,

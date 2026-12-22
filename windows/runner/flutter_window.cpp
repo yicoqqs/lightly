@@ -4408,6 +4408,11 @@ bool FlutterWindow::OnCreate() {
     if (browser_channel_) {
       browser_channel_->InvokeMethod("startupBrowserReady",
           std::make_unique<flutter::EncodableValue>(browser_tabs_.contains(0)));
+      for (const auto& path : pending_partial_files_) {
+        browser_channel_->InvokeMethod("openPartial",
+            std::make_unique<flutter::EncodableValue>(path));
+      }
+      pending_partial_files_.clear();
       for (const auto& url : pending_external_urls_) {
         browser_channel_->InvokeMethod("openExternalUrl",
             std::make_unique<flutter::EncodableValue>(url));
@@ -4501,6 +4506,7 @@ LRESULT FlutterWindow::HandleDroppedFiles(HWND hwnd, HANDLE files,
                      !pending_browser_tabs_.contains(id) &&
                      !queued_navigations_.contains(id) &&
                      !dropped_pdf_paths_.contains(id);
+  flutter::EncodableList partials;
   const UINT count = browser_channel_ ? DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0) : 0;
   for (UINT index = 0; index < count; ++index) {
     const UINT length = DragQueryFileW(drop, index, nullptr, 0);
@@ -4508,6 +4514,21 @@ LRESULT FlutterWindow::HandleDroppedFiles(HWND hwnd, HANDLE files,
     std::wstring path(length + 1, L'\0');
     if (DragQueryFileW(drop, index, path.data(), length + 1) != length) continue;
     path.resize(length);
+    const auto extension = path.find_last_of(L'.');
+    if (extension != std::wstring::npos &&
+        _wcsicmp(path.c_str() + extension, L".clear-part") == 0) {
+      // Do not probe network paths while dispatching a drop on the UI thread.
+      if (path.size() < 3 || path[1] != L':' || path[2] != L'\\' ||
+          GetDriveTypeW(path.substr(0, 3).c_str()) == DRIVE_REMOTE) continue;
+      const DWORD attributes = GetFileAttributesW(path.c_str());
+      if (attributes == INVALID_FILE_ATTRIBUTES ||
+          (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) continue;
+      auto utf8 = Utf8FromUtf16(path.c_str());
+      if (!utf8.empty()) partials.emplace_back(std::move(utf8));
+      continue;
+    }
+    // Keep the existing first-supported-file behavior for mixed media drops.
+    if (!partials.empty()) continue;
     if (IsLocalVideoFile(path)) {
       const auto utf8_path = Utf8FromUtf16(path.c_str());
       if (utf8_path.empty()) continue;
@@ -4539,6 +4560,21 @@ LRESULT FlutterWindow::HandleDroppedFiles(HWND hwnd, HANDLE files,
     break;
   }
   DragFinish(drop);
+  if (!partials.empty()) {
+    // Secondary browser engines do not own a download task list.
+    const auto primary = browser_windows_.find(download_window);
+    if (primary == browser_windows_.end() || !primary->second->browser_channel_) return 0;
+    const auto owner = primary->second;
+    if (owner != this) PostThreadMessageW(GetCurrentThreadId(), kShowDownloads, 0, 0);
+    using flutter::EncodableMap;
+    using flutter::EncodableValue;
+    EncodableMap data{{EncodableValue("paths"), EncodableValue(std::move(partials))}};
+    if (owner == this && detached) {
+      data.emplace(EncodableValue("viewId"), EncodableValue(detached->view_id()));
+    }
+    owner->browser_channel_->InvokeMethod("openDroppedPartials",
+        std::make_unique<EncodableValue>(std::move(data)));
+  }
   return 0;
 }
 
@@ -4591,7 +4627,8 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   if (message == WM_COPYDATA) {
     const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
     if (!browser_channel_ || !data ||
-        (data->dwData != kOpenUrlCopyData && data->dwData != kOpenVideoCopyData) ||
+        (data->dwData != kOpenUrlCopyData && data->dwData != kOpenVideoCopyData &&
+         data->dwData != kOpenPartCopyData) ||
         !data->lpData || data->cbData < sizeof(wchar_t) ||
         data->cbData > 32768 * sizeof(wchar_t) ||
         data->cbData % sizeof(wchar_t) != 0) return FALSE;
@@ -4602,6 +4639,15 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     if (path.find(L'\0') != std::wstring::npos) return FALSE;
     const auto utf8_path = Utf8FromUtf16(path.c_str());
     if (utf8_path.empty()) return FALSE;
+    if (data->dwData == kOpenPartCopyData) {
+      if (!flutter_first_frame_ready_) {
+        pending_partial_files_.push_back(utf8_path);
+      } else {
+        browser_channel_->InvokeMethod("openPartial",
+            std::make_unique<flutter::EncodableValue>(utf8_path));
+      }
+      return TRUE;
+    }
     if (data->dwData == kOpenUrlCopyData) {
       if (!flutter_first_frame_ready_) {
         pending_external_urls_.push_back(utf8_path);

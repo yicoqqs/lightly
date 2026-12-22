@@ -45,6 +45,43 @@ class _History extends TaskHistoryStore {
 }
 
 class _RecoveryEngine extends FakeDownloadEngine {
+  final replacements = <List<Object?>>[];
+  final skips = <List<Object?>>[];
+  bool verifying = false;
+  bool backgroundCheck = false;
+  Map<String, dynamic> verification = {};
+  Completer<void>? delayReplacement;
+  Completer<void>? delayStatus;
+  int delayedBatches = 0;
+  bool failReplacement = false;
+
+  @override
+  Future<dynamic> call(String method, [List<Object?> params = const []]) async {
+    switch (method) {
+      case 'replaceHttpSource':
+        replacements.add(params);
+        if (delayReplacement case final pending?) await pending.future;
+        if (failReplacement) throw StateError('引擎拒绝更新');
+        verifying = false;
+        verification = {};
+        return params[1];
+      case 'skipHttpVerification':
+        skips.add(params);
+        verifying = false;
+        verification = {};
+        return params[0];
+      default:
+        return super.call(method, params);
+    }
+  }
+
+  @override
+  Future<Map<String, Map<String, dynamic>>> httpProgress(List<String> ids) async {
+    if (delayStatus == null) return const {};
+    delayedBatches++;
+    return {for (final gid in ids) gid: await status(gid)};
+  }
+
   final fileRemovals = <String>[];
   final statusRequests = <String>[];
   final diagnosticRequests = <String>[];
@@ -91,7 +128,27 @@ class _RecoveryEngine extends FakeDownloadEngine {
       offlineRequests--;
       throw const SocketException('Engine offline');
     }
-    return super.status(gid);
+    final data = await super.status(gid);
+    if (backgroundCheck) {
+      data.addAll({
+        'verificationPhase': 'background',
+        'integrityStatus': '后台校验 28% · 42.5 MiB/s · 预计剩余 7 分 18 秒',
+        'activeConnections': 4,
+        'configuredConnections': 8,
+      });
+    }
+    if (verifying) {
+      data.addAll({
+        'verifyingContent': true,
+        'integrityStatus': '正在校验续传内容 54% · 15.2 MiB/s',
+        'downloadSpeed': '0',
+        'activeConnections': 0,
+        'configuredConnections': 8,
+      });
+    }
+    data.addAll(verification);
+    if (delayStatus case final pending?) await pending.future;
+    return data;
   }
 
   String? failRemove;
@@ -226,10 +283,47 @@ void main() {
   }
 
   Future<void> openTaskMenu(WidgetTester tester) async {
-    await tester.tap(find.byTooltip('更多操作'));
+    await tester.tap(find.byTooltip('更多操作').first);
     // The task row also recognizes double clicks.
     await tester.pump(const Duration(milliseconds: 350));
     await tester.pumpAndSettle();
+  }
+
+  const skipLabel = '跳过本次远程核对';
+  const newUrl = 'https://example.test/video.mp4?token=fresh';
+  const remote = {
+    'canSkipRemoteVerification': true,
+    'verificationGeneration': 42,
+    'verificationPhase': 'remote',
+  };
+
+  Future<void> openVerification(WidgetTester tester, {String phase = 'remote'}) async {
+    await history.save([
+      {..._video, 'gid': 'http-check', 'state': 'active'},
+    ]);
+    engine
+      ..currentStatus = 'active'
+      ..verifying = true
+      ..verification = {...remote, 'verificationPhase': phase};
+    await openDownloads(tester);
+    await tester.pump(const Duration(seconds: 2));
+  }
+
+  Future<void> openSkipDialog(WidgetTester tester) async {
+    await tester.tap(find.byTooltip(skipLabel));
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> openReplacement(WidgetTester tester) async {
+    await openTaskMenu(tester);
+    await tester.tap(find.text('更新下载链接'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<CheckboxListTile>(
+      find.widgetWithText(CheckboxListTile, skipLabel),
+    ).value, isFalse);
+    expect(find.text('校验并继续'), findsOneWidget);
+    await tester.enterText(find.widgetWithText(TextField, '新下载链接'), newUrl);
   }
 
   Future<void> remove(WidgetTester tester, {required bool files}) async {
@@ -261,6 +355,265 @@ void main() {
     expect(engine.removedTasks, ['http-1']);
     expect(engine.fileRemovals, isEmpty);
     expect(history.load(), isEmpty);
+  });
+
+  testWidgets('更新失败任务的直链会复用原任务并保存新地址', (tester) async {
+    await history.save([
+      {..._video, 'gid': 'http-model', 'state': 'error'},
+    ]);
+    await openDownloads(tester);
+    await openTaskMenu(tester);
+    await tester.tap(find.text('更新下载链接'));
+    await tester.pumpAndSettle();
+    final field = find.widgetWithText(TextField, '新下载链接');
+    await tester.enterText(field, 'file:///invalid');
+    await tester.tap(find.text('校验并继续'));
+    await tester.pumpAndSettle();
+    expect(engine.replacements, isEmpty);
+    const url = 'https://example.test/new/model.gguf';
+    await tester.enterText(field, url);
+    await tester.tap(find.text('校验并继续'));
+    await tester.pumpAndSettle();
+    expect(engine.replacements, [
+      ['http-model', url],
+    ]);
+    expect(history.load().single['source'], url);
+    expect(history.load().single['gid'], 'http-model');
+  });
+
+  testWidgets('正在下载时取消换链不暂停，跳过远程核对仅在本次提交生效', (tester) async {
+    await openVerification(tester);
+    await openReplacement(tester);
+    await tester.tap(find.text(skipLabel));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('文件会拼接错误'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(engine.pausedTasks, isEmpty);
+    expect(engine.replacements, isEmpty);
+    expect(engine.skips, isEmpty);
+    expect(history.load().single['source'], _video['source']);
+    expect(history.load().single['state'], 'active');
+    expect(find.byTooltip(skipLabel), findsOneWidget);
+
+    await openReplacement(tester);
+    await tester.tap(find.text(skipLabel));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('直接续传'));
+    await tester.pumpAndSettle();
+    expect(engine.replacements, [
+      ['http-check', newUrl, true],
+    ]);
+    expect(engine.pausedTasks, isEmpty);
+    expect(engine.resumedTasks, isEmpty);
+    expect(engine.skips, isEmpty);
+    expect(history.load().single['source'], newUrl);
+    expect(history.load().single, isNot(contains('skipRemoteVerification')));
+    await openReplacement(tester);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('排队任务可换链，提交期间禁用重复操作，失败保留原地址', (tester) async {
+    final pending = Completer<void>();
+    engine
+      ..delayReplacement = pending
+      ..failReplacement = true;
+    await history.save([
+      {..._video, 'gid': 'http-queued', 'state': 'waiting'},
+    ]);
+    await openDownloads(tester);
+    await openReplacement(tester);
+    await tester.tap(find.text('校验并继续'));
+    await tester.pumpAndSettle();
+    await openTaskMenu(tester);
+    final action = tester.widget<PopupMenuItem<String>>(
+      find.widgetWithText(PopupMenuItem<String>, '更新下载链接'),
+    );
+    expect(action.enabled, isFalse);
+    await tester.tapAt(const Offset(10, 10));
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(engine.replacements, [
+      ['http-queued', newUrl],
+    ]);
+    expect(engine.pausedTasks, isEmpty);
+    expect(history.load().single['source'], _video['source']);
+    expect(find.textContaining('更新下载链接失败'), findsOneWidget);
+  });
+
+  testWidgets('暂停任务仍可更新直链，但不能直接跳过远程核对', (tester) async {
+    await history.save([
+      {..._video, 'gid': 'http-paused', 'state': 'paused'},
+    ]);
+    engine
+      ..currentStatus = 'paused'
+      ..verification = remote;
+    await openDownloads(tester);
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.byTooltip(skipLabel), findsNothing);
+    await openTaskMenu(tester);
+    expect(find.text('更新下载链接'), findsOneWidget);
+    expect(find.text(skipLabel), findsNothing);
+  });
+
+  testWidgets('远程核对行快捷入口需要确认，菜单按当前代次跳过并继续下载', (tester) async {
+    await openVerification(tester);
+    await openSkipDialog(tester);
+    expect(find.textContaining('同一文件的同一版本'), findsOneWidget);
+    expect(find.textContaining('本次已校验且未改动的本地分段会直接复用'), findsOneWidget);
+    expect(find.textContaining('本地分段校验无法证明'), findsOneWidget);
+    expect(find.textContaining('文件大小和下载范围'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(engine.skips, isEmpty);
+    await openTaskMenu(tester);
+    await tester.tap(find.text(skipLabel));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('直接续传'));
+    await tester.pumpAndSettle();
+    expect(engine.skips, [
+      ['http-check', 42],
+    ]);
+    expect(engine.replacements, isEmpty);
+    expect(engine.pausedTasks, isEmpty);
+    expect(engine.resumedTasks, isEmpty);
+    expect(find.byTooltip(skipLabel), findsNothing);
+    expect(find.textContaining('正在校验续传内容'), findsNothing);
+    final saved = history.load().single;
+    expect(saved, isNot(contains('verificationGeneration')));
+    expect(saved, isNot(contains('canSkipRemoteVerification')));
+    expect(saved['source'], _video['source']);
+  });
+
+  testWidgets('流式核对代次改变时拒绝旧确认，重新确认只发送新代次', (tester) async {
+    await openVerification(tester, phase: 'stream');
+    await openSkipDialog(tester);
+    engine.verification = {...remote, 'verificationGeneration': 43};
+    await tester.pump(const Duration(seconds: 2));
+    await tester.tap(find.text('直接续传'));
+    await tester.pumpAndSettle();
+    expect(engine.skips, isEmpty);
+    expect(find.textContaining('本次远程核对已结束'), findsOneWidget);
+    await openSkipDialog(tester);
+    await tester.tap(find.text('直接续传'));
+    await tester.pumpAndSettle();
+    expect(engine.skips, [
+      ['http-check', 43],
+    ]);
+  });
+
+  testWidgets('旧引擎、无效代次、本地和后台校验都隐藏跳过入口', (tester) async {
+    await openVerification(tester);
+    for (final fields in <Map<String, dynamic>>[
+      {},
+      {...remote, 'verificationGeneration': '42'},
+      {...remote, 'canSkipRemoteVerification': false},
+      {...remote, 'verificationPhase': 'local'},
+      {...remote, 'verificationPhase': 'background'},
+      {...remote, 'verificationPhase': 'final'},
+    ]) {
+      engine.verification = fields;
+      await tester.pump(const Duration(seconds: 2));
+      expect(find.byTooltip(skipLabel), findsNothing, reason: '$fields');
+    }
+    await openTaskMenu(tester);
+    expect(find.text(skipLabel), findsNothing);
+  });
+
+  testWidgets('网盘任务不显示普通直链的换链和跳过按钮', (tester) async {
+    await history.save([
+      {..._video, 'kind': '夸克网盘', 'gid': 'http-cloud', 'state': 'active'},
+    ]);
+    engine
+      ..currentStatus = 'active'
+      ..verification = remote;
+    await openDownloads(tester);
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.byTooltip(skipLabel), findsNothing);
+    await openTaskMenu(tester);
+    expect(find.text('更新下载链接'), findsNothing);
+    expect(find.text(skipLabel), findsNothing);
+  });
+
+  testWidgets('跳过后丢弃此前发出的单条校验状态查询', (tester) async {
+    await openVerification(tester);
+    final oldStatus = Completer<void>();
+    engine.delayStatus = oldStatus;
+    final previousRequests = engine.statusRequests.length;
+    await tester.pump(const Duration(seconds: 2));
+    expect(engine.statusRequests.length, greaterThan(previousRequests));
+    await openSkipDialog(tester);
+    await tester.tap(find.text('直接续传'));
+    await tester.pumpAndSettle();
+    expect(engine.skips, hasLength(1));
+    oldStatus.complete();
+    await tester.pump();
+    await tester.pump();
+    expect(find.byTooltip(skipLabel), findsNothing);
+    expect(find.textContaining('正在校验续传内容'), findsNothing);
+  });
+
+  testWidgets('换链后丢弃此前发出的批量错误状态', (tester) async {
+    await history.save([
+      {..._video, 'gid': 'http-first', 'state': 'active'},
+      {'source': 'https://example.test/second.zip', 'gid': 'http-second', 'state': 'active'},
+    ]);
+    engine.currentStatus = 'active';
+    await openDownloads(tester);
+    final oldStatus = Completer<void>();
+    engine
+      ..currentStatus = 'error'
+      ..delayStatus = oldStatus;
+    await tester.pump(const Duration(seconds: 2));
+    expect(engine.delayedBatches, 1);
+    await openTaskMenu(tester);
+    await tester.tap(find.text('更新下载链接'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.widgetWithText(TextField, '新下载链接'), newUrl);
+    engine.currentStatus = 'active';
+    await tester.tap(find.text('校验并继续'));
+    await tester.pumpAndSettle();
+    expect(engine.replacements, [
+      ['http-first', newUrl],
+    ]);
+    oldStatus.complete();
+    await tester.pump();
+    await tester.pump();
+    final task = history.load().firstWhere((row) => row['gid'] == 'http-first');
+    expect(task['source'], newUrl);
+    expect(task['state'], isNot('error'));
+    expect(find.byTooltip('重试'), findsNothing);
+  });
+
+  testWidgets('换链校验时显示校验速度和已下载量，隐藏空闲连接数', (tester) async {
+    await history.save([
+      {..._video, 'gid': 'http-verify', 'state': 'active'},
+    ]);
+    engine
+      ..currentStatus = 'active'
+      ..verifying = true;
+    await openDownloads(tester);
+    await tester.pump(const Duration(seconds: 2));
+    final row = tester.widget<Text>(find.textContaining('正在校验续传内容 54%'));
+    expect(row.data, contains('15.2 MiB/s · 已下载'));
+    expect(row.data, isNot(contains('0 B/s')));
+    expect(row.data, isNot(contains('连接 0/8')));
+  });
+
+  testWidgets('后台校验显示剩余时间和下载速度', (tester) async {
+    await history.save([
+      {..._video, 'gid': 'http-parallel', 'state': 'active'},
+    ]);
+    engine
+      ..currentStatus = 'active'
+      ..backgroundCheck = true;
+    await openDownloads(tester);
+    await tester.pump(const Duration(seconds: 2));
+    final row = tester.widget<Text>(find.textContaining('后台校验 28%'));
+    expect(row.data, contains('预计剩余 7 分 18 秒'));
+    expect(row.data, contains('42.5 MiB/s'));
+    expect('/s'.allMatches(row.data!).length, 2);
   });
 
   testWidgets('request full HTTP diagnostics only when opening the report', (
@@ -925,7 +1278,7 @@ void main() {
   );
 
   for (final failAt in ['engine', 'settings store']) {
-    testWidgets('restore both download limits when saving fails at $failAt', (
+    testWidgets('restore limits and verification when saving fails at $failAt', (
       tester,
     ) async {
       await openDownloads(tester);
@@ -943,11 +1296,16 @@ void main() {
           )
           .onChanged!(12);
       await tester.pump();
+      await tester.ensureVisible(find.text('严格校验'));
+      await tester.tap(find.text('严格校验'));
+      await tester.pumpAndSettle();
       await tester.ensureVisible(find.text('保存设置'));
       await tester.tap(find.text('保存设置'));
       await tester.pumpAndSettle();
       expect(find.textContaining('无法保存下载设置'), findsOneWidget);
       expect(engine.httpLimitKiB, 0);
+      expect(engine.httpVerification, HttpVerification.smart);
+      expect(settings.load().httpVerification, HttpVerification.smart);
       expect(engine.taskLimit, 3);
       expect(settings.load().httpLimitKiB, 0);
       expect(settings.load().taskLimit, 3);

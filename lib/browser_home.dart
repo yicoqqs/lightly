@@ -290,9 +290,22 @@ class BrowserHome extends StatefulWidget {
     this.privateBrowser = false,
     this.initialUrl,
     this.initialVideo,
+    this.initialPartial,
+    this.onOpenPartial,
     this.bookmarksFile,
     this.chooseBookmarkHtmlFile,
   });
+
+  static Future<void> sendPartial(BuildContext context, String path) async {
+    final transfer = context.findAncestorStateOfType<_BrowserHomeState>()?._quickTransfer;
+    if (transfer == null || !transfer.canSelectSources || transfer.choosing) {
+      throw StateError('请先结束当前快传，再发送下载任务');
+    }
+    transfer.setVisible(true);
+    transfer.selectFiles();
+    await transfer.addPaths([path]);
+    if (transfer.error != null) throw StateError(transfer.error!);
+  }
 
   static Future<bool> openVideoTab(
     BuildContext context,
@@ -370,6 +383,8 @@ class BrowserHome extends StatefulWidget {
   final bool privateBrowser;
   final String? initialUrl;
   final String? initialVideo;
+  final String? initialPartial;
+  final ValueChanged<String>? onOpenPartial;
 
   @override
   State<BrowserHome> createState() => _BrowserHomeState();
@@ -4938,6 +4953,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   int? _reportedLinuxPageTop;
   late final _quickTransfer = QuickTransferController(
     privateWindow: widget.privateBrowser,
+    onPartialsReceived: _promptForReceivedPartial,
   );
   final _quickTransferWidth = ValueNotifier<double?>(null);
   late final _quickTransferLayoutChanges = Listenable.merge([
@@ -5128,6 +5144,20 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       }
       if (call.method == 'downloadsPending' && mounted) {
         if (widget.downloads != null) unawaited(_takeDownloads());
+        return;
+      }
+      if (call.method == 'openDroppedPartials' && mounted) {
+        final data = call.arguments;
+        if (data is Map && data['paths'] is List) {
+          unawaited(_showPartials(
+            (data['paths'] as List).whereType<String>(),
+            window: _detachedWindows[data['viewId']],
+          ));
+        }
+        return;
+      }
+      if (call.method == 'openPartial' && call.arguments is String) {
+        _showPartial(call.arguments as String);
         return;
       }
       if (call.method == 'openExternalUrl' && call.arguments is String) {
@@ -5347,7 +5377,11 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             _preferences.openHomeInNewTabs
         ? _preferences.homeUrl
         : null;
-    if (initialVideo != null) {
+    if (widget.initialPartial != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _showPartial(widget.initialPartial!);
+      });
+    } else if (initialVideo != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) unawaited(_openLocalVideo(initialVideo));
       });
@@ -7457,6 +7491,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                               Positioned.fill(
                                 child: QuickTransferPanel(
                                   controller: _quickTransfer,
+                                  onOpenPartial: widget.onOpenPartial == null
+                                      ? null
+                                      : _showPartial,
                                   readClipboardFiles: () async =>
                                       await _channel.invokeListMethod<String>(
                                         'quickTransferClipboardFiles',
@@ -9084,6 +9121,51 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       );
     } else {
       setState(() {});
+    }
+  }
+
+  Future<void> _promptForReceivedPartial(List<String> paths) async {
+    final binding = WidgetsBinding.instance;
+    if (!mounted ||
+        paths.length != 1 ||
+        !_quickTransfer.visible ||
+        binding.lifecycleState != AppLifecycleState.resumed) {
+      return;
+    }
+    // The peer's final acknowledgement can arrive after the receipt frame.
+    // Schedule a frame even if the transfer UI is already idle.
+    await binding.endOfFrame;
+    if (mounted &&
+        _quickTransfer.visible &&
+        _quickTransfer.stage == QuickTransferStage.received &&
+        identical(paths, _quickTransfer.receivedPartials) &&
+        binding.lifecycleState == AppLifecycleState.resumed) {
+      _showPartial(paths.single);
+    }
+  }
+
+  void _showPartial(String path) => unawaited(_showPartials([path]));
+
+  Future<void> _showPartials(
+    Iterable<String> paths, {
+    _DetachedBrowserWindow? window,
+  }) async {
+    final open = widget.onOpenPartial;
+    if (!mounted || widget.downloads == null || open == null) return;
+    final files = paths.where((p) => p.toLowerCase().endsWith('.clear-part')).toSet();
+    if (files.isEmpty) return;
+    if (window != null && _detachedTabs[_downloads] != window) {
+      _downloadsMounted = true;
+      await _assignTabToWindow(_downloads, window);
+      if (!mounted) return;
+      if (_detachedTabs[_downloads] != window) _openDownloads();
+    } else {
+      _openDownloads(window: window);
+    }
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return;
+    for (final path in files) {
+      open(path);
     }
   }
 

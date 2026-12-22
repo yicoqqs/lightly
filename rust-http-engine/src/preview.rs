@@ -23,13 +23,14 @@ pub(super) fn supported(task: &Task) -> bool {
 }
 
 fn downloaded_end(task: &Task, offset: u64) -> u64 {
-    task.segments
+    let end = task.segments
         .iter()
         .find_map(|segment| {
             let end = segment.start.saturating_add(segment.done);
             (segment.start <= offset && offset < end).then_some(end)
         })
-        .unwrap_or(offset)
+        .unwrap_or(offset);
+    task.verification.preview_end(offset, end)
 }
 
 fn request_range(task: &mut Task, offset: u64) {

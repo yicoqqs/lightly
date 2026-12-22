@@ -29,6 +29,15 @@ enum CompletedSort {
 
 typedef CompletedView = ({CompletedSort sort, bool byFolder});
 
+enum HttpVerification {
+  smart('智能校验', '本机续传时复用已核验的记录，必要时在后台校验。'),
+  strict('严格校验', '续传前逐段校验已下载的内容。');
+
+  const HttpVerification(this.label, this.description);
+  final String label;
+  final String description;
+}
+
 class DownloadSettings {
   static const _maxWindowsTaskConnections = 2048;
   static final maxTaskConnections = Platform.isWindows
@@ -54,12 +63,14 @@ class DownloadSettings {
     required this.directory,
     required this.connections,
     this.httpLimitKiB = 0,
+    this.httpVerification = HttpVerification.smart,
     this.taskLimit = 3,
   });
 
   final String directory;
   final int connections;
   final int httpLimitKiB;
+  final HttpVerification httpVerification;
   final int taskLimit;
 
   factory DownloadSettings.defaults() {
@@ -91,6 +102,10 @@ class DownloadSettings {
           ? connections
           : defaults.connections,
       httpLimitKiB: limit is int && limit >= 0 && limit <= 1048576 ? limit : 0,
+      httpVerification: HttpVerification.values.firstWhere(
+        (mode) => mode.name == data['httpVerification'],
+        orElse: () => defaults.httpVerification,
+      ),
       taskLimit: taskLimit is int && taskLimit >= 1 && taskLimit <= maxTaskLimit
           ? taskLimit
           : defaults.taskLimit,
@@ -101,6 +116,7 @@ class DownloadSettings {
     'directory': directory,
     'connections': connections,
     'httpLimitKiB': httpLimitKiB,
+    'httpVerification': httpVerification.name,
     'taskLimit': taskLimit,
   };
 }

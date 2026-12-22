@@ -17,10 +17,12 @@ class QuickTransferPanel extends StatefulWidget {
     super.key,
     required this.controller,
     required this.readClipboardFiles,
+    this.onOpenPartial,
   });
 
   final QuickTransferController controller;
   final Future<List<String>> Function() readClipboardFiles;
+  final ValueChanged<String>? onOpenPartial;
 
   @override
   State<QuickTransferPanel> createState() => _QuickTransferPanelState();
@@ -863,6 +865,13 @@ class _QuickTransferPanelState extends State<QuickTransferPanel> {
 
   List<Widget> _reviewActions() => [
     if (!_transfer.canSelectIncoming) _note('此发送端需要整批接收'),
+    if (_savings(
+          _transfer.canSelectIncoming
+              ? _transfer.incomingSelection
+              : _transfer.incoming,
+        )
+        case final saved when saved > 0)
+      _note('续传文件仅发送已下载的部分，节省 ${formatTransferBytes(saved)}'),
     const SizedBox(height: 12),
     _destinationCard(),
     const SizedBox(height: 12),
@@ -1089,6 +1098,27 @@ class _QuickTransferPanelState extends State<QuickTransferPanel> {
     _note(
       '${_transfer.completed} 个文件 · ${formatTransferBytes(_transfer.bytes)}',
     ),
+    if (_savings(_transfer.incoming) case final saved when saved > 0)
+      _note('已跳过 ${formatTransferBytes(saved)} 未下载区域'),
+    if (widget.onOpenPartial case final open?) ...[
+      if (_transfer.receivedPartials.isNotEmpty) ...[
+        const SizedBox(height: 16),
+        _heading('可继续下载'),
+        for (final path in _transfer.receivedPartials)
+          ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.downloading_outlined),
+            title: Text(
+              File(path).uri.pathSegments.last,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => open(path),
+          ),
+      ],
+    ],
     if (_transfer.receivedFolder case final folder?) ...[
       const SizedBox(height: 10),
       _note(folder),
@@ -1103,6 +1133,16 @@ class _QuickTransferPanelState extends State<QuickTransferPanel> {
       ]),
     ],
   ];
+
+  int _savings(Iterable<QuickTransferEntry> entries) {
+    var saved = 0;
+    for (final entry in entries) {
+      if (entry.partial case final partial?) {
+        saved += partial.fileBytes - (entry.bytes ?? partial.fileBytes);
+      }
+    }
+    return saved;
+  }
 
   List<Widget> _history() {
     final history = _transfer.history;

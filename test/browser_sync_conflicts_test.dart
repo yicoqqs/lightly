@@ -8,6 +8,19 @@ import 'package:flutter_test/flutter_test.dart';
 const a = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const b = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 void main() {
+  test('download verification conflicts display Chinese labels', () {
+    final key = jsonEncode(['file:settings.json', 'httpVerification']);
+    final left = SyncState().edit(a, {}, {key: 'smart'});
+    final right = SyncState().edit(b, {}, {key: 'strict'});
+    final review = SyncConflictReview(left.merge(right), left.values(), a);
+    final item = review.items.single;
+    expect(item.title, '设置 · HTTP 续传校验');
+    expect(
+      item.options.map((o) => o.summary),
+      unorderedEquals(['智能校验', '严格校验']),
+    );
+  });
+
   test(
     'Per-item selections may choose local settings and a remote deletion independently',
     () {
