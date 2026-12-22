@@ -55,6 +55,17 @@ fn stamp(t: &Task) -> Option<Stamp> {
     })
 }
 
+// Updating just the URL in the footer preserves an existing smart checkpoint.
+// Never mark a file changed outside the engine as verified.
+pub(super) fn prepare_partial(t: &mut Task, options: Option<&Value>) -> Result<(), String> {
+    let cached = t.local_stamp.is_some() && t.local_stamp == stamp(t);
+    portable::prepare(t, options)?;
+    if cached {
+        t.local_stamp = stamp(t);
+    }
+    Ok(())
+}
+
 // Called with exclusive disk access, after writing any portable footer.
 pub(super) fn checkpoint(t: &mut Task) {
     if t.verification.cacheable && !t.checksums.is_empty() && t.verification.pending.is_empty() {

@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod source;
 
 const MAGIC: &[u8; 16] = b"LIGHTLY-PART-001";
 const MAX: usize = 4 * 1024 * 1024;
@@ -72,25 +73,29 @@ pub(super) fn detach(t: &Task) -> Result<(), String> {
     Ok(())
 }
 
-// Never put provider state, HTTP headers, cookies, userinfo or signed
-// query strings in a file that the user may send to another computer.
-fn shareable(source: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(source) else {
-        return false;
+// Only an explicit export can carry a signed link. The choice does not
+// persist into later pauses or a task that has switched sources.
+pub(super) fn prepare(t: &Task, options: Option<&Value>) -> Result<(), String> {
+    let include = match options {
+        None => false,
+        Some(v) if v["generation"].as_u64() == Some(t.generation) => {
+            v["includeSource"].as_bool().ok_or("无效的续传选项")?
+        }
+        Some(_) => return Err("下载任务已改变，请重新选择续传文件".into()),
     };
-    url.username().is_empty()
-        && url.password().is_none()
-        && url.fragment().is_none()
-        && url.query_pairs().all(|(k, _)| {
-            matches!(
-                k.to_ascii_lowercase().as_str(),
-                "revision" | "filepath" | "download" | "file_path" | "filename"
-            )
-        })
+    write_trailer(t, include)
 }
 
 pub(super) fn attach(t: &Task) -> Result<(), String> {
-    let mut m = snapshot(t)?;
+    write_trailer(t, false)
+}
+
+fn write_trailer(t: &Task, include: bool) -> Result<(), String> {
+    let source = source::export(&t.source, include);
+    if include && source.is_none() {
+        return Err("链接包含账号凭据，不能写入续传文件".into());
+    }
+    let mut m = snapshot(t, source)?;
     let path = Path::new(&t.part_path);
     let mut f = OpenOptions::new()
         .read(true)
@@ -103,10 +108,6 @@ pub(super) fn attach(t: &Task) -> Result<(), String> {
         .map(|v| v.0)
         .unwrap_or(f.metadata().map_err(|e| e.to_string())?.len());
     m["length"] = json!(len);
-    if !shareable(&t.source) {
-        m["source"] = Value::Null;
-        m["validator"] = Value::Null;
-    }
     if previous.as_ref().is_some_and(|v| v.1 == m) {
         return Ok(());
     }
@@ -171,6 +172,9 @@ pub(super) fn inspect(path: &Path) -> Result<Value, String> {
 }
 
 pub(super) fn adopt(t: &mut Task, path: &Path, m: &Value, state: &Path) -> Result<(), String> {
+    if source::http_source(&t.source).is_none() {
+        return Err("请提供有效且不含账号密码的 HTTP 或 HTTPS 下载直链".into());
+    }
     if path.parent() != Some(Path::new(&t.dir))
         || inspect(path)? != *m
         || m["name"] != t.filename
@@ -190,7 +194,7 @@ pub(super) fn adopt(t: &mut Task, path: &Path, m: &Value, state: &Path) -> Resul
     Ok(())
 }
 
-fn snapshot(t: &Task) -> Result<Value, String> {
+fn snapshot(t: &Task, source: Option<&str>) -> Result<Value, String> {
     if !resume::direct(t)
         || !matches!(t.status.as_str(), "paused" | "error")
         || !t.range_supported
@@ -216,9 +220,9 @@ fn snapshot(t: &Task) -> Result<Value, String> {
         return Err("分段数量超出续传包限制".into());
     }
     let mut m = json!({
-        "version":1, "name":t.filename, "source":t.source, "total":t.total,
+        "version":1, "name":t.filename, "source":source, "total":t.total,
         "completed":t.completed, "ranges":ranges, "sha256":t.expected_sha256,
-        "validator": if t.single_response || t.source_conflict || t.remote_check.skipped() {None} else {t.validator.as_ref()}
+        "validator": if source.is_none() || t.single_response || t.source_conflict || t.remote_check.skipped() {None} else {t.validator.as_ref()}
     });
     if !t.checksums.is_empty() {
         integrity::validate(&t.segments, &t.checksums)?;
@@ -286,8 +290,7 @@ fn restore(t: &mut Task, m: &Value, path: &Path) -> Result<(), String> {
     {
         return Err(bad.into());
     }
-    // Signed links are redacted on export. Without a known original
-    // resource, the receiving device must compare the saved content.
+    // A link recovered locally is not proof of the original resource.
     t.validator = None;
     t.checksums = match m.get("checksums") {
         Some(v) => {

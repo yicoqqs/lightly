@@ -255,6 +255,10 @@ class DownloadEngine {
       final message =
           (body['error'] as Map?)?['message']?.toString() ?? '请检查任务状态';
       // An older external engine can still list and resume existing jobs.
+      if (message.trim() == '不支持的操作：$method') {
+        if (method == 'findPartialSource') return null;
+        if (method == 'partialLinkPolicy') return {'mode': 'legacy'};
+      }
       if (method == 'setHttpVerification' &&
           message.trim() == '不支持的操作：setHttpVerification') {
         _supportsHttpVerification = false;

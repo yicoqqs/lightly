@@ -1996,13 +1996,23 @@ fn rpc(
             let path = params.first().and_then(Value::as_str).ok_or("缺少文件路径")?;
             portable::inspect(Path::new(path))
         }
+        "findPartialSource" => {
+            let path = params.first().and_then(Value::as_str).ok_or("缺少文件路径")?;
+            portable::source::find(Path::new(path), tasks)
+        }
+        "partialLinkPolicy" => {
+            let gid = params.first().and_then(Value::as_str).ok_or("缺少任务 ID")?;
+            let t = tasks.get(gid).ok_or("任务不存在")?.lock().map_err(|e| e.to_string())?;
+            portable::source::policy(&t)
+        }
         "preparePartial" => {
             let gid = params.first().and_then(Value::as_str).ok_or("缺少任务 ID")?;
             let task = tasks.get(gid).ok_or("任务不存在")?;
             let io = task.lock().map_err(|e| e.to_string())?.io_lock.clone();
             let _guard = io.write().map_err(|e| e.to_string())?;
-            let t = task.lock().map_err(|e| e.to_string())?;
-            portable::attach(&t)?;
+            let mut t = task.lock().map_err(|e| e.to_string())?;
+            verification::prepare_partial(&mut t, params.get(1))?;
+            save(&t, state_dir)?;
             Ok(json!(t.part_path))
         }
         "addPortable" | "addUri" | "addQuarkShareFile" | "addQuarkCloudFile" | "addCloudShareFile" => {

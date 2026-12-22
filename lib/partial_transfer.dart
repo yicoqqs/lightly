@@ -12,7 +12,23 @@ extension _PartialTransfer on _DownloadHomeState {
         task.downloadBytesPerSecond = 0;
         await persistHistory();
       }
-      final path = await engine.call('preparePartial', [gid]) as String;
+      final policy = await engine.call('partialLinkPolicy', [gid]) as Map;
+      if (!mounted) return;
+      final mode = policy['mode'];
+      final include = mode == 'confirm'
+          ? await showPartialExportDialog(context, policy['host'] as String)
+          : false;
+      if (!mounted || include == null) return;
+      final path =
+          await engine.call('preparePartial', [
+                gid,
+                if (mode != 'legacy')
+                  {
+                    'includeSource': include,
+                    'generation': policy['generation'],
+                  },
+              ])
+              as String;
       if (!mounted) return;
       if (send) {
         await BrowserHome.sendPartial(context, path);
@@ -23,7 +39,13 @@ extension _PartialTransfer on _DownloadHomeState {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              send ? '已加入快传，请在传输完成前保持暂停' : '只需复制选中的 .clear-part 文件，复制完成前请保持暂停',
+              mode == 'legacy'
+                  ? '旧版引擎可能未携带链接，传输完成前请保持暂停。'
+                  : mode == 'private' || (mode == 'confirm' && !include)
+                  ? '仅携带进度，接收端可能需要补填链接。传输完成前请保持暂停。'
+                  : send
+                  ? '已加入快传，请在传输完成前保持暂停'
+                  : '只需复制选中的 .clear-part 文件，复制完成前请保持暂停',
             ),
           ),
         );
@@ -93,106 +115,69 @@ extension _PartialTransfer on _DownloadHomeState {
       }
       if (!historyLoaded) throw StateError('任务列表尚未就绪，请稍后重试');
       final file = File(path).absolute;
-      final dir = file.parent.path;
       final manifest = Map<String, dynamic>.from(
         await engine.call('inspectPartial', [file.path]) as Map,
       );
-      if (!mounted) return;
       final name = manifest['name'] as String;
       final done = manifest['completed'] as int;
       final total = manifest['total'] as int;
-      final original = manifest['source'] as String?;
-      var url = original ?? '';
-      final form = GlobalKey<FormState>();
-      final ok = await showAppDialog<bool>(
-        context: context,
-        useRootNavigator: false,
-        builder: (ctx) => WindowAlertDialog(
-          title: const Text('继续未完成的下载'),
-          constraints: const BoxConstraints.tightFor(width: 520),
-          scrollable: true,
-          content: Form(
-            key: form,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(name, style: Theme.of(ctx).textTheme.titleMedium),
-                const SizedBox(height: 12),
-                LinearProgressIndicator(value: done / total),
-                const SizedBox(height: 8),
-                Text(
-                  '已下载 ${formatTransferBytes(done)} / ${formatTransferBytes(total)} · ${(100 * done / total).toStringAsFixed(1)}%',
-                ),
-                const SizedBox(height: 12),
-                Text('在原位置接续，临时文件将重命名。保存目录为 $dir'),
-                const SizedBox(height: 12),
-                if (original == null) const Text('未携带原下载链接，请粘贴同一文件的新直链。'),
-                TextFormField(
-                  initialValue: url,
-                  autofocus: original == null,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  keyboardType: TextInputType.url,
-                  decoration: const InputDecoration(labelText: '下载直链'),
-                  onChanged: (s) => url = s.trim(),
-                  validator: (_) {
-                    final u = Uri.tryParse(url);
-                    if (u == null ||
-                        !const {'http', 'https'}.contains(u.scheme) ||
-                        u.host.isEmpty ||
-                        u.userInfo.isNotEmpty) {
-                      return '请提供有效的 HTTP 或 HTTPS 下载直链';
-                    }
-                    return null;
-                  },
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  manifest['checksums'] == null
-                      ? '旧文件没有分段校验值，需要从下载源核对已下载的内容。'
-                      : '确认文件版本后，智能模式可边下载边校验，严格模式先校验再续传。完成前会检查完整文件并补下载损坏的部分。',
-                ),
-                const Text('请只接续自己或可信设备的文件。'),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () {
-                if (form.currentState!.validate()) Navigator.pop(ctx, true);
-              },
-              child: const Text('继续下载'),
-            ),
-          ],
-        ),
+      final cached = isPartialCachePath(file.path);
+      final dir = cached ? settings.directory : file.parent.path;
+      String? recovered;
+      if (manifest['source'] == null) {
+        recovered =
+            await engine.call('findPartialSource', [file.path]) as String?;
+      }
+      if (!mounted) return;
+      final url = await showPartialResumeDialog(
+        context,
+        manifest: manifest,
+        directory: dir,
+        cached: cached,
+        recovered: recovered,
       );
-      if (!mounted || ok != true) return;
+      if (!mounted || url == null) return;
+      final input = cached
+          ? await showAppDialog<File>(
+              context: context,
+              barrierDismissible: false,
+              builder: (_) => _PartialCacheDialog(file, dir, manifest),
+            )
+          : file;
+      if (input == null) return;
       final id = _newSubmissionId();
-      final gid =
-          await engine.call('addPortable', [
-                [url],
-                {
-                  'dir': dir,
-                  'out': name,
-                  'split': '${settings.connections}',
-                  'submissionId': id,
-                  'partialPath': file.path,
-                  'portable': manifest,
-                  if (manifest['sha256'] != null) 'sha256': manifest['sha256'],
-                },
-              ])
-              as String;
+      final String gid;
+      try {
+        gid =
+            await engine.call('addPortable', [
+                  [url],
+                  {
+                    'dir': input.parent.path,
+                    'out': name,
+                    'split': '${settings.connections}',
+                    'submissionId': id,
+                    'partialPath': input.path,
+                    'portable': manifest,
+                    if (manifest['sha256'] != null)
+                      'sha256': manifest['sha256'],
+                  },
+                ])
+                as String;
+      } catch (_) {
+        // Only an unclaimed staging copy belongs to us. A successful adoption
+        // has already renamed the file, even if its RPC reply was lost.
+        if (input.path != file.path && await input.exists()) {
+          await input.delete();
+        }
+        rethrow;
+      }
       if (!mounted) return;
       final task = DownloadTask(url, 'HTTP 文件')
         ..gid = gid
         ..submissionId = id
         ..filename = name
-        ..downloadDirectory = dir
+        ..downloadDirectory = input.parent.path
+        ..expectedSha256 = manifest['sha256'] as String?
         ..state = 'waiting'
         ..progress = done / total;
       _updatePartial(() {
@@ -209,4 +194,91 @@ extension _PartialTransfer on _DownloadHomeState {
       ).showSnackBar(SnackBar(content: Text('无法继续下载：$error')));
     }
   }
+}
+
+class _PartialCacheDialog extends StatefulWidget {
+  const _PartialCacheDialog(this.file, this.directory, this.manifest);
+  final File file;
+  final String directory;
+  final Map<String, dynamic> manifest;
+
+  @override
+  State<_PartialCacheDialog> createState() => _PartialCacheDialogState();
+}
+
+class _PartialCacheDialogState extends State<_PartialCacheDialog> {
+  int progress = 0;
+  bool cancelled = false;
+  Object? failure;
+
+  @override
+  void initState() {
+    super.initState();
+    _copy();
+  }
+
+  Future<void> _copy() async {
+    final source = widget.file;
+    try {
+      final copy = await stageCachedPartial(
+        source,
+        widget.directory,
+        widget.manifest,
+        onProgress: (done, total) {
+          if (!mounted || cancelled) throw const FileSystemException('已取消复制');
+          final next = done * 100 ~/ total;
+          if (progress != next) setState(() => progress = next);
+        },
+      );
+      if (!mounted || cancelled) {
+        if (copy.path != source.path) await copy.delete();
+        if (mounted) Navigator.pop(context);
+        return;
+      }
+      Navigator.pop(context, copy);
+    } catch (error) {
+      if (!mounted) return;
+      if (cancelled) {
+        Navigator.pop(context);
+      } else {
+        setState(() => failure = error);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+    canPop: failure != null,
+    child: WindowAlertDialog(
+      title: Text(failure == null ? '正在复制已下载的分段' : '无法复制续传文件'),
+      constraints: const BoxConstraints.tightFor(width: 460),
+      canClose: failure != null,
+      content: failure == null
+          ? Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                LinearProgressIndicator(value: progress / 100),
+                const SizedBox(height: 12),
+                Text('$progress% · 原缓存文件将保留'),
+              ],
+            )
+          : Text('$failure'),
+      actions: [
+        TextButton(
+          onPressed: failure != null
+              ? () => Navigator.pop(context)
+              : cancelled
+              ? null
+              : () => setState(() => cancelled = true),
+          child: Text(
+            failure != null
+                ? '关闭'
+                : cancelled
+                ? '正在取消…'
+                : '取消',
+          ),
+        ),
+      ],
+    ),
+  );
 }

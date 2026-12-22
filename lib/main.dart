@@ -45,6 +45,8 @@ import 'video_download_dialog.dart';
 import 'video_playlist.dart';
 import 'video_playback_records.dart';
 import 'native_dialog.dart';
+import 'partial_cache.dart';
+import 'partial_link_dialog.dart';
 
 part 'download_task.dart';
 part 'download_batch.dart';
