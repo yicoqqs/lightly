@@ -8,6 +8,7 @@
 #include <memory>
 #include <map>
 #include <optional>
+#include <set>
 #include <tuple>
 
 #include <flutter/encodable_value.h>
@@ -201,6 +202,10 @@ class FlutterWindow : public Win32Window {
   HWND tab_drag_target_ = nullptr;
   std::map<int32_t, std::wstring> dropped_pdf_paths_;
   bool IsDroppedPdfUrl(int32_t id, const CefString& url) const;
+  // Only documents explicitly opened in this tab can be reloaded or
+  // revisited through its navigation history.
+  std::map<int32_t, std::set<std::wstring>> local_html_paths_;
+  bool IsApprovedHtmlUrl(int32_t id, const CefString& url) const;
   std::map<int32_t, std::string> pending_browser_tabs_;
   std::map<int32_t, QueuedNavigation> queued_navigations_;
   ULONGLONG queued_navigation_tick_ = 0;

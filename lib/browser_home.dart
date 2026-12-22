@@ -5174,7 +5174,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         }
         return;
       }
-      if (call.method == 'openDroppedPdf' && mounted) {
+      if ((call.method == 'openDroppedPdf' || call.method == 'openDroppedHtml') && mounted) {
         final data = call.arguments;
         final window = data is Map ? _detachedTabs[data['id']] : null;
         final tab = _webTabIn(window);
@@ -5183,8 +5183,13 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             data['id'] == tab.id &&
             !tab.requestedPage &&
             data['path'] is String) {
-          final pdf = Uri.file(data['path'] as String, windows: true);
-          unawaited(_navigate(pdf.toString(), droppedPdf: pdf, detachedTab: window == null ? null : tab));
+          final path = data['path'] as String;
+          final html = call.method == 'openDroppedHtml';
+          if (html && browserLocalHtmlAddress(path) == null) return;
+          final file = Uri.file(path, windows: true);
+          unawaited(_navigate(file.toString(),
+              allowLocalHtml: html, droppedPdf: html ? null : file,
+              detachedTab: window == null ? null : tab));
         }
         return;
       }
@@ -6092,7 +6097,8 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       }
       final rawTitle = data['title'] as String;
       final title = rawTitle.isEmpty
-          ? Uri.tryParse(url)?.host ?? '新标签页'
+          ? browserLocalHtmlAddress(url)?.pathSegments.last ??
+              Uri.tryParse(url)?.host ?? '新标签页'
           : rawTitle;
       final back = data['back'] == true;
       final forward = data['forward'] == true;
@@ -6320,9 +6326,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         'tabState',
         {'id': id},
       );
-      if (mounted &&
-          state != null &&
-          (state['url'] as String).startsWith('http')) {
+      final url = state?['url'] as String?;
+      if (mounted && state != null && url != null &&
+          (url.startsWith('http') || browserLocalHtmlAddress(url) != null)) {
         _applyTabState(state);
       }
     } on PlatformException {
@@ -6418,7 +6424,15 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         if (Platform.isMacOS) 'private': widget.privateBrowser,
         if (source != null) 'source': source,
       });
-    } on PlatformException {
+    } on PlatformException catch (e) {
+      if (mounted && e.code == 'invalid_local_html') {
+        final tab = _tabs.where((t) => t.id == id).firstOrNull;
+        if (tab != null) {
+          setState(() => tab.pendingUrl = null);
+          _showBrowserMessage(tab, '无法打开本地网页，请确认文件位于本机磁盘。');
+        }
+        return;
+      }
       if (mounted && id == _active) setState(() => _error = '无法打开网页，请重试。');
     } on MissingPluginException {
       if (mounted && id == _active && (!Platform.isMacOS || method == 'navigate')) {
@@ -8515,7 +8529,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
   void _bookmarkCurrentPage({_DetachedBrowserWindow? window}) {
     final tab = _webTabIn(window);
-    if (tab != null && tab.url.isNotEmpty) {
+    if (tab != null && tab.url.isNotEmpty && !tab.url.startsWith('file:')) {
       unawaited(_editBookmark(tab.url, tab.title, tabId: tab.id));
     }
   }
@@ -8543,6 +8557,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     String? url,
     String? title,
     bool background = false,
+    bool allowLocalHtml = false,
   }) async {
     if (!_detachedWindows.containsKey(window.viewId)) return;
     final tab = _BrowserTab(_nextId++);
@@ -8557,7 +8572,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     if (url == null || url.isEmpty) {
       window.addressFocus.requestFocus();
     } else {
-      await _navigate(url, detachedTab: tab);
+      await _navigate(url, detachedTab: tab, allowLocalHtml: allowLocalHtml);
     }
   }
 
@@ -8973,14 +8988,14 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     if (_closedTabs.isEmpty) return;
     final closed = _closedTabs.removeLast();
     if (window != null) {
-      unawaited(_newDetachedWebTab(window, url: closed.url, title: closed.title));
+      unawaited(_newDetachedWebTab(window, url: closed.url, title: closed.title, allowLocalHtml: true));
       return;
     }
     final tab = _BrowserTab(_nextId++)..title = closed.title;
     _tabs.add(tab);
     _select(tab.id);
     _addressFocus.unfocus();
-    unawaited(_navigate(closed.url));
+    unawaited(_navigate(closed.url, allowLocalHtml: true));
   }
 
   void _togglePinned(_BrowserTab tab) {
@@ -9006,7 +9021,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     final source = _tabs[index];
     final url = source.pendingUrl ?? source.url;
     if (window != null) {
-      unawaited(_newDetachedWebTab(window, url: url));
+      unawaited(_newDetachedWebTab(window, url: url, allowLocalHtml: true));
       return;
     }
     final clone = _BrowserTab(_nextId++);
@@ -9015,7 +9030,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     if (url.isEmpty) {
       _addressFocus.requestFocus();
     } else {
-      unawaited(_navigate(url));
+      unawaited(_navigate(url, allowLocalHtml: true));
     }
   }
 
@@ -9095,7 +9110,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       final tab = _tabs.where((tab) => tab.id == id).firstOrNull;
       if (tab != null) {
         final url = tab.pendingUrl ?? tab.url;
-        if (_pageOrigin(url) != null) {
+        if (_pageOrigin(url) != null || browserLocalHtmlAddress(url) != null) {
           _closedTabs.add((url: url, title: tab.title));
           if (_closedTabs.length > 32) _closedTabs.removeAt(0);
         }
@@ -9181,6 +9196,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   Future<void> _navigate(
     String input, {
     bool startupHome = false,
+    bool allowLocalHtml = false,
     Uri? droppedPdf,
     _BrowserTab? detachedTab,
   }) async {
@@ -9206,9 +9222,13 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     final extensions = _supportsBrowserExtensions
         ? browserExtensionsPage(value)
         : null;
-    final uri = extensions ?? resolveBrowserInput(value)!;
-    final target = droppedPdf?.toString() ??
-        (viewSource ? '$viewSourcePrefix$source' : uri.toString());
+    final uri = droppedPdf ?? extensions ?? resolveBrowserInput(value);
+    final localHtml = droppedPdf == null && uri?.scheme == 'file';
+    if (uri == null || (localHtml && (!allowLocalHtml || !Platform.isWindows))) {
+      _showBrowserMessage(tab, '请使用本机磁盘上 .html 或 .htm 文件的完整路径。');
+      return;
+    }
+    final target = viewSource ? '$viewSourcePrefix$source' : uri.toString();
     final navigation = ++tab.navigation;
     setState(() {
       tab.requestedPage = true;
@@ -9229,11 +9249,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     if (!mounted || !_tabs.contains(tab) || tab.navigation != navigation) {
       return;
     }
-    final attachment = downloadLinkFilename(uri);
-    if (droppedPdf == null &&
+    final attachment = uri.scheme == 'file' ? null : downloadLinkFilename(uri);
+    if (attachment != null &&
         !viewSource &&
         widget.downloads != null &&
-        attachment != null &&
         await isDirectAttachment(uri)) {
       if (!mounted || !_tabs.contains(tab) || tab.navigation != navigation) {
         return;
@@ -9253,7 +9272,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       'navigate',
       tab.id,
       target,
-      startupHome ? 'startup_home' : null,
+      localHtml ? 'local_html' : startupHome ? 'startup_home' : null,
     );
     if (mounted &&
         _current == tab &&
@@ -9333,7 +9352,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     );
   }
 
-  void _showPageTranslationMessage(_BrowserTab tab, String message) {
+  void _showBrowserMessage(_BrowserTab tab, String message) {
     if (!mounted || !_isSelectedTab(tab.id)) return;
     final chrome = _detachedTabs[tab.id]?.chromeContext ?? context;
     if (!chrome.mounted) return;
@@ -9369,7 +9388,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     }
     if (!isCurrent()) return;
     if (comparison == null) {
-      _showPageTranslationMessage(tab, '请在已翻译的段落上右键查看原文。');
+      _showBrowserMessage(tab, '请在已翻译的段落上右键查看原文。');
       return;
     }
     final content = comparison;
@@ -9398,7 +9417,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     try {
       BrowserPreferences.setAutoTranslateHost(_preferencesFile, host, enabled);
     } on FileSystemException {
-      _showPageTranslationMessage(tab, '无法保存此域名的翻译设置，请重试。');
+      _showBrowserMessage(tab, '无法保存此域名的翻译设置，请重试。');
     }
   }
 
@@ -9409,7 +9428,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       _setAutoTranslateHost(tab, host, true);
       tab.requestedTranslationHost = host;
       if (tab.pendingUrl != null) {
-        _showPageTranslationMessage(tab, '已开启此域名自动翻译，网页内容出现后开始翻译。');
+        _showBrowserMessage(tab, '已开启此域名自动翻译，网页内容出现后开始翻译。');
         return;
       }
     }
@@ -9529,7 +9548,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             isCurrent: hasSession,
             onDownload: () {
               if (hasSession()) {
-                _showPageTranslationMessage(tab, '首次使用，正在下载离线英译中模型…');
+                _showBrowserMessage(tab, '首次使用，正在下载离线英译中模型…');
               }
             },
           ),
@@ -9588,7 +9607,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     bool isCurrent() => hasOperation() && !tab.stoppingTranslation;
 
     void showMessage(String message) {
-      if (isCurrent()) _showPageTranslationMessage(tab, message);
+      if (isCurrent()) _showBrowserMessage(tab, message);
     }
 
     try {
@@ -9792,6 +9811,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                     onSubmitted: (value) => unawaited(
                       _navigate(
                         value,
+                        allowLocalHtml: true,
                         detachedTab: window == null ? null : tab,
                       ),
                     ),
@@ -9834,7 +9854,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                             padding: EdgeInsets.zero,
                             color: _ink,
                             disabledColor: const Color(0xff887a98),
-                            tooltip: tab.url.isEmpty
+                            tooltip: tab.url.startsWith('file:')
+                                ? '本地文件不加入同步书签'
+                                : tab.url.isEmpty
                                 ? '打开网页后即可收藏'
                                 : _bookmarkKeyForUrl(tab.url) != null
                                 ? '编辑书签 (Ctrl+D)'
@@ -9845,7 +9867,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                                   : Icons.star_border,
                               size: 18,
                             ),
-                            onPressed: tab.url.isEmpty
+                            onPressed: tab.url.isEmpty || tab.url.startsWith('file:')
                                 ? null
                                 : () => _editBookmark(
                                     tab.url,
@@ -9867,7 +9889,12 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                           color: const Color(0xffebe4f4),
                           borderRadius: BorderRadius.circular(12),
                         ),
-                        child: _pageOrigin(tab.url) == null
+                        child: tab.url.startsWith('file:')
+                            ? const Tooltip(
+                                message: '本地文件',
+                                child: Icon(Icons.description_outlined, size: 15, color: Color(0xff6b5294)),
+                              )
+                            : _pageOrigin(tab.url) == null
                             ? const Icon(
                                 Icons.search,
                                 size: 15,
@@ -10521,7 +10548,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
   Future<void> _reloadWebTab(_BrowserTab tab) =>
       tab.pageClosed
-          ? _navigate(tab.url, detachedTab: _detachedTabs.containsKey(tab.id) ? tab : null)
+          ? _navigate(tab.url, allowLocalHtml: true, detachedTab: _detachedTabs.containsKey(tab.id) ? tab : null)
           : _send('reload', tab.id);
 
   Future<void> _continueCertificateRequest(_BrowserTab tab, int request) async {
@@ -10545,8 +10572,15 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   Widget _connectionErrorPage(_BrowserTab tab) {
     final failure = tab.connectionFailure!;
     final code = failure.code;
+    final local = browserLocalHtmlAddress(tab.url);
     final (title, message) = tab.pageClosed
         ? ('网页已关闭', '可以重新打开当前网址。')
+        : local != null
+        ? switch (code) {
+            -6 => ('找不到本地网页', '文件可能已移动或删除，请核对路径。'),
+            -10 => ('无法读取本地网页', '请检查文件的读取权限。'),
+            _ => ('无法打开本地网页', '请检查文件路径和读取权限后重试。'),
+          }
         : failure.httpsUpgrade
         ? ('无法建立 HTTPS 连接', '内核拦截了对此 HTTP 地址的访问，可能是 HTTPS 优先升级失败。')
         : switch (code) {
@@ -10593,7 +10627,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
               if (Uri.tryParse(tab.url) case final uri?)
                 Padding(
                   padding: const EdgeInsets.only(top: 8),
-                  child: Text(canContinue ? uri.authority : uri.host),
+                  child: Text(local?.pathSegments.join(r'\') ?? (canContinue ? uri.authority : uri.host)),
                 ),
               const SizedBox(height: 16),
               Wrap(

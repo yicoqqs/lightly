@@ -1927,12 +1927,44 @@ bool AllowBrowserNavigation(const CefString& target) {
              ? AllowBrowserTabUrl(address.substr(prefix.size()))
              : AllowBrowserTabUrl(target);
 }
+
+// Use Chromium's URL parser for both the submitted address and the subsequent
+// CEF navigation. Match the path only, so anchors work without widening access
+// to the directory or to file: URLs in other tabs.
+std::wstring LocalHtmlPath(const CefString& target) {
+  if (!target.ToString().starts_with("file:///")) return {};
+  CefURLParts parts;
+  if (!CefParseURL(target, parts) || CefString(&parts.scheme) != "file" ||
+      !CefString(&parts.host).empty() || !CefString(&parts.username).empty() ||
+      !CefString(&parts.password).empty() || !CefString(&parts.port).empty()) return {};
+  const auto path = CefString(&parts.path).ToString();
+  if (path.size() < 8 || path[0] != '/' || path[2] != ':' || path[3] != '/' ||
+      !((path[1] >= 'A' && path[1] <= 'Z') || (path[1] >= 'a' && path[1] <= 'z')) ||
+      path.find("%2F") != std::string::npos || path.find("%2f") != std::string::npos ||
+      path.find("%5C") != std::string::npos || path.find("%5c") != std::string::npos ||
+      path.find("%00") != std::string::npos) return {};
+  auto local = CefURIDecode(path.substr(1), true,
+      static_cast<cef_uri_unescape_rule_t>(UU_NORMAL | UU_SPACES |
+          UU_URL_SPECIAL_CHARS_EXCEPT_PATH_SEPARATORS)).ToWString();
+  if (local.find_first_of(L":\\*?\"<>|", 2) != std::wstring::npos) return {};
+  const auto dot = local.rfind(L'.');
+  if (dot == std::wstring::npos ||
+      (_wcsicmp(local.c_str() + dot, L".htm") != 0 &&
+       _wcsicmp(local.c_str() + dot, L".html") != 0)) return {};
+  std::replace(local.begin(), local.end(), L'/', L'\\');
+  return local;
+}
 }  // namespace
 
 CefRefPtr<CefRequestContext> FlutterWindow::GetBrowserContext() {
   if (!private_window_) return BrowserContext(true);
   if (!private_context_) private_context_ = BrowserContext(false);
   return private_context_;
+}
+
+bool FlutterWindow::IsApprovedHtmlUrl(int32_t id, const CefString& url) const {
+  const auto it = local_html_paths_.find(id);
+  return it != local_html_paths_.end() && it->second.contains(LocalHtmlPath(url));
 }
 
 bool FlutterWindow::IsDroppedPdfUrl(int32_t id, const CefString& url) const {
@@ -1984,7 +2016,8 @@ bool FlutterWindow::CreateBrowserTab(int32_t id, std::string url) {
         return AllowBrowserNavigation(target) ||
                (owner && ((!owner->private_window_ &&
                            lightly::IsExtensionManagementUrl(target.ToString())) ||
-                          owner->IsDroppedPdfUrl(route->id, target)));
+                          owner->IsDroppedPdfUrl(route->id, target) ||
+                          owner->IsApprovedHtmlUrl(route->id, target)));
       },
       [route](
                  CefRefPtr<CefBrowser> source, const CefString* title,
@@ -2514,6 +2547,10 @@ bool FlutterWindow::MoveBrowserTab(int32_t id, FlutterWindow& target, double x,
   if (auto pdf = dropped_pdf_paths_.extract(id); !pdf.empty()) {
     pdf.key() = target_id;
     target.dropped_pdf_paths_.insert(std::move(pdf));
+  }
+  if (auto html = local_html_paths_.extract(id); !html.empty()) {
+    html.key() = target_id;
+    target.local_html_paths_.insert(std::move(html));
   }
   CloseTabDialogs(id);
   if (id == active_browser_tab_) active_browser_tab_ = -2;
@@ -3934,6 +3971,7 @@ void FlutterWindow::ConfigureBrowserTabs() {
     } else if (method == "close") {
       CloseTabDialogs(id);
       dropped_pdf_paths_.erase(id);
+      local_html_paths_.erase(id);
       pending_browser_tabs_.erase(id);
       if (const auto queued = queued_navigations_.find(id);
           queued != queued_navigations_.end()) {
@@ -3960,10 +3998,22 @@ void FlutterWindow::ConfigureBrowserTabs() {
       const bool background = source && (*source == "bookmark_batch" ||
                                          *source == "link_background");
       if (id < 0 || (!background && id != active_browser_tab_ &&
-                     !detached_tabs_.contains(id)) || !address ||
-          (!AllowBrowserNavigation(*address) &&
-           (private_window_ || !lightly::IsExtensionManagementUrl(*address)) &&
-           !IsDroppedPdfUrl(id, *address))) {
+                     !detached_tabs_.contains(id)) || !address) {
+        result->Error("invalid_address");
+        return;
+      }
+      if (source && *source == "local_html") {
+        auto path = LocalHtmlPath(*address);
+        const auto drive = path.empty() ? DRIVE_UNKNOWN : GetDriveTypeW(path.substr(0, 3).c_str());
+        if (drive != DRIVE_FIXED && drive != DRIVE_REMOVABLE &&
+            drive != DRIVE_CDROM && drive != DRIVE_RAMDISK) {
+          result->Error("invalid_local_html");
+          return;
+        }
+        local_html_paths_[id].insert(std::move(path));
+      } else if (!AllowBrowserNavigation(*address) &&
+                 (private_window_ || !lightly::IsExtensionManagementUrl(*address)) &&
+                 !IsDroppedPdfUrl(id, *address)) {
         result->Error("invalid_address");
         return;
       }
@@ -4542,8 +4592,12 @@ LRESULT FlutterWindow::HandleDroppedFiles(HWND hwnd, HANDLE files,
           std::make_unique<EncodableValue>(data));
       break;
     }
-    if (!empty || path.size() < 4 ||
-        _wcsicmp(path.c_str() + path.size() - 4, L".pdf") != 0) {
+    if (!empty || extension == std::wstring::npos) continue;
+    const auto* suffix = path.c_str() + extension;
+    const bool html = _wcsicmp(suffix, L".html") == 0 || _wcsicmp(suffix, L".htm") == 0;
+    if (!html && _wcsicmp(suffix, L".pdf") != 0) continue;
+    if (html && (path.size() < 3 || path[1] != L':' || path[2] != L'\\' ||
+                 GetDriveTypeW(path.substr(0, 3).c_str()) == DRIVE_REMOTE)) {
       continue;
     }
     const DWORD attributes = GetFileAttributesW(path.c_str());
@@ -4553,8 +4607,9 @@ LRESULT FlutterWindow::HandleDroppedFiles(HWND hwnd, HANDLE files,
     using flutter::EncodableValue;
     const auto utf8_path = Utf8FromUtf16(path.c_str());
     if (utf8_path.empty()) continue;
-    dropped_pdf_paths_.emplace(id, std::move(path));
-    browser_channel_->InvokeMethod("openDroppedPdf", std::make_unique<EncodableValue>(
+    if (!html) dropped_pdf_paths_.emplace(id, std::move(path));
+    browser_channel_->InvokeMethod(html ? "openDroppedHtml" : "openDroppedPdf",
+        std::make_unique<EncodableValue>(
         EncodableMap{{EncodableValue("id"), EncodableValue(id)},
                      {EncodableValue("path"), EncodableValue(utf8_path)}}));
     break;

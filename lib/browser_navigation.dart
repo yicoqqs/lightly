@@ -52,9 +52,82 @@ Uri? browserExtensionsPage(String value) {
   return null;
 }
 
+String _withoutPathQuotes(String value) =>
+    value.length >= 2 && value.startsWith('"') && value.endsWith('"')
+    ? value.substring(1, value.length - 1)
+    : value;
+
+final _drivePath = RegExp(r'^[a-zA-Z]:[\\/]');
+final _fileScheme = RegExp(r'^file:', caseSensitive: false);
+
+bool _localInput(String value) =>
+    _drivePath.hasMatch(value) ||
+    _fileScheme.hasMatch(value) ||
+    value.startsWith(r'\\') ||
+    value.startsWith('//');
+
+// A typed file URL is already escaped. Explorer's "Copy as path" yields a
+// quoted native path, where # and % are literal characters in the file name.
+Uri? browserLocalHtmlAddress(String input) {
+  final value = _withoutPathQuotes(input.trim());
+  if (value.contains(RegExp(r'[\x00-\x1f\x7f]'))) return null;
+  try {
+    final Uri uri;
+    if (_drivePath.hasMatch(value)) {
+      uri = Uri.file(value, windows: true);
+    } else {
+      if (!_fileScheme.hasMatch(value) ||
+          !RegExp(
+            r'^file:/{1,3}[a-z]:/',
+            caseSensitive: false,
+          ).hasMatch(value) ||
+          value.contains(r'\') ||
+          value.contains(RegExp(r'%(?![a-fA-F0-9]{2})'))) {
+        return null;
+      }
+      uri = Uri.parse(value);
+    }
+    final segments = uri.pathSegments;
+    if (uri.scheme != 'file' ||
+        uri.authority.isNotEmpty ||
+        segments.length < 2 ||
+        !RegExp(r'^[a-zA-Z]:$').hasMatch(segments.first) ||
+        !RegExp(r'\.html?$', caseSensitive: false).hasMatch(segments.last)) {
+      return null;
+    }
+    final invalid = RegExp(r'[\x00-\x1f\x7f\\/:*?"<>|]');
+    for (final part in segments.skip(1)) {
+      if (part.isEmpty ||
+          invalid.hasMatch(part) ||
+          part.endsWith('.') ||
+          part.endsWith(' ')) {
+        return null;
+      }
+    }
+    return Uri.file(segments.join(r'\'), windows: true).replace(
+      query: uri.hasQuery ? uri.query : null,
+      fragment: uri.hasFragment ? uri.fragment : null,
+    );
+  } on FormatException {
+    return null;
+  } on ArgumentError {
+    return null;
+  }
+}
+
 Uri? resolveBrowserInput(String input) {
   final value = input.trim();
   if (value.isEmpty) return null;
+  // Never disclose an unsupported local path to a search engine.
+  if (_localInput(_withoutPathQuotes(value))) {
+    return browserLocalHtmlAddress(value);
+  }
+  if (value.toLowerCase().startsWith('view-source:') &&
+      _localInput(
+        _withoutPathQuotes(value.substring('view-source:'.length).trim()),
+      )) {
+    return null;
+  }
   final explicit = browserWebAddress(value);
   if (explicit != null) return explicit;
   if (!value.contains(RegExp(r'\s|://'))) {
