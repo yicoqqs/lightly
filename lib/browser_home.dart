@@ -455,7 +455,7 @@ class _DetachedBrowserWindow {
   bool fullscreen = false;
   BuildContext? chromeContext;
   List<({Rect bounds, int? diameter})> menuRegions = const [];
-  Size? menuWindowSize;
+  (Size, double)? menuWindowMetrics;
 
   void dispose() {
     address.dispose();
@@ -1604,7 +1604,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       );
 
   List<({Rect bounds, int? diameter})> _lastBookmarkMenuRegions = const [];
-  Size? _lastBookmarkMenuWindowSize;
+  (Size, double)? _lastBookmarkMenuWindowMetrics;
 
   void _mountBookmarkMenuPanel(BuildContext context) {
     _bookmarkMenuPanels.add(context);
@@ -1654,22 +1654,25 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         return false;
       });
     }
-    final mainViewId = View.of(context).viewId;
+    // The native cutouts use physical pixels. A DPI switch can keep both the
+    // logical window size and every logical menu rectangle unchanged.
+    final mainView = View.of(context);
+    final mainViewId = mainView.viewId;
     final regions = regionsByView[mainViewId] ?? const [];
     for (final window in _detachedWindows.values) {
       final windowRegions = regionsByView[window.viewId] ?? const [];
       final view = WidgetsBinding.instance.platformDispatcher.views
           .where((view) => view.viewId == window.viewId)
           .firstOrNull;
-      final size = view == null
+      final metrics = view == null
           ? null
-          : view.physicalSize / view.devicePixelRatio;
+          : (view.physicalSize, view.devicePixelRatio);
       if (listEquals(window.menuRegions, windowRegions) &&
-          (windowRegions.isEmpty || size == window.menuWindowSize)) {
+          (windowRegions.isEmpty || metrics == window.menuWindowMetrics)) {
         continue;
       }
       window.menuRegions = windowRegions;
-      window.menuWindowSize = size;
+      window.menuWindowMetrics = metrics;
       unawaited(_applyBookmarkMenuRegions(windowRegions, window: window));
     }
     final playerView = _detachedTabs[_playerTab]?.viewId ?? mainViewId;
@@ -1681,13 +1684,13 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         setState(() {});
       }
     }
-    final size = MediaQuery.sizeOf(context);
+    final metrics = (mainView.physicalSize, mainView.devicePixelRatio);
     if (listEquals(_lastBookmarkMenuRegions, regions) &&
-        (regions.isEmpty || size == _lastBookmarkMenuWindowSize)) {
+        (regions.isEmpty || metrics == _lastBookmarkMenuWindowMetrics)) {
       return;
     }
     _lastBookmarkMenuRegions = regions;
-    _lastBookmarkMenuWindowSize = size;
+    _lastBookmarkMenuWindowMetrics = metrics;
     unawaited(_applyBookmarkMenuRegions(regions));
   }
 
@@ -10991,7 +10994,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     final splitter = _devToolsSplitter;
     final splitterActive =
         splitter?.active == true || _linuxDevToolsSplitterHovered;
-    final pixel = 1 / View.of(context).devicePixelRatio;
+    final pixel = 1 / MediaQuery.devicePixelRatioOf(context);
     final mainView = Stack(
       fit: StackFit.expand,
       children: [

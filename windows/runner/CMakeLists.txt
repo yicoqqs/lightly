@@ -110,5 +110,20 @@ target_compile_definitions(windows_cleanup_test PRIVATE UNICODE _UNICODE NOMINMA
 target_include_directories(windows_cleanup_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 set_property(TARGET windows_cleanup_test PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
+# Exercise the host window without building the application or starting Dart.
+# Keep test binaries out of the Release directory used by the installer.
+add_executable(windows_display_metrics_test EXCLUDE_FROM_ALL
+  ../../test/windows_display_metrics_test.cpp win32_window.cpp runner.exe.manifest)
+apply_standard_settings(windows_display_metrics_test)
+target_include_directories(windows_display_metrics_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}" "${FLUTTER_MANAGED_DIR}/ephemeral")
+target_link_libraries(windows_display_metrics_test PRIVATE
+  "${FLUTTER_LIBRARY}.lib" dwmapi advapi32)
+set_target_properties(windows_display_metrics_test PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests")
+add_custom_command(TARGET windows_display_metrics_test POST_BUILD
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${FLUTTER_LIBRARY}"
+    "$<TARGET_FILE_DIR:windows_display_metrics_test>" VERBATIM)
+
 # Run the Flutter tool portions of the build. This must not be removed.
 add_dependencies(${BINARY_NAME} flutter_assemble)

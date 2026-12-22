@@ -55,6 +55,7 @@ class FlutterWindow : public Win32Window {
   // Win32Window:
   bool OnCreate() override;
   void OnDestroy() override;
+  void OnDisplayMetricsChanged() override;
   LRESULT MessageHandler(HWND window, UINT const message, WPARAM const wparam,
                          LPARAM const lparam) noexcept override;
 
@@ -97,6 +98,7 @@ class FlutterWindow : public Win32Window {
   std::map<int32_t, int64_t> detached_tabs_;
   std::map<int64_t, std::unique_ptr<DetachedBrowserWindow>> detached_windows_;
   bool hidden_for_detached_tabs_ = false;
+  void RefreshBrowserDisplay(HWND window, int32_t active_tab);
   void LayoutBrowserTab();
   CefRefPtr<CefRequestContext> GetBrowserContext();
   void SetBrowserFullscreen(bool fullscreen);

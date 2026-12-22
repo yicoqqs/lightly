@@ -73,6 +73,9 @@ class Win32Window {
   // Called when Destroy is called.
   virtual void OnDestroy();
 
+  // Called after a display change has reached the hosted Flutter view.
+  virtual void OnDisplayMetricsChanged() {}
+
  private:
   friend class WindowClassRegistrar;
 
@@ -92,6 +95,11 @@ class Win32Window {
   // Update the window frame's theme to match the system theme.
   static void UpdateTheme(HWND const window);
 
+  void ScheduleDisplayRefresh();
+  void RefreshDisplayMetrics();
+
+  bool display_refresh_posted_ = false;
+  bool refresh_on_restore_ = false;
   bool quit_on_close_ = false;
 
   // window handle for top level window.

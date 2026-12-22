@@ -909,6 +909,12 @@ class FlutterWindow::DialogWindow final : public Win32Window {
     }
   }
 
+  void OnDisplayMetricsChanged() override {
+    if (tab_) owner_.SyncTabDialog(*this);
+    else Layout();
+    owner_.LayoutOwnedDialogs(GetHandle());
+  }
+
   LRESULT MessageHandler(HWND window, UINT message, WPARAM wparam,
                          LPARAM lparam) noexcept override {
     if (message == WM_ACTIVATE && LOWORD(wparam) != WA_INACTIVE &&
@@ -1153,6 +1159,10 @@ class FlutterWindow::DetachedBrowserWindow final : public Win32Window {
     }
   }
 
+  void OnDisplayMetricsChanged() override {
+    owner_.RefreshBrowserDisplay(GetHandle(), active_tab);
+  }
+
   LRESULT MessageHandler(HWND hwnd, UINT message, WPARAM wparam,
                          LPARAM lparam) noexcept override {
     if (message == WM_ACTIVATE && LOWORD(wparam) != WA_INACTIVE &&
@@ -1194,7 +1204,7 @@ class FlutterWindow::DetachedBrowserWindow final : public Win32Window {
               controller_, hwnd, message, wparam, lparam, &handled)) return handled;
     }
     const auto value = Win32Window::MessageHandler(hwnd, message, wparam, lparam);
-    if (message == WM_SIZE || message == WM_DPICHANGED) owner_.LayoutDetachedTab(active_tab);
+    if (message == WM_SIZE) owner_.LayoutDetachedTab(active_tab);
     if (message == WM_WINDOWPOSCHANGED) owner_.LayoutOwnedDialogs(hwnd);
     return value;
   }
@@ -1808,6 +1818,50 @@ void FlutterWindow::LayoutMobilePreview(BrowserTab& tab, RECT& page, UINT window
 int FlutterWindow::BrowserContentTop() {
   return MulDiv(bookmarks_bar_visible_ ? 120 : 88,
                 GetDpiForWindow(GetHandle()), 96);
+}
+
+void FlutterWindow::OnDisplayMetricsChanged() {
+  RefreshBrowserDisplay(GetHandle(), active_browser_tab_);
+}
+
+void FlutterWindow::RefreshBrowserDisplay(HWND window, int32_t active_tab) {
+  // Both the player and CEF make the browser host borderless in fullscreen.
+  // Keep normal window placement and the maximized restore bounds intact.
+  const bool fullscreen = (GetWindowLongPtrW(window, GWL_STYLE) & WS_POPUP) != 0;
+  MONITORINFO monitor{sizeof(monitor)};
+  if ((fullscreen || IsZoomed(window)) &&
+      GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) {
+    RECT bounds{};
+    constexpr UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+    if (fullscreen) {
+      const RECT& screen = monitor.rcMonitor;
+      if (GetWindowRect(window, &bounds) && !EqualRect(&bounds, &screen)) {
+        SetWindowPos(window, nullptr, screen.left, screen.top,
+                     screen.right - screen.left, screen.bottom - screen.top, flags);
+      }
+    } else if (GetClientRect(window, &bounds)) {
+      MapWindowPoints(window, nullptr, reinterpret_cast<POINT*>(&bounds), 2);
+      if (!EqualRect(&bounds, &monitor.rcWork)) {
+        // Re-run the custom WM_NCCALCSIZE handler with the new work area.
+        SetWindowPos(window, nullptr, 0, 0, 0, 0, flags | SWP_NOMOVE | SWP_NOSIZE);
+      }
+    }
+  }
+  if (window == GetHandle()) LayoutBrowserTab();
+  else LayoutDetachedTab(active_tab);
+  LayoutOwnedDialogs(window);
+
+  // CEF uses external parent HWNDs. Update background tabs on this display
+  // as well, without reloading pages or overriding a site's zoom level.
+  const auto notify = [window](const CefRefPtr<CefBrowser>& browser) {
+    if (!browser || !browser->IsValid()) return;
+    auto host = browser->GetHost();
+    if (host && GetParent(host->GetWindowHandle()) == window) {
+      host->NotifyScreenInfoChanged();
+    }
+  };
+  for (const auto& [id, tab] : browser_tabs_) notify(tab.browser);
+  notify(docked_devtools_);
 }
 
 void FlutterWindow::LayoutBrowserTab() {
@@ -4861,7 +4915,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     browser_channel_->InvokeMethod("windowState",
         std::make_unique<flutter::EncodableValue>(IsZoomed(hwnd) != FALSE));
   }
-  if (message == WM_SIZE || message == WM_DPICHANGED) LayoutBrowserTab();
+  if (message == WM_SIZE) LayoutBrowserTab();
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

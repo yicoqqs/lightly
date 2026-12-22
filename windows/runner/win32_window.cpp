@@ -17,6 +17,7 @@ namespace {
 #endif
 
 constexpr const wchar_t kWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
+constexpr UINT kRefreshDisplayMetrics = WM_APP + 85;
 
 /// Registry key for app theme preference.
 ///
@@ -192,6 +193,9 @@ Win32Window::MessageHandler(HWND hwnd,
                             LPARAM const lparam) noexcept {
   switch (message) {
     case WM_DESTROY:
+      display_refresh_posted_ = false;
+      refresh_on_restore_ = false;
+      child_content_ = nullptr;
       window_handle_ = nullptr;
       Destroy();
       if (quit_on_close_) {
@@ -200,16 +204,34 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
 
     case WM_DPICHANGED: {
-      auto newRectSize = reinterpret_cast<RECT*>(lparam);
-      LONG newWidth = newRectSize->right - newRectSize->left;
-      LONG newHeight = newRectSize->bottom - newRectSize->top;
-
-      SetWindowPos(hwnd, nullptr, newRectSize->left, newRectSize->top, newWidth,
-                   newHeight, SWP_NOZORDER | SWP_NOACTIVATE);
-
+      const auto* bounds = reinterpret_cast<const RECT*>(lparam);
+      if (bounds && !IsIconic(hwnd)) {
+        SetWindowPos(hwnd, nullptr, bounds->left, bounds->top,
+                     bounds->right - bounds->left, bounds->bottom - bounds->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+      }
+      ScheduleDisplayRefresh();
       return 0;
     }
+    case WM_DISPLAYCHANGE:
+      ScheduleDisplayRefresh();
+      break;
+    case WM_SETTINGCHANGE:
+      if (wparam == SPI_SETLOGICALDPIOVERRIDE || wparam == SPI_SETWORKAREA) {
+        ScheduleDisplayRefresh();
+      }
+      break;
+    case kRefreshDisplayMetrics:
+      if (display_refresh_posted_) {
+        display_refresh_posted_ = false;
+        refresh_on_restore_ = IsIconic(hwnd) != FALSE;
+        if (!refresh_on_restore_) RefreshDisplayMetrics();
+      }
+      return 0;
     case WM_SIZE: {
+      if (refresh_on_restore_ && wparam != SIZE_MINIMIZED) {
+        ScheduleDisplayRefresh();
+      }
       RECT rect = GetClientArea();
       if (child_content_ != nullptr) {
         // Size and position the child window.
@@ -231,6 +253,35 @@ Win32Window::MessageHandler(HWND hwnd,
   }
 
   return DefWindowProc(window_handle_, message, wparam, lparam);
+}
+
+void Win32Window::ScheduleDisplayRefresh() {
+  // Let Windows finish updating the whole per-monitor DPI window tree first.
+  if (child_content_ && !display_refresh_posted_) {
+    display_refresh_posted_ =
+        PostMessageW(window_handle_, kRefreshDisplayMetrics, 0, 0) != FALSE;
+  }
+}
+
+void Win32Window::RefreshDisplayMetrics() {
+  const HWND child = child_content_;
+  if (!child || GetParent(child) != window_handle_) return;
+
+  // The Flutter Windows embedder caches DPI on BEFOREPARENT, but only
+  // publishes it to Dart on WM_SIZE. A maximized view can change DPI
+  // without changing physical size, so MoveWindow alone is insufficient.
+  SendMessageW(child, WM_DPICHANGED_BEFOREPARENT, 0, 0);
+  const RECT area = GetClientArea();
+  RECT current{};
+  if (!IsRectEmpty(&area) && GetClientRect(child, &current)) {
+    if (!EqualRect(&area, &current)) {
+      MoveWindow(child, 0, 0, area.right, area.bottom, TRUE);
+    } else {
+      SendMessageW(child, WM_SIZE, SIZE_RESTORED,
+                   MAKELPARAM(current.right, current.bottom));
+    }
+  }
+  OnDisplayMetricsChanged();
 }
 
 void Win32Window::Destroy() {

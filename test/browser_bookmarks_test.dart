@@ -1685,6 +1685,82 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('DPI changes refresh menu cutouts and the one-pixel splitter', (
+    tester,
+  ) async {
+    const size = Size(1920, 1080);
+    tester.view.physicalSize = size;
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final calls = <MethodCall>[];
+    await openBookmarks(
+      tester,
+      {url: '测试网页'},
+      toolbar: true,
+      browserCalls: calls,
+    );
+    await tester.tap(find.widgetWithText(TextButton, '测试网页'));
+    await tester.pumpAndSettle();
+    await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      channel.name,
+      const StandardMethodCodec().encodeMethodCall(
+        const MethodCall('devtoolsSplitter', {
+          'id': 0,
+          'left': 400.0,
+          'top': 120.0,
+          'width': 6.0,
+          'height': 400.0,
+          'horizontal': false,
+          'active': false,
+        }),
+      ),
+      (_) {},
+    );
+    await tester.pumpAndSettle();
+    final line = find.byWidgetPredicate(
+      (widget) =>
+          widget is ColoredBox && widget.color == const Color(0xffc11f31),
+    );
+    expect(tester.getSize(line).width, 1);
+    await tester.tap(find.byTooltip('浏览器菜单'));
+    await tester.pumpAndSettle();
+    final regions = calls.where((call) => call.method == 'setBookmarkMenuRegions');
+    final initial = regions.last.arguments as Map;
+    expect(initial['rectangles'], hasLength(1));
+    for (final scale in [2.0, 1.0]) {
+      calls.clear();
+      tester.view.physicalSize = size * scale;
+      tester.view.devicePixelRatio = scale;
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 48));
+      expect(find.text('浏览历史'), findsOneWidget);
+      expect(regions.single.arguments, initial);
+      expect(tester.getSize(line).width, 1 / scale);
+    }
+
+    // Windows can apply the resolution first, then change only the DPI
+    // while the maximized window stays at 3840 x 2160 physical pixels.
+    await tester.tap(find.byTooltip('浏览器菜单'));
+    await tester.pumpAndSettle();
+    tester.view.physicalSize = size * 2;
+    await tester.pumpAndSettle();
+    expect(tester.getSize(line).width, 1);
+    final menu = find.byTooltip('浏览器菜单');
+    final bookmark = find.widgetWithText(TextButton, '测试网页');
+    final menuRight = tester.getTopRight(menu).dx;
+    final textHeight = tester.getSize(bookmark).height;
+    tester.view.devicePixelRatio = 2;
+    await tester.pumpAndSettle();
+    expect(tester.getSize(line).width, 0.5);
+    expect(menuRight - tester.getTopRight(menu).dx, size.width);
+    expect(tester.getSize(bookmark).height, textHeight);
+    await tester.tap(menu);
+    await tester.pumpAndSettle();
+    expect(find.text('浏览历史').hitTestable(), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, skip: !Platform.isWindows);
+
   testWidgets('Tab context menu clones a page and closes tabs on either side', (
     tester,
   ) async {
