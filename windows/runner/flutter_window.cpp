@@ -2363,7 +2363,32 @@ bool FlutterWindow::CreateBrowserTab(int32_t id, std::string url) {
                 },
                 cancel, cancel));
         return true;
-      });
+      }, [route, is_private = private_window_](const BrowserNativeDownloadUpdate& update) {
+        if (update.status != "active" && update.status != "paused") {
+          if (auto* owner = route->Window(); owner && owner->browser_channel_) {
+            owner->browser_channel_->InvokeMethod("browserFileDownload",
+                std::make_unique<EncodableValue>(EncodableMap{
+                    {EncodableValue("id"), EncodableValue(route->id)},
+                    {EncodableValue("status"), EncodableValue(update.status)},
+                    {EncodableValue("path"), EncodableValue(update.path)},
+                }));
+          }
+        }
+        if (is_private || update.path.empty()) return;
+        const auto primary = browser_windows_.find(download_window);
+        if (primary == browser_windows_.end() || !primary->second->browser_channel_) return;
+        primary->second->browser_channel_->InvokeMethod("browserFileTransfer",
+            std::make_unique<EncodableValue>(EncodableMap{
+                {EncodableValue("id"), EncodableValue(update.id)},
+                {EncodableValue("status"), EncodableValue(update.status)},
+                {EncodableValue("path"), EncodableValue(update.path)},
+                {EncodableValue("url"), EncodableValue(update.address)},
+                {EncodableValue("name"), EncodableValue(update.name)},
+                {EncodableValue("received"), EncodableValue(update.received)},
+                {EncodableValue("total"), EncodableValue(update.total)},
+                {EncodableValue("speed"), EncodableValue(update.speed)},
+            }));
+      }, !private_window_);
   if (!started) pending_browser_tabs_.erase(id);
   return started;
 }
@@ -2989,6 +3014,18 @@ void FlutterWindow::ConfigureBrowserTabs() {
       return;
     }
     const auto id = std::get<int32_t>(args->at(id_key));
+    if (method == "controlBrowserFileDownload") {
+      const auto download = args->find(EncodableValue("downloadId"));
+      const auto download_id = download == args->end() ? 0 :
+          download->second.TryGetLongValue().value_or(0);
+      const auto entry = args->find(EncodableValue("action"));
+      const auto* action = entry == args->end() ? nullptr :
+          std::get_if<std::string>(&entry->second);
+      result->Success(EncodableValue(
+          id == -1 && !private_window_ && GetHandle() == download_window &&
+          download_id > 0 && action && ControlCefBrowserDownload(download_id, *action)));
+      return;
+    }
     const auto view_arg = args->find(EncodableValue("viewId"));
     const auto view_id = view_arg == args->end() ? 0 :
         view_arg->second.TryGetLongValue().value_or(0);

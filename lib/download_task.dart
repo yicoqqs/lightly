@@ -11,12 +11,26 @@ enum DownloadFilter {
   final String label;
 }
 
+String? _browserDownloadAddress(String address) {
+  final uri = Uri.tryParse(address);
+  if (uri == null ||
+      (uri.scheme != 'http' && uri.scheme != 'https') ||
+      uri.host.isEmpty ||
+      uri.userInfo.isNotEmpty) {
+    return null;
+  }
+  return address;
+}
+
 class DownloadTask {
   DownloadTask(this.source, this.kind);
   String source;
   final String kind;
   _NewDownloadInput? _newDownloadInput;
   String? gid;
+  int? _browserFileTransferId;
+  bool _browserFileSizeUnknown = false;
+  bool get _isBrowserFileDownload => kind == '浏览器下载';
   String? submissionId;
   int refreshDelay = 0;
   int? queuePosition;
@@ -136,6 +150,11 @@ class DownloadTask {
       task.progressDetail = '';
       task.errorMessage = '此分享下载任务已停止支持';
     }
+    if (task._isBrowserFileDownload &&
+        const {'active', 'paused', 'waiting', '正在提交'}.contains(task.state)) {
+      task.state = 'error';
+      task.errorMessage = '上次浏览器下载已中断';
+    }
     task.filename = record['filename'] as String?;
     task.outputPath = record['outputPath'] as String?;
     task.downloadDirectory = record['downloadDirectory'] as String?;
@@ -237,6 +256,7 @@ class DownloadTask {
   };
 
   String? get downloadLink {
+    if (_isBrowserFileDownload) return _browserDownloadAddress(source);
     if (kind == 'ED2K') return source;
     final uri = Uri.tryParse(source);
     if (uri == null) return null;

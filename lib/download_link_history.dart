@@ -5,7 +5,12 @@ import 'package:flutter/foundation.dart';
 
 import 'bookmark_store.dart' show withProfileFileWriteLock;
 
-typedef DownloadLinkEntry = ({String address, String name, int completedAt});
+typedef DownloadLinkEntry = ({
+  String address,
+  String name,
+  int completedAt,
+  bool inBrowser,
+});
 
 /// User-submitted addresses survive removal of the corresponding tasks/files.
 class DownloadLinkHistory extends ChangeNotifier {
@@ -77,7 +82,12 @@ class DownloadLinkHistory extends ChangeNotifier {
             'name': final String name,
             'completedAt': final int completedAt,
           } when address.isNotEmpty)
-            (address: address, name: name, completedAt: completedAt),
+            (
+              address: address,
+              name: name,
+              completedAt: completedAt,
+              inBrowser: item['inBrowser'] == true,
+            ),
       ],
       recorded: (data['recorded'] as List).whereType<String>().toSet(),
     );
@@ -98,6 +108,7 @@ class DownloadLinkHistory extends ChangeNotifier {
               'address': entry.address,
               'name': entry.name,
               'completedAt': entry.completedAt,
+              if (entry.inBrowser) 'inBrowser': true,
             },
         ],
         'recorded': snapshot.recorded.toList(),

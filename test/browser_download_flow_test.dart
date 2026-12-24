@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:clear_download/bilibili_video_dialog.dart';
 import 'package:clear_download/browser_home.dart';
+import 'package:clear_download/direct_download.dart';
 import 'package:clear_download/download_settings.dart';
 import 'package:clear_download/hls_video_dialog.dart';
 import 'package:clear_download/main.dart';
@@ -42,6 +44,27 @@ Future<void> _browserEvent(
   (_) {},
 );
 
+Future<void> _browserTransfer(
+  WidgetTester tester, {
+  required int id,
+  required String status,
+  required String path,
+  required String url,
+  required String name,
+  required int received,
+  required int total,
+  int speed = 0,
+}) => _browserEvent(tester, 'browserFileTransfer', {
+  'id': id,
+  'status': status,
+  'path': path,
+  'url': url,
+  'name': name,
+  'received': received,
+  'total': total,
+  'speed': speed,
+});
+
 Finder _downloadBadge() => find.descendant(
   of: find.byTooltip('打开下载标签页'),
   matching: find.byType(Badge),
@@ -70,6 +93,7 @@ Future<
     TextEditingController address,
     Directory directory,
     Future<void> Function(String url, String name, {int tabId}) request,
+    Future<void> Function(String name) removeTask,
   })
 >
 _openBrowser(
@@ -79,6 +103,7 @@ _openBrowser(
   List<MethodCall>? nativeDialogs,
   List<MethodCall>? browserCalls,
   TestFlutterView? dialogView,
+  TaskHistoryStore? historyStore,
 }) async {
   final messenger = tester.binding.defaultBinaryMessenger;
   final directory = Directory.systemTemp.createTempSync(
@@ -86,7 +111,7 @@ _openBrowser(
   );
   final settings = DownloadSettingsStore.memory()
     ..save(DownloadSettings(directory: directory.path, connections: 8));
-  final history = TaskHistoryStore.memory();
+  final history = historyStore ?? TaskHistoryStore.memory();
   final engine = _BrowserEngine();
   final downloadTaskCount = ValueNotifier<int>(0);
   final downloadsKey = GlobalKey<State<DownloadHome>>();
@@ -100,6 +125,7 @@ _openBrowser(
   messenger.setMockMethodCallHandler(_browser, (call) async {
     browserCalls?.add(call);
     if (call.method == 'captureBookmarkBackground') return background;
+    if (call.method == 'controlBrowserFileDownload') return true;
     if (call.method == 'takeDownloads') {
       final items = pending.toList();
       pending.clear();
@@ -125,6 +151,10 @@ _openBrowser(
         onBrowserDownload: (url, name, flow) async {
           final dynamic downloads = downloadsKey.currentState!;
           await downloads.downloadFromBrowser(url, name, flow);
+        },
+        onBrowserFileTransfer: (transfer) async {
+          final dynamic downloads = downloadsKey.currentState!;
+          return await downloads.applyBrowserFileTransfer(transfer) as bool;
         },
       ),
     ),
@@ -177,11 +207,296 @@ _openBrowser(
     address: address,
     directory: directory,
     request: request,
+    removeTask: (name) async {
+      final dynamic downloads = downloadsKey.currentState!;
+      final tasks = downloads.tasks as List<DownloadTask>;
+      await downloads.removeTask(
+        tasks.singleWhere((task) => task.displayName == name),
+        false,
+        approved: const <String, String>{},
+        legacyPath: null,
+        inBatch: false,
+        onKept: () {},
+      );
+    },
   );
 }
 
 void main() {
   final dispatcher = DialogTestBinding().platformDispatcher;
+
+  test('only local HTTP origins use the browser download session', () {
+    for (final host in [
+      'localhost.',
+      '127.0.0.2',
+      '10.0.0.1',
+      '169.254.1.1',
+      '172.31.1.1',
+      '192.168.3.3',
+      '[::1]',
+      '[fd00::1]',
+      '[fe80::1]',
+    ]) {
+      expect(
+        isLocalBrowserDownload(Uri.parse('http://$host:5010/download')),
+        isTrue,
+      );
+    }
+    for (final url in [
+      'https://172.32.1.1/download',
+      'https://192.168.3.3.example.com/download',
+      'https://[2001:db8::1]/download',
+      'ftp://192.168.3.3/download',
+    ]) {
+      expect(isLocalBrowserDownload(Uri.parse(url)), isFalse);
+    }
+  });
+
+  testWidgets('LAN attachments are saved and reopened through the browser', (
+    tester,
+  ) async {
+    final calls = <MethodCall>[];
+    final history = TaskHistoryStore.memory();
+    await history.save([
+      {'source': 'https://example.test/older.zip', 'state': 'complete'},
+    ]);
+    final browser = await _openBrowser(
+      tester,
+      browserCalls: calls,
+      historyStore: history,
+    );
+    calls.clear();
+    const url = 'http://192.168.3.3:5010/files/report.zip?id=123';
+    await _browserEvent(tester, 'openWebLink', {'id': 0, 'url': url});
+    await tester.pumpAndSettle();
+
+    final navigation = calls.singleWhere((call) => call.method == 'navigate');
+    final id = navigation.arguments['id'] as int;
+    expect(navigation.arguments, containsPair('url', url));
+    expect(find.text('添加下载链接'), findsNothing);
+
+    await _browserEvent(tester, 'browserFileDownload', {
+      'id': id,
+      'status': 'started',
+      'path': '',
+    });
+    await tester.pump(const Duration(seconds: 31));
+    expect(browser.address.text, _page);
+    expect(calls.where((call) => call.method == 'close'), isEmpty);
+
+    final file = File.fromUri(browser.directory.uri.resolve('report.zip'))
+      ..writeAsStringSync('browser download');
+    final path = file.path;
+    const completedFiles = MethodChannel('clear_download/completed_files');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final identityCalls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(completedFiles, (call) async {
+      identityCalls.add(call);
+      return 'browser-file-identity';
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(completedFiles, null));
+    await _browserEvent(tester, 'browserFileDownload', {
+      'id': id,
+      'status': 'complete',
+      'path': path,
+    });
+    await _browserTransfer(
+      tester,
+      id: 26,
+      status: 'complete',
+      path: path,
+      url: url,
+      name: 'report.zip',
+      received: file.lengthSync(),
+      total: file.lengthSync(),
+    );
+    await tester.pumpAndSettle();
+    final close = calls.singleWhere((call) => call.method == 'close');
+    expect(close.arguments, containsPair('id', id));
+    expect(find.text('已保存到 $path'), findsNothing);
+    expect(find.text('打开文件夹'), findsNothing);
+    expect(browser.address.text, _page);
+    expect(history.load(), hasLength(2));
+    final record = history.load().last;
+    expect(record['state'], 'complete');
+    expect(record['filename'], 'report.zip');
+    expect(record['outputPath'], path);
+    expect(identityCalls.map((call) => call.method), ['identity']);
+    expect(identityCalls.single.arguments, [path]);
+    expect(record['completedFiles'], {path: 'browser-file-identity'});
+    final link = history.downloadLinks.load().single;
+    expect(link.address, url);
+    expect(link.inBrowser, isTrue);
+
+    await tester.tap(find.byTooltip('打开下载标签页'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('下载记录'));
+    await tester.pumpAndSettle();
+    calls.clear();
+    await tester.tap(find.byTooltip('在浏览器中打开'));
+    await tester.pumpAndSettle();
+    final replay = calls.singleWhere((call) => call.method == 'navigate');
+    expect(replay.arguments, containsPair('url', url));
+    expect(browser.engine.submittedUrl, isNull);
+
+    await tester.tap(find.text('已完成').first);
+    await tester.pumpAndSettle();
+    expect(find.text('report.zip'), findsOneWidget);
+  }, skip: !Platform.isWindows);
+
+  testWidgets('browser transfers show progress and respond to task controls', (
+    tester,
+  ) async {
+    final calls = <MethodCall>[];
+    final browser = await _openBrowser(tester, browserCalls: calls);
+    const id = 27;
+    const url = 'http://192.168.3.3:5010/files/video.zip';
+    final path = File.fromUri(browser.directory.uri.resolve('video.zip')).path;
+    Future<void> update(String status, int bytes, {int total = 4096, int speed = 1024}) =>
+        _browserTransfer(
+          tester,
+          id: id,
+          status: status,
+          path: path,
+          url: url,
+          name: 'video.zip',
+          received: bytes,
+          total: total,
+          speed: speed,
+        );
+
+    await update('active', 1024);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('打开下载标签页'));
+    await tester.pumpAndSettle();
+    expect(find.text('video.zip'), findsOneWidget);
+    final progress = find.byType(LinearProgressIndicator);
+    expect(tester.widget<LinearProgressIndicator>(progress).value, 0.25);
+    expect(find.text('总下载速度 1.0 KB/s'), findsOneWidget);
+    expect(find.textContaining('下载中  1.0 KB/s'), findsOneWidget);
+    expect(find.textContaining('1.0 KB / 4.0 KB'), findsOneWidget);
+
+    IconButton control(String label) => tester.widget<IconButton>(
+      find.byWidgetPredicate((widget) => widget is IconButton && widget.tooltip == label),
+    );
+    control('暂停').onPressed!();
+    await tester.pump();
+    expect(
+      calls.lastWhere((call) => call.method == 'controlBrowserFileDownload').arguments,
+      containsPair('action', 'pause'),
+    );
+    await update('paused', 2048, speed: 0);
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('继续'), findsOneWidget);
+    expect(tester.widget<LinearProgressIndicator>(progress).value, 0.5);
+    control('继续').onPressed!();
+    await tester.pump();
+    await update('active', 3072, total: -1);
+    await tester.pump();
+    expect(tester.widget<LinearProgressIndicator>(progress).value, isNull);
+    expect(find.textContaining('3.0 KB'), findsOneWidget);
+    await update('active', 3072);
+    await tester.pumpAndSettle();
+
+    final removal = browser.removeTask('video.zip');
+    await tester.pump();
+    await update('active', 3080);
+    await update('canceled', 3080, speed: 0);
+    await tester.pumpAndSettle();
+    await removal;
+
+    final controls = calls.where((call) => call.method == 'controlBrowserFileDownload');
+    expect(controls.map((call) => call.arguments), [
+      {'id': -1, 'downloadId': id, 'action': 'pause'},
+      {'id': -1, 'downloadId': id, 'action': 'resume'},
+      {'id': -1, 'downloadId': id, 'action': 'cancel'},
+    ]);
+    expect(find.text('video.zip'), findsNothing);
+    expect(browser.history.load(), isEmpty);
+    expect(browser.history.downloadLinks.load(), isEmpty);
+    expect(browser.engine.submittedUrl, isNull);
+  }, skip: !Platform.isWindows);
+
+  for (final finishBeforeCommand in [false, true]) {
+    testWidgets('a browser download that finishes ${finishBeforeCommand ? 'before' : 'during'} cancellation is kept', (
+      tester,
+    ) async {
+      final calls = <MethodCall>[];
+      final browser = await _openBrowser(tester, browserCalls: calls);
+      final file = File.fromUri(browser.directory.uri.resolve('report.zip'));
+      const url = 'http://192.168.3.3:5010/files/report.zip';
+      Future<void> update(String status, int received) => _browserTransfer(
+        tester,
+        id: 28,
+        status: status,
+        path: file.path,
+        url: url,
+        name: 'report.zip',
+        received: received,
+        total: 4,
+      );
+
+      await update('active', 2);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('打开下载标签页'));
+      await tester.pumpAndSettle();
+
+      const channel = MethodChannel('clear_download/completed_files');
+      final identity = Completer<String>();
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (_) => identity.future);
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      file.writeAsStringSync('done');
+      if (finishBeforeCommand) {
+        await update('complete', 4);
+        await tester.pump();
+      }
+      final removal = browser.removeTask('report.zip');
+      await tester.pump();
+      final cancel = calls.singleWhere((call) => call.method == 'controlBrowserFileDownload');
+      expect(cancel.arguments, containsPair('action', 'cancel'));
+      if (!finishBeforeCommand) await update('complete', 4);
+      identity.complete('browser-file-identity');
+      await tester.pumpAndSettle();
+      await removal;
+      expect(file.existsSync(), isTrue);
+      expect(browser.history.load().single['state'], 'complete');
+      expect(browser.history.load().single['outputPath'], file.path);
+      expect(browser.history.downloadLinks.load().single.address, url);
+    }, skip: !Platform.isWindows);
+  }
+
+  testWidgets('closing the source tab keeps the download callback alive', (
+    tester,
+  ) async {
+    final calls = <MethodCall>[];
+    final browser = await _openBrowser(tester, browserCalls: calls);
+    await _browserEvent(tester, 'browserFileDownload', {
+      'id': 0,
+      'status': 'started',
+      'path': '',
+    });
+    await tester.tap(find.byTooltip('新建标签页'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('视频播放页'));
+    await tester.pumpAndSettle();
+    calls.clear();
+    await tester.tap(find.byTooltip('关闭标签页').first);
+    await tester.pumpAndSettle();
+    expect(find.text('视频播放页'), findsNothing);
+    expect(calls.where((call) => call.method == 'close'), isEmpty);
+
+    await _browserEvent(tester, 'browserFileDownload', {
+      'id': 0,
+      'status': 'canceled',
+      'path': '',
+    });
+    await tester.pumpAndSettle();
+    final close = calls.singleWhere((call) => call.method == 'close');
+    expect(close.arguments, containsPair('id', 0));
+    expect(browser.history.load(), isEmpty);
+  }, skip: !Platform.isWindows);
+
   testWidgets('Douyin confirms the selected quality on the web tab', (
     tester,
   ) async {

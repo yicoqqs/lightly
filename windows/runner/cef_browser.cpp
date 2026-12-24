@@ -12,10 +12,14 @@
 #include <shlobj.h>
 #include <shellapi.h>
 
+#include <array>
+#include <charconv>
+#include <chrono>
 #include <filesystem>
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "include/cef_client.h"
@@ -1028,6 +1032,74 @@ bool IsHttpsSite(const CefString& url) {
          CefString(&parts.password).empty();
 }
 
+// The caller passes a canonical host from CefParseURL.
+bool IsLocalDownloadHost(std::string_view host) {
+  if (host == "localhost" || host == "localhost.") return true;
+  if (host.starts_with('[') && host.ends_with(']')) {
+    host.remove_prefix(1);
+    host.remove_suffix(1);
+  }
+  if (host == "::1") return true;
+  const auto colon = host.find(':');
+  if (colon != std::string_view::npos) {
+    if (colon != 4) return false;
+    unsigned prefix = 0;
+    const auto [end, error] =
+        std::from_chars(host.data(), host.data() + colon, prefix, 16);
+    return error == std::errc{} && end == host.data() + colon &&
+           ((prefix & 0xfe00) == 0xfc00 || (prefix & 0xffc0) == 0xfe80);
+  }
+
+  std::array<unsigned, 4> octets{};
+  for (size_t i = 0; i < octets.size(); ++i) {
+    const auto dot = host.find('.');
+    if ((dot == std::string_view::npos) != (i + 1 == octets.size())) return false;
+    const auto octet = host.substr(0, dot);
+    if (octet.empty()) return false;
+    const auto [end, error] =
+        std::from_chars(octet.data(), octet.data() + octet.size(), octets[i]);
+    if (error != std::errc{} || end != octet.data() + octet.size() || octets[i] > 255) {
+      return false;
+    }
+    if (dot != std::string_view::npos) host.remove_prefix(dot + 1);
+  }
+  return octets[0] == 10 || octets[0] == 127 ||
+         (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) ||
+         (octets[0] == 192 && octets[1] == 168) ||
+         (octets[0] == 169 && octets[1] == 254);
+}
+
+bool IsLocalDownloadUrl(const CefString& url) {
+  CefURLParts parts;
+  if (!CefParseURL(url, parts)) return false;
+  const CefString scheme(&parts.scheme);
+  return (scheme == "http" || scheme == "https") &&
+         IsLocalDownloadHost(CefString(&parts.host).ToString());
+}
+
+std::string BrowserDownloadHistoryUrl(const CefString& url) {
+  CefURLParts parts;
+  if (!CefParseURL(url, parts)) return {};
+  const CefString scheme(&parts.scheme);
+  if ((scheme != "http" && scheme != "https") || CefString(&parts.host).empty() ||
+      !CefString(&parts.username).empty() || !CefString(&parts.password).empty()) {
+    return {};
+  }
+  auto address = CefString(&parts.spec).ToString();
+  const auto fragment = address.find('#');
+  if (fragment != std::string::npos) address.resize(fragment);
+  return address;
+}
+
+struct TrackedBrowserDownload {
+  BrowserNativeDownloadUpdate update;
+  std::chrono::steady_clock::time_point last_update;
+};
+
+// The CEF UI thread owns this registry. App IDs survive tab and window moves.
+int64_t next_native_download_id = 0;
+std::map<int64_t, CefRefPtr<CefDownloadItemCallback>> native_download_controls;
+
 class BrowserClient final : public CefClient,
                             public CefFrameHandler,
                             public CefDisplayHandler,
@@ -1055,7 +1127,9 @@ class BrowserClient final : public CefClient,
                 std::function<void(CefRefPtr<CefBrowser>, const CefString&)>
                     on_document_changed = {},
                 BrowserTranslationComparison on_translation_comparison = {},
-                BrowserHttpAuth on_http_auth = {})
+                BrowserHttpAuth on_http_auth = {},
+                BrowserNativeDownload on_native_download = {},
+                bool allow_native_download_control = false)
       : filter_(std::move(filter)), redirect_popups_(redirect_popups),
         on_message_(std::move(on_message)), on_state_(std::move(on_state)),
         on_download_(std::move(on_download)),
@@ -1071,7 +1145,9 @@ class BrowserClient final : public CefClient,
         on_open_link_(std::move(on_open_link)), on_closed_(std::move(on_closed)),
         on_document_changed_(std::move(on_document_changed)),
         on_translation_comparison_(std::move(on_translation_comparison)),
-        on_http_auth_(std::move(on_http_auth)) {}
+        on_http_auth_(std::move(on_http_auth)),
+        on_native_download_(std::move(on_native_download)),
+        allow_native_download_control_(allow_native_download_control) {}
 
   CefRefPtr<CefFrameHandler> GetFrameHandler() override {
     return on_audio_changed_ ? this : nullptr;
@@ -1325,6 +1401,16 @@ class BrowserClient final : public CefClient,
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     ++browser_count;
+    if (on_native_download_) {
+      static constexpr char preference[] = "download_bubble.partial_view_enabled";
+      const auto context = browser->GetHost()->GetRequestContext();
+      if (context && context->CanSetPreference(preference)) {
+        const auto disabled = CefValue::Create();
+        disabled->SetBool(false);
+        CefString error;
+        context->SetPreference(preference, disabled, error);
+      }
+    }
     if (on_login_) {
       const auto host = browser->GetHost();
       login_observer_ = new LoginCaptureObserver(on_login_, on_first_paint_);
@@ -1348,13 +1434,23 @@ class BrowserClient final : public CefClient,
   }
 
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
+    const auto browser_id = browser->GetIdentifier();
+    auto current = native_downloads_.lower_bound({browser_id, 0});
+    while (current != native_downloads_.end() && current->first.first == browser_id) {
+      auto update = std::move(current->second.update);
+      current = native_downloads_.erase(current);
+      native_download_controls.erase(update.id);
+      update.status = update.path.empty() ? "canceled" : "interrupted";
+      update.speed = 0;
+      on_native_download_(update);
+    }
     CancelCertificateRequest();
     navigation_failure_registration_ = nullptr;
     if (web_popups_) web_popups_->Close();
     login_registration_ = nullptr;
     login_observer_ = nullptr;
     --browser_count;
-    if (auto closed = std::exchange(on_closed_, {})) closed(browser->GetIdentifier());
+    if (auto closed = std::exchange(on_closed_, {})) closed(browser_id);
   }
   bool OnChromeCommand(CefRefPtr<CefBrowser> browser, int command,
                        cef_window_open_disposition_t) override {
@@ -1483,6 +1579,9 @@ class BrowserClient final : public CefClient,
     if (!CefParseURL(url, parts)) return false;
     const CefString scheme(&parts.scheme);
     if (scheme != "http" && scheme != "https") return false;
+    if (on_native_download_ && IsLocalDownloadHost(CefString(&parts.host).ToString())) {
+      return false;
+    }
     const auto path = CefString(&parts.path).ToString();
     auto name = path.substr(path.find_last_of('/') + 1);
     auto extension = name;
@@ -1646,16 +1745,85 @@ class BrowserClient final : public CefClient,
 
   bool CanDownload(CefRefPtr<CefBrowser>, const CefString& url,
                    const CefString& method) override {
-    return on_download_ && (method.empty() || method == "GET") && filter_(url);
+    return (on_download_ || (on_native_download_ && IsLocalDownloadUrl(url))) &&
+           (method.empty() || method == "GET") && filter_(url);
   }
 
-  bool OnBeforeDownload(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem> item,
+  bool OnBeforeDownload(CefRefPtr<CefBrowser> browser, CefRefPtr<CefDownloadItem> item,
                         const CefString& name,
-                        CefRefPtr<CefBeforeDownloadCallback>) override {
-    if (on_download_ && item && item->IsValid() && filter_(item->GetURL())) {
-      on_download_(item->GetURL().ToString(), name.ToString());
+                        CefRefPtr<CefBeforeDownloadCallback> callback) override {
+    if (!browser || !item || !item->IsValid()) return true;
+    const auto url = item->GetURL();
+    if (!filter_(url)) return true;
+    const auto original = item->GetOriginalUrl();
+    if (on_native_download_ && callback &&
+        (IsLocalDownloadUrl(url) || IsLocalDownloadUrl(original))) {
+      // Continue the response already opened by Chromium with its session.
+      const auto [current, inserted] =
+          native_downloads_.try_emplace({browser->GetIdentifier(), item->GetId()});
+      if (inserted) {
+        auto& update = current->second.update;
+        update.id = ++next_native_download_id;
+        update.status = "started";
+        update.name = name.ToString();
+        update.address = BrowserDownloadHistoryUrl(original.empty() ? url : original);
+        on_native_download_(update);
+      }
+      callback->Continue(CefString(), true);
+    } else if (on_download_) {
+      on_download_(url.ToString(), name.ToString());
     }
     return true;
+  }
+
+  void OnDownloadUpdated(CefRefPtr<CefBrowser> browser, CefRefPtr<CefDownloadItem> item,
+                         CefRefPtr<CefDownloadItemCallback> callback) override {
+    if (!browser || !item || !item->IsValid()) return;
+    const auto pending = native_downloads_.find({browser->GetIdentifier(), item->GetId()});
+    if (pending == native_downloads_.end()) return;
+
+    auto& download = pending->second;
+    auto& update = download.update;
+    auto path = item->GetFullPath().ToString();
+    const bool path_changed = !path.empty() && update.path != path;
+    if (path_changed) {
+      update.path = std::move(path);
+      const auto separator = update.path.find_last_of("\\/");
+      if (separator != std::string::npos && separator + 1 < update.path.size()) {
+        update.name = update.path.substr(separator + 1);
+      }
+    }
+    update.received = item->GetReceivedBytes();
+    update.total = item->GetTotalBytes();
+
+    const char* terminal = nullptr;
+    if (item->IsComplete()) terminal = "complete";
+    else if (item->IsCanceled()) terminal = "canceled";
+    else if (item->IsInterrupted()) terminal = "interrupted";
+    if (terminal) {
+      auto finished = std::move(update);
+      native_downloads_.erase(pending);
+      native_download_controls.erase(finished.id);
+      finished.status = terminal;
+      finished.speed = 0;
+      on_native_download_(finished);
+      return;
+    }
+    if (!item->IsInProgress() || update.path.empty()) return;
+    if (allow_native_download_control_ && callback) {
+      native_download_controls.insert_or_assign(update.id, std::move(callback));
+    }
+    const bool paused = item->IsPaused();
+    const auto* status = paused ? "paused" : "active";
+    update.speed = paused ? 0 : item->GetCurrentSpeed();
+    const auto now = std::chrono::steady_clock::now();
+    if (!path_changed && update.status == status &&
+        now - download.last_update < std::chrono::milliseconds(200)) {
+      return;
+    }
+    update.status = status;
+    download.last_update = now;
+    on_native_download_(update);
   }
 
   bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
@@ -1757,6 +1925,9 @@ class BrowserClient final : public CefClient,
       on_document_changed_;
   const BrowserTranslationComparison on_translation_comparison_;
   const BrowserHttpAuth on_http_auth_;
+  const BrowserNativeDownload on_native_download_;
+  const bool allow_native_download_control_;
+  std::map<std::pair<int, uint32_t>, TrackedBrowserDownload> native_downloads_;
   CefRefPtr<lightly::WebPopupClient> web_popups_;
   std::set<std::string> playing_frames_;
   std::string page_title_;
@@ -1783,6 +1954,18 @@ bool ContinueCefCertificateRequest(const CefRefPtr<CefBrowser>& browser, int64_t
   const auto client = browser->GetHost()->GetClient();
   auto* tab = dynamic_cast<BrowserClient*>(client.get());
   return tab && tab->ContinueCertificateRequest(browser, request);
+}
+
+bool ControlCefBrowserDownload(int64_t id, const std::string& action) {
+  if (!CefCurrentlyOn(TID_UI)) return false;
+  const auto found = native_download_controls.find(id);
+  if (found == native_download_controls.end()) return false;
+  const auto callback = found->second;
+  if (action == "pause") callback->Pause();
+  else if (action == "resume") callback->Resume();
+  else if (action == "cancel") callback->Cancel();
+  else return false;
+  return true;
 }
 
 CefRefPtr<CefFrame> GetLiveBrowserMainFrame(const CefRefPtr<CefBrowser>& browser) {
@@ -1887,7 +2070,9 @@ bool OpenCefTabAsync(
     std::function<void(int)> on_closed,
     std::function<void(CefRefPtr<CefBrowser>, const CefString&)> on_document_changed,
     BrowserTranslationComparison on_translation_comparison,
-    BrowserHttpAuth on_http_auth) {
+    BrowserHttpAuth on_http_auth,
+    BrowserNativeDownload on_native_download,
+    bool allow_native_download_control) {
   if (!context || !IsWindow(parent)) return false;
   CefWindowInfo info;
   // Chrome can show the child before OnAfterCreated, even without WS_VISIBLE.
@@ -1908,7 +2093,8 @@ bool OpenCefTabAsync(
       }, std::move(on_first_paint), std::move(on_audio_changed),
       std::move(on_view_source), std::move(on_fullscreen), std::move(on_open_link),
       std::move(on_closed), std::move(on_document_changed),
-      std::move(on_translation_comparison), std::move(on_http_auth));
+      std::move(on_translation_comparison), std::move(on_http_auth),
+      std::move(on_native_download), allow_native_download_control);
   auto extra_info = CefDictionaryValue::Create();
   extra_info->SetBool(lightly::kTabMediaOption, true);
   if (!CefBrowserHost::CreateBrowser(info, client, CefString(),

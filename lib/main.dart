@@ -247,6 +247,9 @@ class _DownloadAppState extends State<DownloadApp> {
             onBrowserDownload: (url, name, flow) async {
               await _downloadsKey.currentState?.downloadFromBrowser(url, name, flow);
             },
+            onBrowserFileTransfer: (transfer) async =>
+                await _downloadsKey.currentState?.applyBrowserFileTransfer(transfer) ??
+                false,
           )
         : const DownloadHome(),
   );
@@ -283,6 +286,9 @@ class _DownloadHomeState extends State<DownloadHome> {
   List<String> _completedFolder = const [];
   final taskSearchController = TextEditingController();
   final tasks = <DownloadTask>[];
+  final _browserFileTransfers = <int, DownloadTask>{};
+  final _finishedBrowserFileTransfers = <int>{};
+  final _browserFileCancelWaiters = <int, Completer<void>>{};
   final batchSelection = <DownloadTask>{};
   final _selectedCompletedFolders = <(String, int), List<String>>{};
   bool batchMode = false;
@@ -894,6 +900,30 @@ class _DownloadHomeState extends State<DownloadHome> {
     }
     setState(() => task.pendingAction = '正在删除...');
     try {
+      if (task._browserFileTransferId case final id?) {
+        final terminal = Completer<void>();
+        _browserFileCancelWaiters[id] = terminal;
+        try {
+          final accepted = await BrowserHome.controlBrowserFileDownload(id, 'cancel');
+          if (!accepted && _browserFileTransfers[id] == task) {
+            throw StateError('无法取消浏览器下载');
+          }
+          await terminal.future.timeout(
+            const Duration(seconds: 10),
+            onTimeout: () => throw StateError('浏览器尚未确认取消'),
+          );
+        } finally {
+          _browserFileCancelWaiters.remove(id);
+        }
+        if (!mounted || !tasks.contains(task)) return;
+        if (task.state == 'complete') {
+          const message = '下载刚完成，已保留文件和记录';
+          if (inBatch) throw StateError(message);
+          setState(() => task.pendingAction = null);
+          _showTaskMessage(message);
+          return;
+        }
+      }
       if (task._streamDownload case final download?) {
         task.hlsControl?.cancel();
         await download;
@@ -967,11 +997,7 @@ class _DownloadHomeState extends State<DownloadHome> {
         await removeEmptyDownloadFolders(selectedFolder, fileParents);
       }
       if (mounted) {
-        setState(() {
-          tasks.remove(task);
-          batchSelection.remove(task);
-          if (batchSelection.isEmpty) _selectedCompletedFolders.clear();
-        });
+        setState(() => _removeTaskRow(task));
       }
       if (!inBatch) await persistHistory();
     } catch (error) {
@@ -984,6 +1010,12 @@ class _DownloadHomeState extends State<DownloadHome> {
         ).showSnackBar(SnackBar(content: Text('删除失败，任务已保留：$error')));
       }
     }
+  }
+
+  void _removeTaskRow(DownloadTask task) {
+    tasks.remove(task);
+    batchSelection.remove(task);
+    if (batchSelection.isEmpty) _selectedCompletedFolders.clear();
   }
 
   Future<void> restoreHistoryAndPending() async {
@@ -1067,6 +1099,113 @@ class _DownloadHomeState extends State<DownloadHome> {
     if (mounted) setState(() {});
   }
 
+  Future<bool> applyBrowserFileTransfer(BrowserFileTransfer transfer) async {
+    try {
+      return await _applyBrowserFileTransfer(transfer);
+    } finally {
+      if (const {'complete', 'interrupted', 'canceled'}.contains(transfer.status)) {
+        _browserFileCancelWaiters.remove(transfer.id)?.complete();
+      }
+    }
+  }
+
+  Future<bool> _applyBrowserFileTransfer(BrowserFileTransfer transfer) async {
+    if (!mounted) return false;
+    final id = transfer.id;
+    if (_finishedBrowserFileTransfers.contains(id)) return true;
+    final existing = _browserFileTransfers[id];
+    final live = transfer.status == 'active' || transfer.status == 'paused';
+    final completed = transfer.status == 'complete';
+    final canceled = transfer.status == 'canceled';
+    if (!live && !completed && !canceled && transfer.status != 'interrupted') {
+      return false;
+    }
+    if (!live) {
+      _finishedBrowserFileTransfers.add(id);
+      _browserFileTransfers.remove(id);
+    }
+    if (canceled) {
+      if (existing == null) return true;
+      setState(() => _removeTaskRow(existing));
+      return persistHistory();
+    }
+
+    final address =
+        _browserDownloadAddress(transfer.url) ?? existing?.downloadLink;
+    final file = File(transfer.path);
+    final directory = file.isAbsolute ? file.parent.path : null;
+    final saved = completed && directory != null;
+    final completedAt = saved ? DateTime.now().millisecondsSinceEpoch : null;
+    final completedFiles = saved
+        ? await identifyDownloads([file.path], directory)
+        : const <String, String>{};
+    if (!mounted) return false;
+    // Removing a task can race with the native file identity lookup.
+    if (existing != null && !tasks.contains(existing)) return true;
+
+    final task = existing ?? DownloadTask(address ?? '', '浏览器下载');
+    final previous = (
+      task.state,
+      task.source,
+      task.filename,
+      task.downloadDirectory,
+    );
+    final received = max(0, transfer.received);
+    final total = transfer.total;
+    final progress = saved
+        ? 1.0
+        : total > 0
+        ? (received / total).clamp(0.0, 1.0).toDouble()
+        : 0.0;
+    final speed = transfer.status == 'active' ? max(0, transfer.speed) : 0;
+    setState(() {
+      if (existing == null) tasks.add(task);
+      if (live) _browserFileTransfers[id] = task;
+      task
+        .._browserFileTransferId = live ? id : null
+        .._browserFileSizeUnknown = total <= 0
+        ..state = saved ? 'complete' : live ? transfer.status : 'error'
+        ..progress = progress
+        ..progressDetail = total > 0
+            ? '${formatTransferBytes(received)} / ${formatTransferBytes(total)} · ${(progress * 100).toStringAsFixed(1)}%'
+            : received > 0
+            ? '已下载 ${formatTransferBytes(received)}'
+            : ''
+        ..downloadBytesPerSecond = speed
+        ..speed = speed > 0 ? '${formatTransferBytes(speed)}/s' : ''
+        ..errorMessage = live || saved
+            ? null
+            : completed
+            ? '浏览器未返回有效的保存位置'
+            : '浏览器下载已中断';
+      if (address != null) task.source = address;
+      if (transfer.name.isNotEmpty) task.filename = transfer.name;
+      if (directory != null) task.downloadDirectory = directory;
+      if (saved) {
+        task
+          ..source = file.path
+          ..filename = file.uri.pathSegments.lastOrNull
+          ..outputPath = file.path
+          ..completedAt = completedAt
+          ..completedFiles = completedFiles;
+        if (address != null) {
+          task._newDownloadInput = _NewDownloadInput(task.recordId, address);
+        }
+        batchSelection.remove(task);
+      }
+    });
+    final current = (
+      task.state,
+      task.source,
+      task.filename,
+      task.downloadDirectory,
+    );
+    if (existing == null || !live || previous != current) {
+      return await persistHistory() && (!completed || saved);
+    }
+    return true;
+  }
+
   Future<void> _saveTaskPlayback(DownloadTask task) async {
     if (mounted) setState(() {});
     if (!historyLoaded) return;
@@ -1091,6 +1230,7 @@ class _DownloadHomeState extends State<DownloadHome> {
             address: input.address,
             name: name,
             completedAt: DateTime.now().millisecondsSinceEpoch,
+            inBrowser: false,
           )),
         ]);
         input.recorded = true;
@@ -1109,6 +1249,7 @@ class _DownloadHomeState extends State<DownloadHome> {
             address: input.address,
             name: task.filename ?? '',
             completedAt: task.completedAt ?? DateTime.now().millisecondsSinceEpoch,
+            inBrowser: task._isBrowserFileDownload,
           )),
     ];
     if (completed.isEmpty) return;
@@ -2799,15 +2940,19 @@ class _DownloadHomeState extends State<DownloadHome> {
 
   Future<void> _openDownloadLinkHistory() async {
     _rememberCompletedDownloadLinks(reportFailure: true);
-    final address = await showAppDialog<String>(
+    final entry = await showAppDialog<DownloadLinkEntry>(
       context: context,
       builder: (_) => DownloadLinkHistoryDialog(history: history.downloadLinks),
     );
-    if (address == null || !mounted) return;
+    if (entry == null || !mounted) return;
+    if (entry.inBrowser) {
+      await BrowserHome.openBrowserDownloadLink(context, entry.address);
+      return;
+    }
     final List<DownloadTask> batch;
     try {
       batch = _parseNewDownloads(
-        address,
+        entry.address,
         directory: settings.directory,
         connections: settings.connections,
         recordInput: false,
@@ -3293,8 +3438,13 @@ class _DownloadHomeState extends State<DownloadHome> {
     );
   }
 
-  bool canToggleTask(DownloadTask task) =>
-      (task.hlsPage != null &&
+  bool canToggleTask(DownloadTask task) {
+    if (task._isBrowserFileDownload) {
+      return (task._browserFileTransferId != null &&
+              (task.state == 'active' || task.state == 'paused')) ||
+          (task.state == 'error' && task.downloadLink != null);
+    }
+    return (task.hlsPage != null &&
           ((task.state == 'active' && task.hlsControl?.canPause == true) ||
               (task._streamDownload == null &&
                   ['paused', 'error'].contains(task.state)))) ||
@@ -3303,6 +3453,7 @@ class _DownloadHomeState extends State<DownloadHome> {
               (task.canResubmit && task.state == 'error')) &&
           (['active', 'waiting', 'paused', 'error'].contains(task.state) ||
               (task.kind == 'ED2K' && task.state == '连接中断'));
+  }
 
   String taskActionLabel(DownloadTask task) => switch (task.state) {
     'error' when task.expiredQuarkShare != null => '重试并续传',
@@ -3355,6 +3506,10 @@ class _DownloadHomeState extends State<DownloadHome> {
 
   Future<void> toggleTask(DownloadTask task, {bool refreshAfter = true}) async {
     if (!canToggleTask(task) || task.pendingAction != null) {
+      return;
+    }
+    if (task._isBrowserFileDownload) {
+      await _toggleBrowserFileTransfer(task, inBatch: !refreshAfter);
       return;
     }
     if (task.isLegacyEd2k) {
@@ -3451,6 +3606,39 @@ class _DownloadHomeState extends State<DownloadHome> {
           context,
         ).showSnackBar(SnackBar(content: Text('操作失败：$error')));
       }
+    }
+  }
+
+  Future<void> _toggleBrowserFileTransfer(
+    DownloadTask task, {
+    required bool inBatch,
+  }) async {
+    final address = task.state == 'error' ? task.downloadLink : null;
+    final id = task._browserFileTransferId;
+    if (id == null && address == null) return;
+    final resuming = task.state == 'paused';
+    setState(() => task.pendingAction = address != null
+        ? '正在打开浏览器...'
+        : resuming
+        ? '正在继续...'
+        : '正在暂停...');
+    try {
+      if (address != null) {
+        await BrowserHome.openBrowserDownloadLink(context, address);
+        return;
+      }
+      final accepted = await BrowserHome.controlBrowserFileDownload(
+        id!,
+        resuming ? 'resume' : 'pause',
+      );
+      if (!accepted && _browserFileTransfers[id] == task) {
+        throw StateError(resuming ? '无法继续浏览器下载' : '无法暂停浏览器下载');
+      }
+    } catch (error) {
+      if (inBatch) rethrow;
+      _showTaskMessage('操作失败：$error');
+    } finally {
+      if (mounted && tasks.contains(task)) setState(() => task.pendingAction = null);
     }
   }
 
@@ -3830,7 +4018,8 @@ class _DownloadHomeState extends State<DownloadHome> {
           'folder',
           '打开所在文件夹',
           Icons.folder_open_outlined,
-          enabled: _isDesktop,
+          enabled: _isDesktop &&
+              (!task._isBrowserFileDownload || task.downloadDirectory != null),
         ),
         item('copy', '复制下载链接', Icons.link, enabled: task.downloadLink != null),
         if (http) ...[
@@ -4043,7 +4232,8 @@ class _DownloadHomeState extends State<DownloadHome> {
                     if (!complete && task.state != 'error') ...[
                       const SizedBox(height: 5),
                       LinearProgressIndicator(
-                        value: task.hlsProgressIndeterminate
+                        value: task.hlsProgressIndeterminate ||
+                                task._browserFileSizeUnknown && task.state == 'active'
                             ? null
                             : task.progress,
                         minHeight: 3,

@@ -38,6 +38,18 @@ bool ContinueCefCertificateRequest(const CefRefPtr<CefBrowser>& browser, int64_t
 using NavigationFilter = std::function<bool(const CefString&)>;
 using BrowserMessage = std::function<void(std::string)>;
 using BrowserDownload = std::function<void(std::string, std::string)>;
+struct BrowserNativeDownloadUpdate {
+  int64_t id = 0;
+  std::string status;
+  std::string path;
+  std::string address;
+  std::string name;
+  int64_t received = 0;
+  int64_t total = 0;
+  int64_t speed = 0;
+};
+using BrowserNativeDownload = std::function<void(const BrowserNativeDownloadUpdate&)>;
+bool ControlCefBrowserDownload(int64_t id, const std::string& action);
 using BrowserOpenLink = std::function<void(const CefString&, cef_window_open_disposition_t)>;
 using BrowserTranslationComparison =
     std::function<bool(CefRefPtr<CefBrowser>, bool execute)>;
@@ -75,7 +87,9 @@ bool OpenCefTabAsync(
     std::function<void(int)> on_closed,
     std::function<void(CefRefPtr<CefBrowser>, const CefString&)> on_document_changed,
     BrowserTranslationComparison on_translation_comparison,
-    BrowserHttpAuth on_http_auth = {});
+    BrowserHttpAuth on_http_auth = {},
+    BrowserNativeDownload on_native_download = {},
+    bool allow_native_download_control = false);
 void ClearCefSiteStorage(HWND parent, CefRefPtr<CefRequestContext> context,
                          std::string origin, std::function<void(bool)> done);
 void OpenBergamotBrowser(const std::wstring& model_path,

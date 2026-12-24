@@ -263,6 +263,17 @@ class _PageDialogHost {
   final closed = Completer<void>();
 }
 
+typedef BrowserFileTransfer = ({
+  int id,
+  String status,
+  String path,
+  String url,
+  String name,
+  int received,
+  int total,
+  int speed,
+});
+
 class BrowserDownloadFlow {
   const BrowserDownloadFlow({
     required this.showDialog,
@@ -282,6 +293,7 @@ class BrowserHome extends StatefulWidget {
     required this.downloads,
     this.downloadTaskCount,
     this.onBrowserDownload,
+    this.onBrowserFileTransfer,
     this.onPlayRecordedDownload,
     this.downloadPlaybackIdentity,
     this.onWindowClose,
@@ -306,6 +318,31 @@ class BrowserHome extends StatefulWidget {
     await transfer.addPaths([path]);
     if (transfer.error != null) throw StateError(transfer.error!);
   }
+
+  static Future<void> openBrowserDownloadLink(
+    BuildContext context,
+    String address,
+  ) async {
+    final owner = context.findAncestorStateOfType<_BrowserHomeState>();
+    if (owner == null) return;
+    final window = owner._detachedWindows[View.of(context).viewId];
+    await owner._openWebLink(
+      address,
+      background: false,
+      sourceId: window?.active ?? owner._active,
+      useBrowser: true,
+    );
+  }
+
+  static Future<bool> controlBrowserFileDownload(
+    int downloadId,
+    String action,
+  ) async =>
+      await _BrowserHomeState._channel.invokeMethod<bool>(
+        'controlBrowserFileDownload',
+        {'id': browserDownloadsTab, 'downloadId': downloadId, 'action': action},
+      ) ??
+      false;
 
   static Future<bool> openVideoTab(
     BuildContext context,
@@ -359,6 +396,7 @@ class BrowserHome extends StatefulWidget {
   final Future<File?> Function(bool export)? chooseBookmarkHtmlFile;
   final Future<void> Function(String url, String name, BrowserDownloadFlow flow)?
       onBrowserDownload;
+  final Future<bool> Function(BrowserFileTransfer transfer)? onBrowserFileTransfer;
   final Future<bool> Function(
     VideoPlaybackRecord,
     BuildContext, {
@@ -4851,6 +4889,12 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   Timer? _tabSync;
   bool _syncingTab = false;
   bool _readingDownloads = false;
+  Future<void> _browserFileUpdates = Future<void>.value();
+  bool _browserFileTaskViewReady = false;
+  final _browserFileDownloads = <int, int>{};
+  final _closedDownloadingTabs = <int>{};
+  ({int tab, String message, String? path})? _browserFileNotice;
+  Timer? _browserFileNoticeTimer;
   OverlayEntry? _tabPreview;
   int? _hoveredTab;
   double _tabWidth = 0;
@@ -5020,6 +5064,8 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         return;
       }
       if (call.method == 'tabClosed' && mounted) {
+        _browserFileDownloads.remove(call.arguments);
+        _closedDownloadingTabs.remove(call.arguments);
         final tab = _tabs.where((tab) => tab.id == call.arguments).firstOrNull;
         if (tab == null || !tab.requestedPage) return;
         if (_active == tab.id) _clearTabPreview();
@@ -5147,6 +5193,40 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       }
       if (call.method == 'downloadsPending' && mounted) {
         if (widget.downloads != null) unawaited(_takeDownloads());
+        return;
+      }
+      if (call.method == 'browserFileDownload' && mounted) {
+        if (call.arguments case {
+          'id': final int id,
+          'status': final String status,
+          'path': final String path,
+        }) {
+          _handleBrowserFileDownload(id, status, path);
+        }
+        return;
+      }
+      if (call.method == 'browserFileTransfer' && mounted) {
+        if (call.arguments case {
+          'id': final int id,
+          'status': final String status,
+          'path': final String path,
+          'url': final String url,
+          'name': final String name,
+          'received': final int received,
+          'total': final int total,
+          'speed': final int speed,
+        }) {
+          _queueBrowserFileTransfer((
+            id: id,
+            status: status,
+            path: path,
+            url: url,
+            name: name,
+            received: received,
+            total: total,
+            speed: speed,
+          ));
+        }
         return;
       }
       if (call.method == 'openDroppedPartials' && mounted) {
@@ -5991,6 +6071,80 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     }
   }
 
+  void _handleBrowserFileDownload(int id, String status, String path) {
+    final pending = _pendingWebLinks[id];
+    final downloads = _browserFileDownloads[id] ?? 0;
+    if (status == 'started') {
+      _browserFileDownloads[id] = downloads + 1;
+      pending?.timeout.cancel();
+      return;
+    }
+    if (downloads > 1) {
+      _browserFileDownloads[id] = downloads - 1;
+    } else {
+      _browserFileDownloads.remove(id);
+      _pendingWebLinks.remove(id)?.timeout.cancel();
+      final wasClosed = _closedDownloadingTabs.remove(id);
+      if (wasClosed || pending != null) unawaited(_send('close', id));
+    }
+    if (status != 'canceled' && (status != 'complete' || path.isEmpty)) {
+      _showBrowserFileNotice(
+        pending?.sourceId ?? id,
+        '浏览器下载中断，请在网页中重试',
+      );
+    }
+  }
+
+  void _queueBrowserFileTransfer(BrowserFileTransfer transfer) {
+    final apply = widget.onBrowserFileTransfer;
+    if (widget.privateBrowser || widget.downloads == null || apply == null) return;
+    _browserFileUpdates = _browserFileUpdates.then((_) async {
+      if (!mounted) return;
+      if (!_browserFileTaskViewReady) {
+        if (!_downloadsMounted) setState(() => _downloadsMounted = true);
+        await WidgetsBinding.instance.endOfFrame;
+        if (!mounted) return;
+        _browserFileTaskViewReady = true;
+      }
+      final saved = await apply(transfer);
+      if (!saved && mounted && transfer.status == 'complete') {
+        _showBrowserFileNotice(
+          _active,
+          '文件已保存，下载记录写入失败',
+          path: transfer.path,
+        );
+      }
+    }).catchError((Object error, StackTrace stack) {
+      FlutterError.reportError(FlutterErrorDetails(exception: error, stack: stack));
+    });
+  }
+
+  void _showBrowserFileNotice(int tab, String message, {String? path}) {
+    _browserFileNoticeTimer?.cancel();
+    setState(() => _browserFileNotice = (tab: tab, message: message, path: path));
+    _browserFileNoticeTimer = Timer(
+      const Duration(seconds: 8),
+      _dismissBrowserFileNotice,
+    );
+  }
+
+  void _dismissBrowserFileNotice() {
+    _browserFileNoticeTimer?.cancel();
+    if (mounted) setState(() => _browserFileNotice = null);
+  }
+
+  Future<void> _revealBrowserDownload(int tab, String path) async {
+    _dismissBrowserFileNotice();
+    try {
+      await revealTaskInExplorer(
+        downloadDirectory: File(path).parent.path,
+        outputPath: path,
+      );
+    } catch (_) {
+      if (mounted) _showBrowserFileNotice(tab, '无法打开下载文件夹');
+    }
+  }
+
   Future<void> _queueBrowserDownload(int id, String url, String name) {
     late final Future<void> queued;
     queued = (_downloadDialogs[id] ?? Future<void>.value())
@@ -6386,6 +6540,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     _videoFocus.dispose();
     _cloudSync?.dispose();
     _tabSync?.cancel();
+    _browserFileNoticeTimer?.cancel();
     _bookmarkMenuRegionTimer?.cancel();
     _bookmarkMenuSwitchTimer?.cancel();
     _clearTabPreview();
@@ -8583,12 +8738,16 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     String url, {
     required bool background,
     int? sourceId,
+    bool useBrowser = false,
   }) async {
     if (_pageOrigin(url) == null) return;
     final origin = sourceId ?? _active;
     final window = _detachedTabs[origin];
     if (widget.downloads != null) {
-      final filename = downloadLinkFilename(Uri.parse(url));
+      final uri = Uri.parse(url);
+      final filename = useBrowser || (Platform.isWindows && isLocalBrowserDownload(uri))
+          ? null
+          : downloadLinkFilename(uri);
       if (filename != null) {
         await _queueBrowserDownload(origin, url, filename);
         return;
@@ -9069,8 +9228,12 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     }
     _clearTabPreview();
     if (!detached && _tabCount == 1) {
-      unawaited(_send('exit', id));
-      return;
+      if (_browserFileDownloads.containsKey(id)) {
+        _newTab(openHome: false);
+      } else {
+        unawaited(_send('exit', id));
+        return;
+      }
     }
     _tabNavigators[id]?.currentState?.popUntil((route) => route.isFirst);
     if (id != _downloads) {
@@ -9127,7 +9290,12 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       _mobilePreviews.remove(id);
       _mobilePreviewBounds.remove(id);
       _mobilePreviewOptions.remove(id);
-      unawaited(_send('close', id));
+      if (_browserFileDownloads.containsKey(id)) {
+        // CEF stops reporting progress when the originating browser is destroyed.
+        _closedDownloadingTabs.add(id);
+      } else {
+        unawaited(_send('close', id));
+      }
     }
     if (_active == id) {
       _select(
@@ -9252,7 +9420,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     if (!mounted || !_tabs.contains(tab) || tab.navigation != navigation) {
       return;
     }
-    final attachment = uri.scheme == 'file' ? null : downloadLinkFilename(uri);
+    final attachment = uri.scheme == 'file' ||
+            (Platform.isWindows && isLocalBrowserDownload(uri))
+        ? null
+        : downloadLinkFilename(uri);
     if (attachment != null &&
         !viewSource &&
         widget.downloads != null &&
@@ -9775,6 +9946,11 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                   unawaited(
                     _navigate(url, detachedTab: window == null ? null : tab),
                   );
+                  return;
+                }
+                if (_browserFileDownloads.containsKey(tab.id)) {
+                  _newTab(openHome: false, window: window);
+                  if (!_isPinned(tab.id)) _close(tab.id);
                   return;
                 }
                 address.clear();
@@ -10999,26 +11175,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       fit: StackFit.expand,
       children: [
         surface,
-        if (_casting.notice case final message?)
-          Positioned(
-            top: 3,
-            left: 32,
-            right: 152,
-            child: Center(
-              child: Material(
-                color: Theme.of(context).colorScheme.inverseSurface,
-                borderRadius: BorderRadius.circular(12),
-                child: InkWell(
-                  onTap: _casting.dismissNotice,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                    child: Text(message, maxLines: 1, overflow: TextOverflow.ellipsis,
-                        style: TextStyle(color: Theme.of(context).colorScheme.onInverseSurface)),
-                  ),
-                ),
-              ),
-            ),
-          ),
+        if (_buildBrowserFileNotice(context) case final notice?)
+          notice
+        else if (_casting.notice case final message?)
+          _chromeNotice(context, message, _casting.dismissNotice),
         if (splitter != null && splitter.id == _active)
           Positioned.fromRect(
             rect: splitter.bounds,
@@ -11074,6 +11234,67 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
           ),
       ]),
       child: mainView,
+    );
+  }
+
+  Widget? _buildBrowserFileNotice(
+    BuildContext context, {
+    _DetachedBrowserWindow? window,
+  }) {
+    final notice = _browserFileNotice;
+    if (notice == null || _detachedTabs[notice.tab] != window) return null;
+    final path = notice.path;
+    return _chromeNotice(
+      context,
+      notice.message,
+      path == null
+          ? _dismissBrowserFileNotice
+          : () => unawaited(_revealBrowserDownload(notice.tab, path)),
+      action: path == null ? null : '打开文件夹',
+    );
+  }
+
+  Widget _chromeNotice(
+    BuildContext context,
+    String message,
+    VoidCallback onTap, {
+    String? action,
+  }) {
+    final colors = Theme.of(context).colorScheme;
+    return Positioned(
+      top: 3,
+      left: 32,
+      right: 152,
+      child: Center(
+        child: Semantics(
+          liveRegion: true,
+          child: Material(
+            color: colors.inverseSurface,
+            borderRadius: BorderRadius.circular(12),
+            child: InkWell(
+              onTap: onTap,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                child: DefaultTextStyle.merge(
+                  style: TextStyle(color: colors.onInverseSurface),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Flexible(
+                        child: Text(message, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      ),
+                      if (action != null) ...[
+                        const SizedBox(width: 12),
+                        Text(action),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -11184,7 +11405,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         icon: Icon(icon, size: 14),
       ),
     );
-    return ScaffoldMessenger(
+    final surface = ScaffoldMessenger(
       child: Scaffold(
         body: CallbackShortcuts(
           bindings: {
@@ -11275,6 +11496,14 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
           ),
         ),
       ),
+    );
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        surface,
+        if (_buildBrowserFileNotice(context, window: window) case final notice?)
+          notice,
+      ],
     );
   }
 

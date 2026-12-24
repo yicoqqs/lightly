@@ -100,7 +100,7 @@ class _DownloadLinkHistoryDialogState extends State<DownloadLinkHistoryDialog> {
   Widget _row(DownloadLinkEntry entry, bool wide) {
     final theme = Theme.of(context);
     final name = entry.name.trim();
-    void replay() => Navigator.pop(context, entry.address);
+    void replay() => Navigator.pop<DownloadLinkEntry>(context, entry);
     return ListTile(
       contentPadding: const EdgeInsets.only(left: 12, right: 4),
       leading: wide
@@ -130,8 +130,11 @@ class _DownloadLinkHistoryDialogState extends State<DownloadLinkHistoryDialog> {
         children: [
           if (wide)
             IconButton(
-              tooltip: '重新下载',
-              icon: const Icon(Icons.download_outlined, size: 20),
+              tooltip: entry.inBrowser ? '在浏览器中打开' : '重新下载',
+              icon: Icon(
+                entry.inBrowser ? Icons.open_in_new : Icons.download_outlined,
+                size: 20,
+              ),
               onPressed: replay,
             ),
           IconButton(

@@ -218,11 +218,23 @@ void main() {
       const first = 'https://example.com/first';
       const second = 'https://example.com/second';
       history.downloadLinks.remember(const [
-        MapEntry('old', (address: first, name: '第1集.mp4', completedAt: 1)),
-        MapEntry('new', (address: second, name: '第2集.mp4', completedAt: 2)),
+        MapEntry('old', (
+          address: first,
+          name: '第1集.mp4',
+          completedAt: 1,
+          inBrowser: false,
+        )),
+        MapEntry('new', (
+          address: second,
+          name: '第2集.mp4',
+          completedAt: 2,
+          inBrowser: true,
+        )),
       ]);
       await openHome(tester);
       await openHistory(tester);
+      expect(inDialog(find.byTooltip('重新下载')), findsOneWidget);
+      expect(inDialog(find.byTooltip('在浏览器中打开')), findsOneWidget);
       final earlier = inDialog(find.text(first));
       final later = inDialog(find.text(second));
       expect(
@@ -278,7 +290,12 @@ void main() {
     (tester) async {
       const address = 'https://example.test/very-long-filename.zip?download=1';
       history.downloadLinks.remember(const [
-        MapEntry('small', (address: address, name: '', completedAt: 1)),
+        MapEntry('small', (
+          address: address,
+          name: '',
+          completedAt: 1,
+          inBrowser: false,
+        )),
       ]);
       await openHome(tester);
       await tester.binding.setSurfaceSize(const Size(440, 480));

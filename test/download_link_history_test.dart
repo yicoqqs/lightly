@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:clear_download/download_link_history.dart';
@@ -9,16 +10,19 @@ void main() {
     address: 'https://example.test/a.zip?lang=zh',
     name: '文件.zip',
     completedAt: 10,
+    inBrowser: false,
   );
   const newer = (
     address: 'https://example.test/a.zip?lang=zh',
     name: '新文件.zip',
     completedAt: 30,
+    inBrowser: false,
   );
   const share = (
     address: '分享内容\nhttps://example.test/s/demo',
     name: '',
     completedAt: 20,
+    inBrowser: false,
   );
 
   File taskFile() {
@@ -76,6 +80,34 @@ void main() {
     reopened.remember(const [MapEntry('resubmitted', newer)]);
     expect(first.load(), [newer]);
   });
+
+  test(
+    'legacy rows use regular downloads and browser rows retain their mode',
+    () {
+      const browser = (
+        address: 'http://127.0.0.1:5010/api/download',
+        name: '报告.zip',
+        completedAt: 40,
+        inBrowser: true,
+      );
+      final file = taskFile();
+      final links = TaskHistoryStore(file).downloadLinks;
+      links.remember(const [MapEntry('direct', original)]);
+      expect(links.file!.readAsStringSync(), isNot(contains('inBrowser')));
+      expect(TaskHistoryStore(file).downloadLinks.load(), [original]);
+
+      links.remember(const [MapEntry('browser', browser)]);
+      final reopened = TaskHistoryStore(file).downloadLinks;
+      expect(reopened.load(), [browser, original]);
+      final rows =
+          jsonDecode(reopened.file!.readAsStringSync())['entries'] as List;
+      final byAddress = {
+        for (final row in rows.cast<Map>()) row['address']: row,
+      };
+      expect(byAddress[browser.address], containsPair('inBrowser', true));
+      expect(byAddress[original.address]!.containsKey('inBrowser'), isFalse);
+    },
+  );
 
   test('task deletion and clearing addresses are independent', () async {
     final file = taskFile();
