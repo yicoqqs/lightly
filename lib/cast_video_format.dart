@@ -34,8 +34,10 @@ class CastLocalTracks {
     this.startTimestamp,
     this.duration, {
     this.hdr,
+    this.format,
   });
 
+  final CastVideoFormat? format;
   final CastHdr? hdr;
   final int? audioStream;
   final String? audioCodec;
@@ -80,6 +82,51 @@ Future<CastLocalTracks?> probeCastLocalTracks(String source) async {
         'stream_disposition=default,attached_pic:format=start_time,duration',
   ], remote: false);
   if (json == null) return null;
+  return _parseTracks(json);
+}
+
+// Only the loopback URLs issued by DownloadEngine.previewUri are eligible for
+// preview transcoding. In particular, never pass an arbitrary page URL, a
+// playlist, or a URL with credentials/query parameters to the encoder.
+final _previewAddress = RegExp(
+  r'^http://127\.0\.0\.1:([1-9]\d{0,4})/preview/'
+  r'http-(?:r-[0-9a-fA-F]{32}|[0-9a-f]+-[0-9a-f]+)/[0-9a-f]{64}$',
+);
+
+bool isCastDownloadPreviewUrl(String source) {
+  final match = _previewAddress.firstMatch(source);
+  return match != null && int.parse(match[1]!) <= 65535;
+}
+
+const castPreviewInputOptions = [
+  '-protocol_whitelist', 'http,tcp',
+  '-format_whitelist', 'mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,flv,mpegts,mpeg',
+];
+
+const castPreviewEnvironment = {'no_proxy': '127.0.0.1', 'http_proxy': ''};
+
+Future<CastLocalTracks?> probeCastPreview(
+  String source, {
+  required bool sequential,
+}) async {
+  if (!isCastDownloadPreviewUrl(source)) return null;
+  final json = await _probeCastMedia(source, [
+    if (sequential) ...['-seekable', '0'],
+    '-show_entries',
+    'stream=index,codec_name,codec_type,color_transfer,width,height,'
+        'avg_frame_rate,r_frame_rate,bit_rate:stream_disposition=default,attached_pic:'
+        'format=start_time,duration,bit_rate',
+  ], remote: true, preview: true);
+  if (json == null) return null;
+  try {
+    final format = parseCastVideoFormat(json);
+    return format == null ? null : _parseTracks(json, format: format);
+  } on FormatException {
+    return null;
+  }
+}
+
+CastLocalTracks? _parseTracks(String json, {CastVideoFormat? format}) {
   final data = jsonDecode(json);
   if (data is! Map || data['streams'] is! List) return null;
   final streams = (data['streams'] as List).whereType<Map>();
@@ -104,6 +151,7 @@ Future<CastLocalTracks?> probeCastLocalTracks(String source) async {
         ? null
         : Duration(microseconds: (length * 1000000).round()),
     hdr: CastHdr.values.where((h) => h.transfer == picture?['color_transfer']).firstOrNull,
+    format: format,
   );
 }
 
@@ -141,6 +189,7 @@ Future<String?> _probeCastMedia(
   String source,
   List<String> options, {
   required bool remote,
+  bool preview = false,
 }) async {
   final name = Platform.isWindows ? 'ffprobe.exe' : 'ffprobe';
   final bundled = File.fromUri(
@@ -154,11 +203,14 @@ Future<String?> _probeCastMedia(
         '-rw_timeout', '5000000',
         '-analyzeduration', '2000000',
         '-probesize', '2000000',
-        '-protocol_whitelist', remote ? 'http,https,tcp,tls,crypto' : 'file',
+        if (preview) ...castPreviewInputOptions else ...[
+          '-protocol_whitelist', remote ? 'http,https,tcp,tls,crypto' : 'file',
+        ],
         ...options,
         '-of', 'json',
         '-i', source,
       ],
+      environment: preview ? castPreviewEnvironment : null,
     );
     final output = process.stdout.transform(utf8.decoder).join();
     unawaited(process.stderr.drain<void>());
@@ -180,6 +232,7 @@ CastVideoFormat? parseCastVideoFormat(String json) {
   final data = jsonDecode(json);
   if (data is! Map || data['streams'] is! List) return null;
   final video = (data['streams'] as List).whereType<Map>().where((stream) {
+    if (stream['codec_type'] != null && stream['codec_type'] != 'video') return false;
     final disposition = stream['disposition'];
     return disposition is! Map || disposition['attached_pic'] != 1;
   }).firstOrNull;

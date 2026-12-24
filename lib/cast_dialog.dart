@@ -328,9 +328,12 @@ class _CastRemotePageState extends State<CastRemotePage> {
   bool get _controlsBusy =>
       _pendingAction != null || _stopping ||
       widget.session.switching || !widget.session.active;
+  bool get _previewInterrupted =>
+      widget.session.isDownloadPreview && widget.session.previewInterrupted;
   bool get _playing =>
-      !widget.session.reachedEnd && _transport == 'PLAYING';
-  bool get _canTogglePlayback => !_controlsBusy && _transport != 'TRANSITIONING';
+      !_previewInterrupted && !widget.session.reachedEnd && _transport == 'PLAYING';
+  bool get _canTogglePlayback =>
+      !_controlsBusy && (_previewInterrupted || _transport != 'TRANSITIONING');
   bool get _canStep => !_controlsBusy &&
       ((_duration?.inMilliseconds ?? 0) > 0 || widget.session.canSetPlaybackSpeed);
 
@@ -466,9 +469,14 @@ class _CastRemotePageState extends State<CastRemotePage> {
           _missedPositions++;
         }
         _duration = info?.duration ?? _duration;
-        _position = session.reachedEnd
-            ? _duration ?? info?.position ?? _position
-            : info?.position ?? _position;
+        if (_previewInterrupted) {
+          // A renderer can reset its clock to zero when the preview stalls.
+          _position = session.cachedSourcePosition ?? _position;
+        } else {
+          _position = session.reachedEnd
+              ? _duration ?? info?.position ?? _position
+              : info?.position ?? _position;
+        }
         _televisionPosition = info?.televisionPosition;
         _televisionDuration = info?.televisionDuration;
         _estimatedPosition = info?.estimated ?? _estimatedPosition;
@@ -605,6 +613,7 @@ class _CastRemotePageState extends State<CastRemotePage> {
   }
 
   Future<void> _togglePlayback() {
+    if (_previewInterrupted) return _retryPreview();
     final playing = !_playing;
     return _run(() async {
       if (playing) {
@@ -618,13 +627,32 @@ class _CastRemotePageState extends State<CastRemotePage> {
     }, status: playing ? '正在继续播放…' : '正在暂停…');
   }
 
+  Future<void> _retryPreview() {
+    _keyboardFocus.requestFocus();
+    final source = widget.session.cachedSourcePosition ?? _position;
+    return _seek(source.inMilliseconds.toDouble());
+  }
+
+  Future<void> _changeStream(
+    Future<void> Function() action, {
+    required String status,
+    required String error,
+  }) {
+    final preview = widget.session.isDownloadPreview;
+    return _run(
+      action,
+      status: preview ? '$status · 等待下载数据…' : '$status…',
+      error: preview ? '$error，请检查下载进度后重试' : '$error，请重试',
+    );
+  }
+
   Future<void> _seek(double milliseconds) {
     final limit = _duration?.inMilliseconds;
     var target = milliseconds.round();
     if (target < 0) target = 0;
     if (limit != null && limit > 0 && target > limit) target = limit;
     final position = Duration(milliseconds: target);
-    return _run(() async {
+    return _changeStream(() async {
       Duration? actual;
       try {
         actual = await widget.session.seek(position);
@@ -640,8 +668,8 @@ class _CastRemotePageState extends State<CastRemotePage> {
         }
       }
     },
-      status: '正在跳转到 ${_clock(position)}…',
-      error: '无法调整投屏进度，请重试',
+      status: '正在跳转到 ${_clock(position)}',
+      error: '无法调整投屏进度',
     );
   }
 
@@ -849,10 +877,10 @@ class _CastRemotePageState extends State<CastRemotePage> {
           title: (speed) => speed.label,
           busy: busy,
           width: 122,
-          onSelected: (speed) => _run(
+          onSelected: (speed) => _changeStream(
             () => session.setPlaybackSpeed(speed),
-            status: '正在切换到 ${speed.label}…',
-            error: '无法调整投屏倍速，请重试',
+            status: '正在切换到 ${speed.label}',
+            error: '无法调整投屏倍速',
           ),
         ),
         _remoteMenu<CastTranscodeResolution>(
@@ -868,10 +896,10 @@ class _CastRemotePageState extends State<CastRemotePage> {
           },
           busy: busy,
           width: 212,
-          onSelected: (resolution) => _run(
+          onSelected: (resolution) => _changeStream(
             () => session.setTranscodeResolution(resolution),
-            status: '正在应用转码分辨率…',
-            error: '无法切换转码分辨率，请重试',
+            status: '正在应用转码分辨率',
+            error: '无法切换转码分辨率',
           ),
         ),
         if (session.sourceHdr != null)
@@ -883,10 +911,10 @@ class _CastRemotePageState extends State<CastRemotePage> {
             choices: CastHdrMode.values,
             title: (mode) => mode.label,
             busy: busy,
-            onSelected: (mode) => _run(
+            onSelected: (mode) => _changeStream(
               () => session.setHdrMode(mode),
-              status: '正在切换 HDR 模式…',
-              error: '无法切换 HDR 模式，请重试',
+              status: '正在切换 HDR 模式',
+              error: '无法切换 HDR 模式',
             ),
           ),
       ],
@@ -906,7 +934,10 @@ class _CastRemotePageState extends State<CastRemotePage> {
               spacing: 8,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                Text('暂时无法读取视频参数', style: style),
+                Text(
+                  session.isDownloadPreview ? '预览参数暂不可用，请稍后重试' : '暂时无法读取视频参数',
+                  style: style,
+                ),
                 TextButton.icon(
                   onPressed: session.active && !session.switching
                       ? () => setState(session.retryVideoFormat)
@@ -1017,7 +1048,7 @@ class _CastRemotePageState extends State<CastRemotePage> {
     );
   }
 
-  String _statusText(CastSession session) {
+  String _statusText(CastSession session, String? previewStatus) {
     if (_stopping) return '正在停止投屏…';
     if (!session.active) return '投屏已结束';
     if (_pendingAction case final status?) return status;
@@ -1025,13 +1056,15 @@ class _CastRemotePageState extends State<CastRemotePage> {
     if (session.restoringSettings) return '已连接 · 正在恢复倍速和音量…';
     if (session.switching) return '正在更新投屏…';
     if (_retryingStatus) return '正在重新查询电视状态…';
+    if (previewStatus != null) return previewStatus;
     if (widget.diagnostics?.call().reconnecting == true) return '电视暂未响应，正在重连…';
     if (_missedPolls >= 2) return '电视暂未响应';
     if (_missedPolls == 1) return '电视未响应，正在重试…';
     if (session.reachedEnd) return '播放已结束';
+    final mode = session.isDownloadPreview ? '边下边看' : '正在投屏';
     return switch (_transport) {
-      'PLAYING' => '正在投屏 · 播放中',
-      'PAUSED_PLAYBACK' => '正在投屏 · 已暂停',
+      'PLAYING' => '$mode · 播放中',
+      'PAUSED_PLAYBACK' => '$mode · 已暂停',
       'TRANSITIONING' => '正在缓冲…',
       'STOPPED' => '电视已停止播放',
       'NO_MEDIA_PRESENT' => '电视尚未加载视频',
@@ -1040,7 +1073,13 @@ class _CastRemotePageState extends State<CastRemotePage> {
   }
 
   Widget _operationFeedback(CastSession session, ThemeData theme) {
-    final warning = session.restoreWarning;
+    final interrupted = _previewInterrupted;
+    final previewStatus = interrupted
+        ? '边下边看 · 预览已中断'
+        : session.isDownloadPreview && session.previewBuffering
+        ? '边下边看 · 等待下载数据…'
+        : null;
+    final warning = interrupted ? null : session.restoreWarning;
     final error = session.active && !_stopping
         ? _error ?? session.playlistError ?? warning
         : null;
@@ -1051,7 +1090,9 @@ class _CastRemotePageState extends State<CastRemotePage> {
         !session.reachedEnd &&
         (_transport == 'PLAYING' || _transport == 'PAUSED_PLAYBACK');
     String? message = error;
-    if (showStatus && message == null) {
+    // A stalled download can stop the TV's position reports. Querying the
+    // renderer again won't restart the preview stream.
+    if (showStatus && message == null && previewStatus == null) {
       if (_missedPolls >= 2) {
         message = '请检查电视与电脑是否连接到同一局域网';
       } else if (missingPosition) {
@@ -1061,7 +1102,10 @@ class _CastRemotePageState extends State<CastRemotePage> {
     final icon = switch (_transport) {
       _ when !session.active => Icons.cast,
       _ when message != null => Icons.warning_amber_rounded,
-      _ when !showStatus || _missedPolls > 0 => Icons.sync,
+      _ when !showStatus => Icons.sync,
+      _ when interrupted => Icons.cloud_off_outlined,
+      _ when previewStatus != null => Icons.downloading_rounded,
+      _ when _missedPolls > 0 => Icons.sync,
       'PLAYING' || 'PAUSED_PLAYBACK' => Icons.check_circle_outline,
       'STOPPED' || 'NO_MEDIA_PRESENT' => Icons.stop_circle_outlined,
       _ => Icons.sync,
@@ -1091,7 +1135,7 @@ class _CastRemotePageState extends State<CastRemotePage> {
               const SizedBox(width: 5),
               Flexible(
                 child: Text(
-                  _statusText(session),
+                  _statusText(session, previewStatus),
                   textAlign: TextAlign.center,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
@@ -1117,7 +1161,14 @@ class _CastRemotePageState extends State<CastRemotePage> {
             TextButton(onPressed: retry, child: const Text('重试')),
           if (!_controlsBusy && _error == null && session.playlistError != null)
             TextButton(onPressed: _showPlaylist, child: const Text('打开播放列表'))
-          else if (!_controlsBusy && error == null && (_missedPolls >= 2 || missingPosition))
+          else if (showStatus && error == null && interrupted)
+            TextButton.icon(
+              onPressed: _retryPreview,
+              icon: const Icon(Icons.refresh, size: 16),
+              label: const Text('从当前进度重试'),
+            )
+          else if (!_controlsBusy && error == null && previewStatus == null &&
+              (_missedPolls >= 2 || missingPosition))
             TextButton(
               onPressed: _retryingStatus ? null : _retryStatus,
               child: const Text('重试状态'),

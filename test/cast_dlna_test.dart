@@ -7,11 +7,15 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:clear_download/cast_preparation.dart';
 import 'package:clear_download/cast_server.dart' show CastTranscodeResolution;
+import 'package:clear_download/cast_video_format.dart' show CastHdr;
 import 'package:clear_download/dlna_cast.dart';
 import 'package:clear_download/video_playback_records.dart';
 import 'package:clear_download/video_playlist.dart';
 
 void main() {
+  String previewUrl(HttpServer server) =>
+      'http://127.0.0.1:${server.port}/preview/http-abc-123/${'abcdef01' * 8}';
+
   const description = '''
 <?xml version="1.0" encoding="utf-8"?>
 <root xmlns="urn:schemas-upnp-org:device-1-0">
@@ -85,6 +89,9 @@ void main() {
           if (action == 'SetAVTransportURI') {
             address = RegExp(r'<CurrentURI>([^<]+)').firstMatch(body)![1]!.replaceAll('&amp;', '&');
           }
+          if (action == 'Seek') {
+            elapsed = RegExp(r'<Target>([^<]+)').firstMatch(body)![1]!;
+          }
           if (action == 'Play') {
             if (rejectPlay) {
               request.response.statusCode = HttpStatus.internalServerError;
@@ -118,13 +125,49 @@ void main() {
       await session.checkRenderer();
     }
 
-    test('MKV download previews read sequentially and recover without recasting', () async {
+    test('only trusted download previews enable local video controls', () async {
+      final preview = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => preview.close(force: true));
+      var requests = 0;
+      preview.listen((request) async {
+        requests++;
+        request.response.statusCode = HttpStatus.notFound;
+        await request.response.close();
+      });
+      final url = previewUrl(preview);
+      for (final (media, page, webVideo) in [
+        ('http://127.0.0.1:${preview.port}/video.mkv', '', false),
+        ('http://127.0.0.1:${preview.port}/preview/http-test/fixture', '', false),
+        (url, '', true),
+        (url, 'https://video.example.test/', false),
+      ]) {
+        final session = await manager.start(
+          device: device, media: media, page: page, title: 'movie.mkv', webVideo: webVideo,
+        );
+        expect(session.isDownloadPreview, isFalse);
+        expect(session.canSetPlaybackSpeed, isFalse);
+        expect(session.sourceHdr, isNull);
+        commands.clear();
+        await session.setPlaybackSpeed(CastPlaybackSpeed.fast);
+        expect(session.playbackSpeed, CastPlaybackSpeed.normal);
+        expect(session.streamTranscode, isNull);
+        expect(commands, isNot(contains('Play')));
+        await manager.stop();
+      }
+      expect(requests, 0);
+    });
+
+    Future<void> recoverMkvPreview({required bool background}) async {
       final folder = await Directory.systemTemp.createTemp('cast-preview-');
       addTearDown(() => folder.delete(recursive: true));
+      manager.hdrPreferencesForTest = File.fromUri(folder.uri.resolve('hdr.json'));
+      addTearDown(() => manager.hdrPreferencesForTest = null);
       final file = File.fromUri(folder.uri.resolve('sample.mkv'));
       final sample = await Process.run('ffmpeg', [
         '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25',
-        '-t', '2', '-c:v', 'libx264', '-preset', 'ultrafast', file.path,
+        '-t', '2', '-c:v', 'libx264', '-preset', 'ultrafast',
+        '-color_trc', 'smpte2084', '-color_primaries', 'bt2020',
+        '-colorspace', 'bt2020nc', file.path,
       ]);
       expect(sample.exitCode, 0, reason: '${sample.stderr}');
       final bytes = await file.readAsBytes();
@@ -145,26 +188,46 @@ void main() {
       });
       final session = await manager.start(
         device: device,
-        media: 'http://127.0.0.1:${preview.port}/preview/http-test/fixture',
+        media: previewUrl(preview),
         page: '',
         title: '第1期 上.MKV',
       );
+      expect(session.isDownloadPreview, isTrue);
+      expect(session.canSetPlaybackSpeed, isTrue);
+      expect(session.sourceHdr, isNull);
       final playing = session.mediaUrl;
       commands.clear();
       var now = DateTime(2026);
       await withClock(Clock(() => now), () async {
-        final first = session.videoFormat;
-        expect(session.videoFormat, same(first));
-        expect(await first, isNull);
-        now = now.add(const Duration(seconds: 9));
-        expect(session.videoFormat, same(first));
+        if (background) {
+          await read(session);
+          now = now.add(const Duration(seconds: 9));
+          await read(session);
+          expect(session.sourceHdr, isNull);
+        } else {
+          final first = session.videoFormat;
+          expect(session.videoFormat, same(first));
+          expect(await first, isNull);
+          now = now.add(const Duration(seconds: 9));
+          expect(session.videoFormat, same(first));
+        }
         expect(ranges, [null]);
         ready = true;
         now = now.add(const Duration(seconds: 1));
+        if (background) {
+          // A collapsed details panel never requests videoFormat.
+          final detected = Completer<void>();
+          session.addListener(() {
+            if (!detected.isCompleted && session.sourceHdr != null) detected.complete();
+          });
+          await read(session);
+          await detected.future.timeout(const Duration(seconds: 5));
+        }
         final retry = session.videoFormat;
         expect(session.videoFormat, same(retry));
         final info = await retry;
         expect((info?.width, info?.height, info?.fps), (320, 180, 25.0));
+        expect(session.sourceHdr, CastHdr.pq);
         expect(info?.bitrate, greaterThan(0));
         expect(info?.totalBitrate, isTrue);
         now = now.add(const Duration(hours: 1));
@@ -174,7 +237,14 @@ void main() {
       });
       expect(session.mediaUrl, playing);
       expect(commands, everyElement(startsWith('Get')));
-    }, skip: Platform.environment['LIGHTLY_TEST_TRANSCODE'] != '1');
+    }
+
+    test('MKV download previews read sequentially and recover without recasting',
+        () => recoverMkvPreview(background: false),
+        skip: Platform.environment['LIGHTLY_TEST_TRANSCODE'] != '1');
+    test('background renderer polling detects HDR without opening download preview details',
+        () => recoverMkvPreview(background: true),
+        skip: Platform.environment['LIGHTLY_TEST_TRANSCODE'] != '1');
 
     test('download preview has a retry limit and permits a manual retry', () async {
       final preview = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -187,7 +257,7 @@ void main() {
       });
       final session = await manager.start(
         device: device,
-        media: 'http://127.0.0.1:${preview.port}/preview/http-test/fixture',
+        media: previewUrl(preview),
         page: '',
         title: 'movie.mp4',
       );
@@ -206,6 +276,88 @@ void main() {
         expect(ranges, hasLength(5));
       });
     }, skip: Platform.environment['LIGHTLY_TEST_TRANSCODE'] != '1');
+
+    test('interrupted download preview retries once at the last good position', () async {
+      final preview = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => preview.close(force: true));
+      final client = HttpClient()..findProxy = (_) => 'DIRECT';
+      addTearDown(() => client.close(force: true));
+      final media = 'http://127.0.0.1:${preview.port}/preview/'
+          'http-r-${'0123ABcd' * 4}/${'abcdef01' * 8}';
+      var paused = false;
+      preview.listen((request) async {
+        expect(request.uri.path, Uri.parse(media).path);
+        final response = request.response;
+        if (paused) {
+          response.statusCode = HttpStatus.conflict;
+        } else if (request.headers.value(HttpHeaders.rangeHeader) == 'bytes=4096-4099') {
+          response.statusCode = HttpStatus.partialContent;
+          response.headers.set(HttpHeaders.contentRangeHeader, 'bytes 4096-4099/8192');
+          response.add([1, 2, 3, 4]);
+        } else {
+          // The metadata probe may run before the first segment is available.
+          response.statusCode = HttpStatus.serviceUnavailable;
+        }
+        await response.close();
+      });
+      Future<int> readChunk() async {
+        final request = await client.getUrl(Uri.parse(address));
+        request.headers.set(HttpHeaders.rangeHeader, 'bytes=4096-4099');
+        final response = await request.close();
+        await response.drain<void>();
+        return response.statusCode;
+      }
+
+      final session = await manager.start(
+        device: device, media: media, page: '', title: '${'Long.Title.' * 10}HDR.MKV',
+      );
+      final endings = <CastEndReason>[];
+      session.onEnded = endings.add;
+      final firstUrl = address;
+      expect(Uri.parse(address).pathSegments.last, endsWith('.mkv'));
+      expect(session.isDownloadPreview, isTrue);
+      expect(session.streamTranscode, isNull);
+      expect(await readChunk(), HttpStatus.partialContent);
+      await read(session);
+      const position = Duration(seconds: 23);
+      expect(session.cachedSourcePosition, position);
+      commands.clear();
+
+      paused = true;
+      expect(await readChunk(), HttpStatus.conflict);
+      state = 'STOPPED';
+      elapsed = '00:00:00';
+      for (var i = 0; i < 6; i++) {
+        await read(session);
+      }
+      expect(session.previewInterrupted, isTrue);
+      expect(session.reachedEnd, isFalse);
+      expect(endings, isEmpty);
+      expect(manager.session, same(session));
+      expect(session.cachedSourcePosition, position);
+      final info = await session.positionInfo();
+      expect(info.position, position);
+      expect(info.televisionPosition, isNull);
+      expect(commands, everyElement(startsWith('Get')));
+
+      paused = false;
+      final retry = session.seek(session.cachedSourcePosition!);
+      expect(await session.seek(Duration.zero), isNull);
+      expect(await retry, position);
+      expect(address, isNot(firstUrl));
+      expect(session.media, media);
+      expect(session.previewInterrupted, isFalse);
+      expect(session.streamTranscode, isNull);
+      expect(await readChunk(), HttpStatus.partialContent);
+      await read(session);
+      expect(session.cachedSourcePosition, position);
+      expect(elapsed, '00:00:23');
+      expect(state, 'PLAYING');
+      expect(commands.where((command) => !command.startsWith('Get')), [
+        'SetAVTransportURI', 'Play', 'Seek',
+      ]);
+      expect(endings, isEmpty);
+    });
 
     test('reattaches read-only to a paused direct stream and verifies each command', () async {
       expect(fingerprint, isNot(contains(source)));
@@ -1696,6 +1848,46 @@ void main() {
     expect(resumed.hdrMode, CastHdrMode.sdr);
     expect(resumed.streamTranscode?.toneMaps, isTrue);
     await manager.stop();
+
+    // The renderer's SDR preference also applies to an in-progress download.
+    // The remote must describe the original PQ track, not the 30 fps TS output.
+    final preview = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => preview.close(force: true));
+    final bytes = await media.readAsBytes();
+    var reads = 0;
+    preview.listen((request) async {
+      reads++;
+      final range = request.headers.value(HttpHeaders.rangeHeader);
+      final offset = range == null ? 0 : int.parse(RegExp(r'^bytes=(\d+)-').firstMatch(range)![1]!);
+      final response = request.response;
+      response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+      if (range != null) {
+        response.statusCode = HttpStatus.partialContent;
+        response.headers.set(
+          HttpHeaders.contentRangeHeader, 'bytes $offset-${bytes.length - 1}/${bytes.length}',
+        );
+      }
+      response.contentLength = bytes.length - offset;
+      response.add(bytes.sublist(offset));
+      await response.close();
+    });
+    final download = await manager.start(
+      device: resumed.device, media: previewUrl(preview), title: 'hdr.mp4', page: '',
+      initialResolution: CastTranscodeResolution.compatible,
+    );
+    expect(download.isDownloadPreview, isTrue);
+    expect(download.canSetPlaybackSpeed, isTrue);
+    expect(download.hdrMode, CastHdrMode.sdr);
+    expect(download.sourceHdr, CastHdr.pq);
+    expect(download.streamTranscode?.toneMaps, isTrue);
+    expect(download.streamTranscode?.videoFrameRate, 30.0);
+    final readsBeforeDetails = reads;
+    final info = await download.videoFormat;
+    expect((info?.width, info?.height, info?.fps), (320, 180, 24.0));
+    expect(info?.duration, const Duration(seconds: 12));
+    expect(reads, readsBeforeDetails);
+    await manager.stop();
+
     expect((await start('second')).transcodesVideo, isFalse);
     await manager.stop();
     sink = 'http-get:*:video/mp4:HDR=0';

@@ -93,21 +93,44 @@ class _CastEncoder {
   _CastEncoder(this._process) : _chunks = StreamIterator(_process.stdout) {
     // stdout is the MPEG-TS stream. Read only FFmpeg's machine-readable
     // speed field on stderr and keep draining the pipe if logging changes.
-    _process.stderr
+    _progressDone = _process.stderr
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
-        .listen(_onProgress, onError: (Object _) => _speed = null);
+        .forEach(_onProgress)
+        .catchError((Object _) { _speed = null; });
   }
 
   final Process _process;
   final StreamIterator<List<int>> _chunks;
   final _sampleAge = Stopwatch();
+  final _waiting = Stopwatch();
+  late final Future<void> _progressDone;
+  Duration? _outputTime;
   double? _speed;
+
+  // Only count time spent waiting for FFmpeg, not time spent waiting for a
+  // paused TV or a full socket to accept more bytes.
+  bool get waitingForOutput => _waiting.isRunning &&
+      _waiting.elapsed >= const Duration(seconds: 3);
+
+  Future<bool> completedPreview(Duration? expected) async {
+    final code = await exitCode;
+    await _progressDone;
+    final output = _outputTime;
+    // A truncated HTTP response can look like a successful EOF to FFmpeg.
+    return code == 0 && (expected == null || output == null ||
+        output + const Duration(seconds: 1) >= expected);
+  }
 
   double? get speed =>
       _sampleAge.elapsed < const Duration(seconds: 3) ? _speed : null;
 
   void _onProgress(String line) {
+    if (line.startsWith('out_time_us=')) {
+      final time = int.tryParse(line.substring('out_time_us='.length));
+      if (time != null) _outputTime = Duration(microseconds: time);
+      return;
+    }
     if (!line.startsWith('speed=')) return;
     final value = line.substring('speed='.length).trim();
     final speed = value.endsWith('x')
@@ -123,6 +146,7 @@ class _CastEncoder {
     String media,
     CastTranscode settings, {
     required int? audioStream,
+    required bool preview,
     Duration? start,
     Duration? outputOffset,
     Duration? outputDuration,
@@ -130,6 +154,7 @@ class _CastEncoder {
     media,
     settings,
     audioStream: audioStream,
+    preview: preview,
     start: start,
     outputOffset: outputOffset,
     outputDuration: outputDuration,
@@ -139,12 +164,14 @@ class _CastEncoder {
     String media,
     CastTranscode settings, {
     required int? audioStream,
+    bool preview = false,
     Duration? start,
     Duration? outputOffset,
     Duration? outputDuration,
     File? outputFile,
   }) async {
-    if (!File(media).isAbsolute || !await File(media).exists()) {
+    if (preview ? !isCastDownloadPreviewUrl(media) || outputFile != null
+        : !File(media).isAbsolute || !await File(media).exists()) {
       throw const FileSystemException('找不到本地投屏视频');
     }
     final rate = settings.rate;
@@ -164,11 +191,17 @@ class _CastEncoder {
           'sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL';
     }
     final maxWidth = settings.maxVideoWidth;
+    final offset = start ?? settings.start;
     return Process.start(ffmpegExecutable, [
       '-hide_banner', '-loglevel', 'error', '-nostdin',
-      '-ss', _seconds(start ?? settings.start),
+      if (!preview || offset > Duration.zero) ...['-ss', _seconds(offset)],
       if (settings.copyVideo) '-noaccurate_seek',
-      '-protocol_whitelist', 'file', '-i', media,
+      if (preview) ...[
+        ...castPreviewInputOptions,
+        // The download engine can wait up to 45 s to fill a requested gap.
+        '-rw_timeout', '50000000', '-reconnect', '1', '-reconnect_delay_max', '2',
+      ] else ...['-protocol_whitelist', 'file'],
+      '-i', media,
       '-map', '0:V:0', '-map', audioStream == null ? '0:a:0?' : '0:$audioStream',
       if (fps == null) ...['-c:v', 'copy'] else ...[
         '-vf',
@@ -210,16 +243,16 @@ class _CastEncoder {
         '-progress', 'pipe:1', '-nostats',
         '-movflags', '+faststart', '-f', 'mp4', outputFile.path,
       ] else ...[
-        if (!settings.copyVideo) ...[
+        if (!settings.copyVideo || preview) ...[
           '-stats_period', '0.25', '-progress', 'pipe:2', '-nostats',
         ],
         '-muxdelay', '0.35', '-pcr_period', '20', '-f', 'mpegts', 'pipe:1',
       ],
-    ]);
+    ], environment: preview ? castPreviewEnvironment : null);
   }
 
-  Future<void> prepare() async {
-    if (!await _chunks.moveNext().timeout(const Duration(seconds: 12))) {
+  Future<void> prepare({required bool preview}) async {
+    if (!await _chunks.moveNext().timeout(Duration(seconds: preview ? 45 : 12))) {
       throw StateError('无法生成投屏倍速视频');
     }
   }
@@ -228,7 +261,10 @@ class _CastEncoder {
   Future<int> get exitCode => _process.exitCode;
 
   Stream<List<int>> remainingOutput() async* {
-    while (await _chunks.moveNext()) {
+    while (true) {
+      _waiting..reset()..start();
+      if (!await _chunks.moveNext()) break;
+      _waiting.stop();
       yield _chunks.current;
     }
   }
@@ -258,8 +294,11 @@ class CastServer {
     this._upstreamProxy,
     this.transcode,
     this._localTracks,
+    this.isDownloadPreview,
   ) {
-    if (_upstreamProxy case final proxy?) {
+    if (isDownloadPreview) {
+      _client.findProxy = (_) => 'DIRECT';
+    } else if (_upstreamProxy case final proxy?) {
       final origin = Uri.parse(_media).origin;
       _client.findProxy = (url) => url.origin == origin
           ? proxy
@@ -277,7 +316,16 @@ class CastServer {
   final Map<String, String> _upstreamHeaders;
   final String? _upstreamProxy;
   final CastTranscode? transcode;
-  final CastLocalTracks? _localTracks;
+  CastLocalTracks? _localTracks;
+  final bool isDownloadPreview;
+  bool _previewInterrupted = false;
+  final _previewWait = Stopwatch();
+  int _previewReads = 0;
+
+  bool get previewInterrupted => _previewInterrupted;
+  bool get previewBuffering => isDownloadPreview && !_previewInterrupted &&
+      (_streamingEncoder?.waitingForOutput == true ||
+          (_previewWait.isRunning && _previewWait.elapsed >= const Duration(seconds: 3)));
   final _encoders = <_CastEncoder>{};
   final _indexedReads = <Future<void>>{};
   late final _transcodeStarted = Completer<void>();
@@ -307,12 +355,21 @@ class CastServer {
     Duration? position,
     double hdrRate = 1,
     bool indexCopy = false,
+    bool allowDownloadPreview = true,
     CastPreparation? preparation,
   }) async {
-    final tracks = page.isEmpty && File(media).isAbsolute &&
-        (hdrPolicy != null || media.toLowerCase().endsWith('.mkv') || transcode != null)
-        ? await probeCastLocalTracks(media)
-        : null;
+    final name = _mediaName(title, media);
+    final preview = allowDownloadPreview && page.isEmpty && upstreamHeaders.isEmpty &&
+        upstreamProxy == null && isCastDownloadPreviewUrl(media);
+    CastLocalTracks? tracks;
+    if (preview) {
+      preparation?.report('正在读取边下边看视频信息…');
+      tracks = await probeCastPreview(media, sequential: _sequentialPreview(name));
+      preparation?.check();
+    } else if (page.isEmpty && File(media).isAbsolute &&
+        (hdrPolicy != null || media.toLowerCase().endsWith('.mkv') || transcode != null)) {
+      tracks = await probeCastLocalTracks(media);
+    }
     final settings = transcode ??
         await _hdrStream(tracks, hdrPolicy, position, hdrResolution, rate: hdrRate) ??
         await _normalStream(media, media.toLowerCase().endsWith('.mkv') ? tracks : null,
@@ -320,7 +377,8 @@ class CastServer {
     return _start(
       media: media,
       page: page,
-      name: _mediaName(title, media),
+      name: name,
+      preview: preview,
       host: host,
       mime: mime,
       upstreamHeaders: Map.unmodifiable(upstreamHeaders),
@@ -333,6 +391,18 @@ class CastServer {
   }
 
   CastHdr? get hdr => _localTracks?.hdr;
+
+  static bool _sequentialPreview(String name) =>
+      const {'video/x-matroska', 'video/webm'}.contains(contentTypeFor(name));
+
+  Future<CastVideoFormat?> previewFormat({bool retry = false}) async {
+    if (!isDownloadPreview || _closed) return null;
+    if (retry && !hasCastVideoDetails(_localTracks?.format)) {
+      final tracks = await probeCastPreview(_media, sequential: _sequentialPreview(_name));
+      if (!_closed && tracks != null) _localTracks = tracks;
+    }
+    return _localTracks?.format;
+  }
 
   static Future<CastTranscode?> _hdrStream(
     CastLocalTracks? tracks,
@@ -363,11 +433,12 @@ class CastServer {
       if (remux) throw StateError('当前视频无法在原画模式下重新定位');
       return null;
     }
-    final start = await probeCastKeyframe(
-      media,
-      position ?? Duration.zero,
-      tracks,
-    );
+    final requested = position ?? Duration.zero;
+    // FFmpeg seeks the engine's range stream directly. A separate keyframe
+    // scan here would compete with the same download for a missing range.
+    final start = isCastDownloadPreviewUrl(media)
+        ? requested
+        : await probeCastKeyframe(media, requested, tracks);
     if (start == null) throw StateError('找不到可继续播放的关键帧');
     return CastTranscode(
       start: start,
@@ -386,16 +457,22 @@ class CastServer {
     required String? mime,
     required Map<String, String> upstreamHeaders,
     required String? upstreamProxy,
+    required bool preview,
     CastTranscode? transcode,
     CastLocalTracks? localTracks,
     bool indexCopy = false,
     CastPreparation? preparation,
   }) async {
     preparation?.check();
+    if (transcode != null && !preview && !File(media).isAbsolute) {
+      throw const FileSystemException('仅支持本地视频或下载预览转码');
+    }
     if (transcode != null && !transcode.copyVideo &&
         transcode.resolution == CastTranscodeResolution.source &&
         transcode.sourceFrameRate == null) {
-      transcode = transcode.withSourceFormat(await probeCastVideo(media, remote: false));
+      transcode = transcode.withSourceFormat(
+        preview ? localTracks?.format : await probeCastVideo(media, remote: false),
+      );
       preparation?.check();
     }
     final localAddress = await _resolveLocalAddress(host);
@@ -413,15 +490,16 @@ class CastServer {
       upstreamProxy,
       transcode,
       localTracks,
+      preview,
     );
     server.listen(instance._handle, onError: (Object _) {});
     if (transcode != null) {
       try {
         final codec = localTracks?.videoCodec;
-        if (indexCopy && transcode.copyVideo && (codec == 'h264' || codec == 'hevc')) {
+        if (!preview && indexCopy && transcode.copyVideo && (codec == 'h264' || codec == 'hevc')) {
           instance._indexedFile = await instance._writeIndexedFile(transcode, preparation);
         } else {
-          instance._preparedEncoder = await instance._startEncoder(transcode);
+          instance._preparedEncoder = await instance._startEncoder(transcode, preparation: preparation);
         }
       } catch (_) {
         await instance.close();
@@ -456,7 +534,7 @@ class CastServer {
 
   bool get isIndexed => _indexedFile != null;
   bool get canSeekBytes =>
-      isIndexed || (transcode == null && File(_media).isAbsolute);
+      isIndexed || (transcode == null && (isDownloadPreview || File(_media).isAbsolute));
   bool get copiesVideo => transcode?.copyVideo == true;
   bool get copiesAudio => transcode?.copyAudio == true;
 
@@ -478,12 +556,12 @@ class CastServer {
       final operation = _canTimeSeek ? '10' : '00';
       return 'DLNA.ORG_OP=$operation;DLNA.ORG_CI=1;$_dlnaFlags';
     }
-    return File(_media).isAbsolute
+    return canSeekBytes
         ? 'DLNA.ORG_OP=01;DLNA.ORG_CI=0;$_dlnaFlags'
         : '*';
   }
 
-  bool get _canTimeSeek => copiesVideo && resourceDuration != null;
+  bool get _canTimeSeek => !isDownloadPreview && copiesVideo && resourceDuration != null;
 
   Future<void> waitForTranscodeClient() =>
       _transcodeStarted.future.timeout(const Duration(seconds: 8));
@@ -497,8 +575,11 @@ class CastServer {
     bool indexCopy = false,
     CastPreparation? preparation,
   }) async {
+    if (isDownloadPreview && _localTracks == null && (remux || hdrPolicy != null)) {
+      await previewFormat(retry: true);
+    }
     final tracks = _localTracks ??
-        (remux ? await probeCastLocalTracks(_media) : null);
+        (remux && !isDownloadPreview ? await probeCastLocalTracks(_media) : null);
     final settings = await _hdrStream(tracks, hdrPolicy, position, hdrResolution) ??
         await _normalStream(_media, tracks, position, remux: remux);
     return _forMedia(host, settings, tracks, indexCopy: indexCopy, preparation: preparation);
@@ -515,6 +596,7 @@ class CastServer {
     CastPreparation? preparation,
   }) => _start(
     media: _media,
+    preview: isDownloadPreview,
     page: _page,
     name: _name,
     host: host,
@@ -654,10 +736,14 @@ class CastServer {
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
     if (name.isEmpty) name = 'video';
-    if (name.length > 96) name = name.substring(0, 96);
     final extension = name.contains('.')
         ? name.split('.').last.toLowerCase()
         : '';
+    if (name.length > 96) {
+      name = _videoExtensions.contains(extension)
+          ? '${name.substring(0, 95 - extension.length)}.$extension'
+          : name.substring(0, 96);
+    }
     if (_videoExtensions.contains(extension)) return name;
     if (_videoExtensions.contains(mediaExtension)) {
       return '$name.$mediaExtension';
@@ -784,6 +870,12 @@ class CastServer {
         await _serveTranscode(request, settings);
         return;
       }
+      if (isDownloadPreview) {
+        // Never interpret a preview as a playlist or allow a client to
+        // substitute a different upstream address.
+        await _proxy(request, Uri.parse(_media), contentType: originalContentType);
+        return;
+      }
       if (segments.length >= 3 && segments[2] == 'proxy') {
         final encoded = request.uri.queryParameters['u'];
         final target = encoded == null ? null : _decodeTarget(encoded);
@@ -813,13 +905,16 @@ class CastServer {
 
   Future<_CastEncoder> _startEncoder(
     CastTranscode settings, {
+    CastPreparation? preparation,
     Duration? start,
     Duration? outputOffset,
     Duration? outputDuration,
   }) async {
+    if (isDownloadPreview) preparation?.report('正在等待下载数据并准备转码…');
     final encoder = await _CastEncoder.start(
       _media,
       settings,
+      preview: isDownloadPreview,
       audioStream: _localTracks?.audioStream,
       start: start,
       outputOffset: outputOffset,
@@ -831,11 +926,19 @@ class CastServer {
     }
     _encoders.add(encoder);
     try {
-      await encoder.prepare();
+      preparation?.watch(encoder._process);
+      await encoder.prepare(preview: isDownloadPreview);
+      preparation?.check();
       return encoder;
     } catch (_) {
       _releaseEncoder(encoder);
+      preparation?.check();
+      if (isDownloadPreview) {
+        throw const CastPreparationException('暂时无法转码，请检查下载进度后重试');
+      }
       rethrow;
+    } finally {
+      preparation?.watch(null);
     }
   }
 
@@ -945,18 +1048,26 @@ class CastServer {
     final transcodeRequest = ++_transcodeRequests;
     _streamingEncoder = null;
     _transcodeReachedEnd = false;
+    _previewInterrupted = false;
     var encoder = _preparedEncoder;
     _preparedEncoder = null;
     if (encoder != null && (sourceStart != settings.start || limit != null)) {
       _releaseEncoder(encoder);
       encoder = null;
     }
-    encoder ??= await _startEncoder(
-      settings,
-      start: sourceStart,
-      outputOffset: offset,
-      outputDuration: limit,
-    );
+    try {
+      encoder ??= await _startEncoder(
+        settings,
+        start: sourceStart,
+        outputOffset: offset,
+        outputDuration: limit,
+      );
+    } catch (_) {
+      if (isDownloadPreview && !_closed && transcodeRequest == _transcodeRequests) {
+        _previewInterrupted = true;
+      }
+      rethrow;
+    }
     try {
       if (transcodeRequest == _transcodeRequests) _streamingEncoder = encoder;
       response.add(encoder.firstChunk);
@@ -967,11 +1078,14 @@ class CastServer {
       if (!_transcodeStarted.isCompleted) _transcodeStarted.complete();
       await response.addStream(encoder.remainingOutput());
       await response.close();
-      if (limit == null &&
-          await encoder.exitCode == 0 &&
-          !_closed &&
-          transcodeRequest == _transcodeRequests) {
-        _transcodeReachedEnd = true;
+      if (limit == null) {
+        final finished = isDownloadPreview
+            ? await encoder.completedPreview(resourceDuration)
+            : await encoder.exitCode == 0;
+        if (!_closed && transcodeRequest == _transcodeRequests) {
+          _transcodeReachedEnd = finished;
+          _previewInterrupted = isDownloadPreview && !finished;
+        }
       }
     } finally {
       _releaseEncoder(encoder);
@@ -1122,11 +1236,27 @@ class CastServer {
     Uri target, {
     String? contentType,
   }) async {
-    final upstream = await _client.openUrl(request.method, target);
-    _applyUpstreamHeaders(upstream);
-    final range = request.headers.value(HttpHeaders.rangeHeader);
-    if (range != null) upstream.headers.set(HttpHeaders.rangeHeader, range);
-    final response = await upstream.close();
+    final previewRead = isDownloadPreview && request.method == 'GET' ? ++_previewReads : null;
+    if (previewRead != null) _previewWait..reset()..start();
+    final HttpClientResponse response;
+    try {
+      final upstream = await _client.openUrl(request.method, target);
+      if (isDownloadPreview) upstream.followRedirects = false;
+      _applyUpstreamHeaders(upstream);
+      final range = request.headers.value(HttpHeaders.rangeHeader);
+      if (range != null) upstream.headers.set(HttpHeaders.rangeHeader, range);
+      response = await upstream.close();
+    } on IOException {
+      if (!_closed && previewRead == _previewReads) _previewInterrupted = true;
+      rethrow;
+    } finally {
+      if (previewRead == _previewReads) _previewWait.stop();
+    }
+    if (previewRead == _previewReads) {
+      _previewInterrupted = response.statusCode != HttpStatus.ok &&
+          response.statusCode != HttpStatus.partialContent &&
+          response.statusCode != HttpStatus.requestedRangeNotSatisfiable;
+    }
     final out = request.response;
     out.statusCode = response.statusCode;
     for (final name in const [
@@ -1154,8 +1284,24 @@ class CastServer {
       await out.close();
       return;
     }
-    await out.addStream(response);
+    await out.addStream(previewRead == null ? response : _previewBytes(response, previewRead));
     await out.close();
+  }
+
+  Stream<List<int>> _previewBytes(HttpClientResponse response, int id) async* {
+    try {
+      if (id == _previewReads) _previewWait..reset()..start();
+      await for (final chunk in response) {
+        if (id == _previewReads) _previewWait.stop();
+        yield chunk;
+        if (id == _previewReads) _previewWait..reset()..start();
+      }
+    } on IOException {
+      if (!_closed && id == _previewReads) _previewInterrupted = true;
+      rethrow;
+    } finally {
+      if (id == _previewReads) _previewWait.stop();
+    }
   }
 
   /// Returns an inclusive start and exclusive end, or null for `416`.

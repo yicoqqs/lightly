@@ -1133,10 +1133,13 @@ class CastSession extends ChangeNotifier {
   String? get playlistError => _playlistError;
   WebCastMode? get webMode => _webMode;
   bool get canDirectCast => _directUrl != null;
+  bool get isDownloadPreview => _webMode == null && _server.isDownloadPreview;
+  bool get previewInterrupted => isDownloadPreview && _server.previewInterrupted;
+  bool get previewBuffering => isDownloadPreview && !_pausedByApp &&
+      !previewInterrupted && (_server.previewBuffering || _lastTransport == 'TRANSITIONING');
   bool get canSetPlaybackSpeed =>
-      _webMode == null &&
-      File(_media).isAbsolute &&
-      isWindowsVideoFileName(_media);
+      isDownloadPreview ||
+      (_webMode == null && File(_media).isAbsolute && isWindowsVideoFileName(_media));
   CastPlaybackSpeed get playbackSpeed => _playbackSpeed;
   bool get usesSoftwareSpeed => _server.transcode != null;
   bool get transcodesAudioOnly => _server.copiesVideo && !_server.copiesAudio;
@@ -1152,8 +1155,8 @@ class CastSession extends ChangeNotifier {
     final uri = _webMediaUri(_media);
     final preview = _webMode == null && uri != null &&
         uri.host == '127.0.0.1' && uri.path.startsWith('/preview/');
-    // Only retry while the preview details are being read. A renderer poll
-    // or a rebuild must not start another process on every tick.
+    // The remote and the background renderer poll share the same probe.
+    // Limit retries while a newly started download is missing its header.
     if (cached != null && failedAt != null) {
       if (!preview || _formatRetries >= _previewRetrySeconds.length ||
           clock.now().difference(failedAt).inSeconds < _previewRetrySeconds[_formatRetries]) {
@@ -1164,13 +1167,23 @@ class CastSession extends ChangeNotifier {
     _formatFailedAt = null;
     final name = _title.toLowerCase();
     late final Future<CastVideoFormat?> probe;
-    probe = probeCastVideo(
-      uri != null ? _server.inspectionUrl : _media,
-      remote: uri != null,
-      sequential: preview && (name.endsWith('.mkv') || name.endsWith('.webm')),
-    ).then((format) {
+    final server = _server;
+    // A transcoding server exposes the output TS. Inspecting that URL would
+    // consume another encoder and report the output format as the source.
+    final read = isDownloadPreview
+        ? server.previewFormat(retry: failedAt != null)
+        : probeCastVideo(
+            uri != null ? server.inspectionUrl : _media,
+            remote: uri != null,
+            sequential: preview && (name.endsWith('.mkv') || name.endsWith('.webm')),
+          );
+    probe = read.then((format) {
       if (identical(_videoFormat, probe) && !hasCastVideoDetails(format)) {
         _formatFailedAt = clock.now();
+      }
+      if (active && identical(server, _server) && isDownloadPreview &&
+          failedAt != null && server.hdr != null) {
+        unawaited(_applyPreviewHdr(server));
       }
       return format;
     });
@@ -1180,7 +1193,19 @@ class CastSession extends ChangeNotifier {
   void retryVideoFormat() {
     if (!active || _formatFailedAt == null) return;
     _videoFormat = null;
-    _formatFailedAt = null;
+  }
+
+  Future<void> _applyPreviewHdr(CastServer server) async {
+    final convert = await _hdrPolicy.convert(server.hdr!);
+    if (!active || !identical(server, _server)) return;
+    notifyListeners();
+    if (switching || previewInterrupted || !convert || server.transcode?.toneMaps == true) return;
+    try {
+      await _changeLocalStream();
+    } catch (_) {
+      // Keep the original stream available if the newly downloaded tracks
+      // can be inspected but the requested position cannot yet be read.
+    }
   }
 
   Future<void> pause() async {
@@ -1195,7 +1220,7 @@ class CastSession extends ChangeNotifier {
     _lastTransportSample = sample ?? ++_pollSequence;
     _lastTransport = state;
     if (state == 'PLAYING') _pausedByApp = false;
-    _streamClock.setPlaying(state == 'PLAYING');
+    _streamClock.setPlaying(state == 'PLAYING' && !previewBuffering && !previewInterrupted);
   }
 
   void _setPlaybackSpeed(CastPlaybackSpeed speed) {
@@ -1431,14 +1456,16 @@ class CastSession extends ChangeNotifier {
     _positionRevision++;
     notifyListeners();
     try {
+      final retry = previewInterrupted;
       final (current, paused) = await (
-        _readPosition(),
-        _readPaused(_controller, _lastTransport == 'PAUSED_PLAYBACK'),
+        retry ? Future.value(cachedSourcePosition) : _readPosition(),
+        retry ? Future.value(_pausedByApp) :
+            _readPaused(_controller, _lastTransport == 'PAUSED_PLAYBACK'),
       ).wait;
       final previousPosition = current ?? _lastPosition ?? Duration.zero;
       if (!active) return null;
       await _checkControl();
-      final seekOriginal = _server.canSeekBytes;
+      final seekOriginal = !retry && _server.canSeekBytes;
       final settings = _server.transcode;
       if (seekOriginal &&
           position != null &&
@@ -1464,7 +1491,7 @@ class CastSession extends ChangeNotifier {
         paused,
         resolution: resolution,
         tryOriginal: preferOriginal || !transcodesVideo,
-        remuxAtPosition: position != null,
+        remuxAtPosition: position != null && !retry,
         restoreOnError: seekOriginal && position != null,
       );
       return active ? _lastPosition : null;
@@ -1639,11 +1666,11 @@ class CastSession extends ChangeNotifier {
       if (matches != null) _anotherTrack = !matches;
       if (matches == true) _foreignSample = null;
     }
-    if (matches == false || _anotherTrack) {
+    if (matches == false || _anotherTrack || server.previewInterrupted) {
       // The TV may still be reporting the previous URL just after switching.
       return (
-        position: _lastPosition ?? transcode?.start,
-        duration: _lastDuration,
+        position: server.previewInterrupted ? cachedSourcePosition : _lastPosition ?? transcode?.start,
+        duration: cachedSourceDuration,
         televisionPosition: null,
         televisionDuration: null,
         estimated: false,
@@ -1654,7 +1681,7 @@ class CastSession extends ChangeNotifier {
       final duration = reportedDuration != null &&
               reportedDuration > Duration.zero
           ? reportedDuration
-          : _lastDuration ??
+          : cachedSourceDuration ??
               (canSetPlaybackSpeed ? (await videoFormat)?.duration : null);
       return (
         position: info.position,
@@ -1664,7 +1691,7 @@ class CastSession extends ChangeNotifier {
         estimated: false,
       );
     }
-    final length = _lastDuration ?? (await videoFormat)?.duration ??
+    final length = cachedSourceDuration ?? (await videoFormat)?.duration ??
         (info.duration == null || info.duration == Duration.zero
             ? null
             : transcode.sourceTime(info.duration!));
@@ -1724,6 +1751,13 @@ class CastSession extends ChangeNotifier {
     CastTranscodeResolution resolution, {
     bool? preserveHdr,
   }) async {
+    if (isDownloadPreview && !hasCastVideoDetails(await videoFormat)) {
+      // Do not silently encode a still-unidentified HDR track as SDR.
+      retryVideoFormat();
+      if (!hasCastVideoDetails(await videoFormat)) {
+        throw CastTranscodeFailed('视频参数尚未下载，请稍后重试');
+      }
+    }
     final settings = CastTranscode(
       hdr: sourceHdr,
       preserveHdr: preserveHdr ?? _hdrPolicy.preserve(sourceHdr),
@@ -1751,7 +1785,7 @@ class CastSession extends ChangeNotifier {
     bool restoreOnError = false,
   }) async {
     if (!active) return;
-    _lastDuration ??= (await videoFormat)?.duration;
+    _lastDuration ??= _server.sourceDuration ?? (await videoFormat)?.duration;
     position = _encoderStart(position, _lastDuration);
     if (!active) return;
     final previous = _server;
@@ -1788,11 +1822,12 @@ class CastSession extends ChangeNotifier {
             } on _CastPositionNotConfirmed {
               await original.close().catchError((Object _) {});
               next = null;
+              if (remux) rethrow;
               remux = true;
             }
           }
         } catch (_) {
-          if (normal) throw CastTranscodeFailed('无法从当前进度恢复原画');
+          if (normal && !isDownloadPreview) throw CastTranscodeFailed('无法从当前进度恢复原画');
           await next?.close().catchError((Object _) {});
           next = null;
         }
@@ -1802,6 +1837,7 @@ class CastSession extends ChangeNotifier {
         try {
           next = await _startTranscodedStream(speed, position, nextResolution);
         } catch (_) {
+          if (isDownloadPreview) throw CastTranscodeFailed('暂时无法转码，请检查下载进度后重试');
           throw CastTranscodeFailed(sourceHdr == null
               ? '电脑无法生成倍速视频'
               : '电脑无法转换 HDR 视频，请尝试切换 HDR 模式');
@@ -2248,6 +2284,9 @@ class CastSession extends ChangeNotifier {
     final mode = _webMode;
     final revision = _positionRevision;
     try {
+      // A narrow remote can leave the details panel collapsed permanently.
+      // Keep HDR detection alive even when the TV already reports a duration.
+      if (isDownloadPreview && !previewInterrupted) unawaited(videoFormat);
       final timer = clock.stopwatch()..start();
       const deadline = Duration(seconds: 4);
       final (state, info) = await (
@@ -2293,6 +2332,13 @@ class CastSession extends ChangeNotifier {
       }
       notifyListeners();
       if (!active || switching || _lastTransport != state) return;
+      if (previewInterrupted || previewBuffering) {
+        // The downloader may still be fetching a missing range. Do not mark
+        // the episode complete or lose the last usable retry position.
+        _streamClock.setPlaying(false);
+        _stoppedChecks = _endChecks = 0;
+        return;
+      }
       final stopped = state == 'STOPPED' || state == 'NO_MEDIA_PRESENT';
       if (stopped) {
         _stoppedChecks++;
@@ -2703,7 +2749,10 @@ class CastManager {
     final policy = _HdrPolicy(device);
     var server = await CastServer.start(
       media: media,
-      hdrPolicy: !webVideo && page.isEmpty && isWindowsVideoFileName(media) ? policy.convert : null,
+      allowDownloadPreview: !webVideo,
+      hdrPolicy: !webVideo && page.isEmpty &&
+          (isWindowsVideoFileName(media) || isCastDownloadPreviewUrl(media))
+          ? policy.convert : null,
       hdrResolution: initialResolution ?? defaultResolution,
       page: page,
       title: title,

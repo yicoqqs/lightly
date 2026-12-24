@@ -24,8 +24,19 @@ class _RemoteSession extends Fake implements CastSession {
     changes.notifyListeners();
   }
 
-  _RemoteSession(this.playlist, {this.webMode, this.hasVolume = false});
+  _RemoteSession(
+    this.playlist, {
+    this.webMode,
+    this.hasVolume = false,
+    this.isDownloadPreview = false,
+  });
 
+  @override
+  final bool isDownloadPreview;
+  @override
+  bool previewBuffering = false;
+  @override
+  bool previewInterrupted = false;
   @override
   final VideoPlaylist? playlist;
   final changes = ChangeNotifier();
@@ -81,13 +92,16 @@ class _RemoteSession extends Fake implements CastSession {
   @override
   String get mediaUrl => 'http://localhost/${playlist?.currentIndex ?? 0}';
   @override
-  String get media => playlist?.items[playlist!.currentIndex].path ?? 'https://example.test/video.mp4';
+  String get media => isDownloadPreview
+      ? 'http://127.0.0.1:8000/preview/http-ab-12/${'a' * 64}'
+      : playlist?.items[playlist!.currentIndex].path ?? 'https://example.test/video.mp4';
   @override
   WebCastMode? webMode;
   @override
   bool get canDirectCast => webMode != null;
   @override
-  bool get canSetPlaybackSpeed => playlist != null && webMode == null;
+  bool get canSetPlaybackSpeed =>
+      webMode == null && (isDownloadPreview || playlist != null);
   @override
   CastPlaybackSpeed playbackSpeed = CastPlaybackSpeed.normal;
   @override
@@ -214,6 +228,7 @@ class _RemoteSession extends Fake implements CastSession {
     nextSeek = null;
     final result = deferred == null ? position : await deferred.future;
     lastSeek = result ?? lastSeek;
+    if (result != null) previewInterrupted = false;
     return result;
   }
 
@@ -261,6 +276,103 @@ void main() {
     await tester.tap(find.widgetWithText(PopupMenuItem<CastHdrMode>, 'HDR 转 SDR'));
     await tester.pumpAndSettle();
     expect(session.hdrMode, CastHdrMode.sdr);
+  });
+
+  testWidgets('download previews expose controls when HDR is detected late', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 720));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final session = _RemoteSession(null, isDownloadPreview: true)
+      .._videoFormat = Future.value(null);
+    addTearDown(session.changes.dispose);
+    await tester.pumpWidget(MaterialApp(home: Scaffold(
+      body: CastRemotePage(session: session, onStop: () async {}),
+    )));
+    await tester.pumpAndSettle();
+    expect(find.text('边下边看 · 播放中'), findsOneWidget);
+    expect(find.byTooltip('调整投屏倍速'), findsOneWidget);
+    expect(find.byTooltip('调整转码分辨率'), findsOneWidget);
+    expect(find.byTooltip('HDR 模式'), findsNothing);
+    expect(find.text('预览参数暂不可用，请稍后重试'), findsOneWidget);
+
+    await tester.tap(find.text('重新读取'));
+    await tester.pump();
+    session.retryFormat.complete((
+      width: 3840, height: 1608, fps: 24.0, bitrate: 26770000.0,
+      totalBitrate: true, duration: const Duration(minutes: 1),
+    ));
+    session.sourceHdr = CastHdr.pq;
+    session.changes.notifyListeners();
+    await tester.pumpAndSettle();
+    expect(find.text('分辨率 3840 × 1608'), findsOneWidget);
+    await tester.tap(find.byTooltip('HDR 模式'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(PopupMenuItem<CastHdrMode>, 'HDR 转 SDR'));
+    await tester.pumpAndSettle();
+    expect(session.hdrMode, CastHdrMode.sdr);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('a stalled preview retries at the source position, even after a failed seek', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(300, 720));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final session = _RemoteSession(null, isDownloadPreview: true)
+      ..previewBuffering = true
+      ..positionAvailable = false;
+    addTearDown(session.changes.dispose);
+    await tester.pumpWidget(MaterialApp(home: Scaffold(
+      body: CastRemotePage(session: session, onStop: () async {}),
+    )));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(find.text('边下边看 · 等待下载数据…'), findsOneWidget);
+    expect(find.text('电视未返回进度，正在重试'), findsNothing);
+    expect(find.text('重试状态'), findsNothing);
+
+    const source = Duration(seconds: 23);
+    final seek = Completer<Duration?>();
+    session
+      ..previewBuffering = false
+      ..previewInterrupted = true
+      ..cachedSourcePosition = source
+      ..positionAvailable = true // The TV has reset its own clock to zero.
+      ..nextSeek = seek;
+    session.changes.notifyListeners();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(find.text('边下边看 · 预览已中断'), findsOneWidget);
+    expect(find.text('0:23 / 1:00'), findsOneWidget);
+    await tester.tap(find.text('从当前进度重试'));
+    await tester.pumpAndSettle();
+    expect(session.seeks, [source]);
+    expect(find.text('正在跳转到 0:23 · 等待下载数据…'), findsOneWidget);
+    expect(find.text('从当前进度重试'), findsNothing);
+
+    seek.completeError(StateError('timeout'));
+    await tester.pumpAndSettle();
+    expect(find.text('无法调整投屏进度，请检查下载进度后重试'), findsOneWidget);
+    expect(find.text('从当前进度重试'), findsNothing);
+    await tester.tap(find.text('重试'));
+    await tester.pumpAndSettle();
+    expect(session.seeks, [source, source]);
+    expect(find.text('边下边看 · 播放中'), findsOneWidget);
+
+    // Space must restart a broken stream even if the TV is still buffering.
+    const resumed = Duration(seconds: 30);
+    session
+      ..previewInterrupted = true
+      ..transportOverride = 'TRANSITIONING'
+      ..cachedSourcePosition = resumed;
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pumpAndSettle();
+    expect(session.seeks, [source, source, resumed]);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('Stop does not wait for a pending volume adjustment', (tester) async {
