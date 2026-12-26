@@ -39,7 +39,7 @@ class DownloadTask {
       !submitting &&
       gid != null &&
       state != 'complete' &&
-      state != 'error';
+      (state != 'error' || _checkRestoredQuarkFailure);
   int connectionFailures = 0;
   bool submitting = false;
 
@@ -70,6 +70,8 @@ class DownloadTask {
   String progressDetail = '';
   // These fields are valid only for the latest live engine status.
   int? _remoteVerificationGeneration;
+  bool _quarkRetryOriginal = false;
+  bool _checkRestoredQuarkFailure = false;
   String? _verificationDetail;
   String get _displayProgress => _verificationDetail ?? progressDetail;
   int _statusRevision = 0;
@@ -143,6 +145,11 @@ class DownloadTask {
     task.progress = progress.clamp(0.0, 1.0);
     task.progressDetail = record['progressDetail'] as String? ?? '';
     task.errorMessage = record['errorMessage'] as String?;
+    // Failed tasks normally don't poll. Reconcile the saved error with the
+    // engine once, including direct-link failures from older versions.
+    task._checkRestoredQuarkFailure = task._failedQuarkShare != null &&
+        (task.errorMessage?.startsWith('未更换夸克下载直链') == true ||
+            task.errorMessage?.contains('HTTP 412') == true);
     // Old browser downloads have no engine task to restore.
     if (record['browserSharePage'] is String &&
         ['active', 'waiting', 'paused'].contains(task.state)) {
@@ -272,11 +279,16 @@ class DownloadTask {
       gid?.startsWith('bt-') == true ||
       gid?.startsWith('amule-') == true;
 
-  CloudShare? get expiredQuarkShare {
+  CloudShare? get expiredQuarkShare =>
+      isExpiredQuarkShare(errorMessage) ? _failedQuarkShare : null;
+
+  CloudShare? get _retryableQuarkShare =>
+      _quarkRetryOriginal ? _failedQuarkShare : expiredQuarkShare;
+
+  CloudShare? get _failedQuarkShare {
     if (state != 'error' ||
         kind != CloudPlatform.quark.label ||
-        gid?.startsWith('http-') != true ||
-        !isExpiredQuarkShare(errorMessage)) {
+        gid?.startsWith('http-') != true) {
       return null;
     }
     final share = CloudShare.parse(source);
@@ -318,6 +330,14 @@ class DownloadTask {
     if (_streamStatus != null) return _streamStatus!;
     if (checkingLocalFiles && state == 'active') return '正在校验本地文件';
     if (state == 'error') {
+      if (_quarkRetryOriginal) {
+        if (errorMessage?.contains('HTTP 412') == true) {
+          return '夸克拒绝了直链请求（HTTP 412），进度已保留。点击重试可用原分享续传';
+        }
+        if (errorMessage?.contains('新链接的文件大小不匹配或不支持分段续传') == true) {
+          return '上次未能确认直链是否支持续传，进度已保留。点击重试可用原分享续传';
+        }
+      }
       if (expiredQuarkShare != null) return '夸克分享凭证已过期，点击重试可重新验证并续传';
       return errorMessage?.isNotEmpty == true ? '下载失败：$errorMessage' : '下载失败';
     }

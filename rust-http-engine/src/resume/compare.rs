@@ -36,6 +36,7 @@ struct Comparison<'a> {
     task: &'a Task,
     shared: &'a Shared,
     http: &'a Client,
+    download: Option<&'a quark::Download>,
     tag: &'a str,
     failed: OnceLock<String>,
     started: Instant,
@@ -53,9 +54,7 @@ impl Comparison<'_> {
 
     fn response(&self, start: u64, end: u64) -> Result<reqwest::blocking::Response, String> {
         self.check()?;
-        let response = self
-            .http
-            .get(&self.task.source)
+        let response = request_source(self.http, &self.task.source, self.download)
             .header(RANGE, format!("bytes={start}-{end}"))
             .header(IF_RANGE, self.tag)
             .header(ACCEPT_ENCODING, "identity")
@@ -104,6 +103,9 @@ impl Comparison<'_> {
         {
             let mut live = self.shared.lock().map_err(|e| e.to_string())?;
             current(&live, self.task.generation)?;
+            if self.failed.get().is_some() {
+                return Err("校验已取消".into());
+            }
             verification::report(
                 &mut live,
                 "remote",
@@ -198,6 +200,7 @@ pub(super) fn verify(
     http: &Client,
     strong_tag: &str,
     segments: &[Segment],
+    download: Option<&quark::Download>,
 ) -> Result<(), String> {
     if t.completed == 0 {
         return Ok(());
@@ -211,6 +214,7 @@ pub(super) fn verify(
         shared,
         http,
         tag: strong_tag,
+        download,
         failed: OnceLock::new(),
         started: now,
         progress: Mutex::new((0, now)),
@@ -219,7 +223,15 @@ pub(super) fn verify(
     let pending = Mutex::new(blocks(segments, &t.checksums));
     let run = || {
         if let Err(error) = job.scan(&pending) {
-            let _ = job.failed.set(error);
+            // A worker may still be waiting for a network read. Close the
+            // skip action as soon as a peer reports a failure, before join.
+            if let Ok(mut live) = shared.lock() {
+                if job.failed.set(error).is_ok() && live.generation == t.generation {
+                    live.verification.finish_phase();
+                }
+            } else {
+                let _ = job.failed.set(error);
+            }
         }
     };
     let lanes = t
@@ -359,7 +371,7 @@ mod tests {
                     .unwrap();
             }
         });
-        let check = || verify(&t, &live, &http, "\"new\"", &t.segments);
+        let check = || verify(&t, &live, &http, "\"new\"", &t.segments, None);
         check().unwrap();
         assert_eq!(live.lock().unwrap().verification.checked, 12);
         for _ in 0..2 {
@@ -368,7 +380,7 @@ mod tests {
         }
         responder.join().unwrap();
         t.checksums.remove(&5);
-        assert!(verify(&t, &live, &http, "\"new\"", &t.segments)
+        assert!(verify(&t, &live, &http, "\"new\"", &t.segments, None)
             .unwrap_err()
             .contains("校验记录"));
     }
@@ -422,7 +434,7 @@ mod tests {
                     .unwrap();
             }
         });
-        let result = verify(&t, &live, &http, "\"new\"", &t.segments);
+        let result = verify(&t, &live, &http, "\"new\"", &t.segments, None);
         responder.join().unwrap();
         fs::remove_file(&t.part_path).unwrap();
         result.unwrap();
@@ -444,7 +456,7 @@ mod tests {
                 .respond(Response::empty(429))
                 .unwrap();
         });
-        let check = || verify(&t, &live, &http, "\"new\"", &t.segments);
+        let check = || verify(&t, &live, &http, "\"new\"", &t.segments, None);
         let error = check().unwrap_err();
         respond.join().unwrap();
         assert!(error.contains("429"));

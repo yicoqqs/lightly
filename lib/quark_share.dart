@@ -3,6 +3,21 @@ import 'dart:io';
 
 import 'cloud_share.dart';
 
+// Keep the supplied URL intact. Re-encoding a signed query can invalidate it.
+bool isQuarkDownloadLink(String input) {
+  if (input.length > 32768 ||
+      RegExp(r'[\s\\#\x00-\x1f\x7f]').hasMatch(input) ||
+      !RegExp(
+        r'^https://dl(?:-[a-z0-9-]+)?\.drive\.quark\.cn/[^/?]',
+        caseSensitive: false,
+      ).hasMatch(input)) {
+    return false;
+  }
+  final uri = Uri.tryParse(input);
+  return uri != null && uri.path.length > 1 && !uri.hasPort &&
+      uri.userInfo.isEmpty && !uri.hasFragment;
+}
+
 class QuarkShareException implements Exception {
   const QuarkShareException(this.message);
 

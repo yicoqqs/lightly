@@ -9,6 +9,7 @@ import 'package:clear_download/dlna_cast.dart' show CastDevice;
 import 'package:clear_download/download_engine.dart';
 import 'package:clear_download/download_settings.dart';
 import 'package:clear_download/main.dart';
+import 'package:clear_download/quark_share.dart' show SharePreviewClient;
 import 'package:clear_download/task_history.dart';
 import 'package:clear_download/video_playback_records.dart';
 import 'package:flutter/material.dart';
@@ -85,6 +86,7 @@ class _RecoveryEngine extends FakeDownloadEngine {
   final fileRemovals = <String>[];
   final statusRequests = <String>[];
   final diagnosticRequests = <String>[];
+  int shareClientRequests = 0;
   bool failCleanup = false;
   String? missing;
   int offlineRequests = 0;
@@ -178,10 +180,16 @@ class _RecoveryEngine extends FakeDownloadEngine {
   }
 
   @override
+  Future<SharePreviewClient> openQuarkPreviewClient() async {
+    shareClientRequests++;
+    throw StateError('播放本地片段不应重新验证夸克分享');
+  }
+
+  @override
   Future<Uri> previewUri(String gid) async {
     previewRequests.add(gid);
     // Never invoke an external player, even when cancellation regresses.
-    throw StateError('Unexpected preview');
+    throw StateError('视频开头尚未下载，请先续传');
   }
 }
 
@@ -1182,6 +1190,48 @@ void main() {
     expect(engine.resumedTasks, isEmpty);
     expect(history.load().single['gid'], 'http-test-1');
   });
+
+  for (final state in ['error', 'paused']) {
+    final expired = state == 'error';
+    final label = expired ? '夸克分享过期' : 'HTTP 下载暂停';
+    testWidgets('$label时只播放已下载部分，缺片头不自动续传', (tester) async {
+      final gid = 'http-video-$state';
+      engine
+        ..currentStatus = state
+        ..verification = {'totalLength': '500', 'completedLength': '200'};
+      await history.save([
+        {
+          if (expired) ...{
+            'source': 'https://pan.quark.cn/s/example',
+            'kind': '夸克网盘',
+            'errorMessage': '分享的stoken过期',
+          } else
+            ..._video,
+          'filename': 'movie.mkv',
+          'gid': gid,
+          'progress': 0.4,
+          'state': state,
+        },
+      ]);
+      await openDownloads(tester);
+      final before = history.load().single;
+      final action = find.byTooltip(expired ? '重试并续传' : '继续');
+      expect(action, findsOneWidget);
+      await tester.tap(find.byTooltip('播放已下载部分'));
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pumpAndSettle();
+
+      expect(engine.previewRequests, [gid]);
+      expect(engine.shareClientRequests, 0);
+      expect(engine.resumedTasks, isEmpty);
+      expect(engine.pausedTasks, isEmpty);
+      expect(engine.submittedHttpUrls, isEmpty);
+      expect(find.textContaining('视频开头尚未下载，请先续传'), findsOneWidget);
+      expect(action, findsOneWidget);
+      expect(find.byTooltip('播放已下载部分'), findsOneWidget);
+      expect(history.load().single, before);
+    });
+  }
 
   testWidgets(
     'a long preview wait offers to continue without restarting the task',

@@ -265,6 +265,7 @@ class DownloadEngine {
         return null;
       }
       if (message.trim() == '任务不存在') throw const DownloadTaskNotFound();
+      if (method == 'previewReady') throw StateError(message);
       throw StateError('下载引擎操作失败：$message');
     }
     if (method == 'setHttpVerification') _supportsHttpVerification = true;
@@ -390,6 +391,35 @@ class DownloadEngine {
       _quarkFileInfo(session, file),
     ]);
     if (result != gid) throw StateError('未能确认原下载任务，请刷新后重试');
+  }
+
+  Future<void> replaceQuarkShare(
+    String gid,
+    String previousSource,
+    int generation,
+    QuarkShareSession session,
+    QuarkShareEntry file,
+  ) async {
+    final result = await call('replaceQuarkShare', [
+      gid,
+      previousSource,
+      generation,
+      Uri.https('pan.quark.cn', '/s/${session.id}').toString(),
+      _quarkFileInfo(session, file),
+    ]);
+    if (result != gid) throw StateError('原下载任务已变化，请刷新后重试');
+  }
+
+  Future<void> replaceQuarkDirect(
+    String gid,
+    String previousSource,
+    int generation,
+    String url,
+  ) async {
+    final result = await call('replaceQuarkDirect', [
+      gid, previousSource, generation, url,
+    ]);
+    if (result != gid) throw StateError('原下载任务已变化，请刷新后重试');
   }
 
   Future<String> addCloudShareFile(

@@ -11,6 +11,7 @@ import 'widget_test.dart' show FakeDownloadEngine;
 
 const _source = 'https://pan.quark.cn/s/example';
 const _expired = '分享的stoken过期';
+const _rejectedDirect = '未更换夸克下载直链，原链接和进度已保留。服务器拒绝了下载请求（HTTP 412）';
 final _share = CloudShare.parse(_source)!;
 const _session = QuarkShareSession('example', 'fresh', '视频');
 
@@ -81,6 +82,9 @@ class _Preview implements SharePreviewClient {
 }
 
 class _Engine extends FakeDownloadEngine {
+  _Engine({this.rejectedDirect = false});
+
+  final bool rejectedDirect;
   final preview = _Preview();
   final renewed = <String>[];
 
@@ -96,15 +100,28 @@ class _Engine extends FakeDownloadEngine {
           'completedLength': '200',
           'downloadSpeed': '1',
         }
-      : _status(gid.substring(5));
+      : {
+          ..._status(gid.substring(5)),
+          if (rejectedDirect) ...{
+            'errorMessage': _rejectedDirect,
+            'quarkRetryOriginal': true,
+            'verificationGeneration': 7,
+            'totalLength': '500',
+            'completedLength': '200',
+            'downloadSpeed': '0',
+          },
+        };
 
   @override
   Future<dynamic> call(String method, [List<Object?> params = const []]) async {
-    expect(method, 'resumeQuarkShare');
+    expect(method, rejectedDirect ? 'replaceQuarkShare' : 'resumeQuarkShare');
     final gid = params[0] as String;
     final id = gid.substring(5);
-    expect(params[1], _source);
-    expect(params[2], {
+    expect(params.sublist(1, params.length - 1), [
+      _source,
+      if (rejectedDirect) ...[7, _source],
+    ]);
+    expect(params.last, {
       'id': id,
       'name': '$id.mp4',
       'session': 'fresh',
@@ -223,6 +240,54 @@ void main() {
       retry.close();
     },
   );
+
+  for (final initialState in ['waiting', 'error']) {
+    testWidgets('直链被拒绝后可用原分享续传，保留原任务和进度 ($initialState)', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1200, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final history = TaskHistoryStore.memory();
+      final engine = _Engine(rejectedDirect: true);
+      await history.save([
+        {
+          'gid': 'http-a',
+          'source': _source,
+          'filename': 'a.mp4',
+          'kind': '夸克网盘',
+          'progress': 0.4,
+          'state': initialState,
+          if (initialState == 'error') 'errorMessage': _rejectedDirect,
+        },
+      ]);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DownloadHome(
+            downloadEngine: engine,
+            historyStore: history,
+            settingsStore: DownloadSettingsStore.memory(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('夸克拒绝了直链请求（HTTP 412）'), findsOneWidget);
+      await tester.tap(find.byTooltip('用原分享续传'));
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('操作失败'), findsNothing);
+      expect(engine.renewed, ['http-a']);
+      expect(engine.preview.opens, 1);
+      expect(engine.preview.folders, ['0', 'folder']);
+      expect(engine.preview.closed, isTrue);
+      expect(engine.resumedTasks, isEmpty);
+      expect(engine.removedTasks, isEmpty);
+      expect(engine.submittedHttpUrls, isEmpty);
+      final row = history.load().single;
+      expect(row['gid'], 'http-a');
+      expect(row['source'], _source);
+      expect(row['progress'], 0.4);
+      expect(row.toString(), isNot(contains('fresh')));
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 
   testWidgets(
     'batch retries three expired nested files on their original tasks',

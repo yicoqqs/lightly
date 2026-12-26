@@ -336,6 +336,7 @@ struct Player {
   ULONGLONG next_track_refresh = 0;
   ULONGLONG next_video_info_refresh = 0;
   bool ended = false;
+  bool preview_limit = false;
   bool playback_paused = false;
   bool display_required = false;
   std::optional<bool> cursor_hidden;
@@ -369,7 +370,6 @@ struct Player {
     double end;
   };
   std::vector<CacheRange> cache_ranges;
-  bool cache_known = false;
   ULONGLONG next_cache_refresh = 0;
 
   struct SeekRequest {
@@ -379,7 +379,6 @@ struct Player {
     ULONGLONG sampled;
     ULONGLONG buffering = 0;
     bool waiting_for_cache = false;
-    bool fetching = false;
     bool acknowledged = false;
     bool seeking = false;
     bool restarted = false;
@@ -1059,21 +1058,14 @@ struct Player {
            media.find("/preview/") != std::string::npos;
   }
 
-  bool CacheContains(double target) const {
-    return std::any_of(cache_ranges.begin(), cache_ranges.end(), [target](const auto& range) {
-      return target >= range.start && target <= range.end;
-    });
-  }
-
   void RefreshCache(ULONGLONG now) {
     if (!tab || !DownloadPreview() || now < next_cache_refresh) return;
     next_cache_refresh = now + 500;
     MpvNode state{};
     if (api->property(handle, "demuxer-cache-state", kNode, &state) < 0) return;
     const auto* ranges = TrackField(state, "seekable-ranges", kNodeArray);
-    cache_known = ranges && ranges->value.list;
     cache_ranges.clear();
-    if (cache_known) {
+    if (ranges && ranges->value.list) {
       const auto& entries = *ranges->value.list;
       for (int i = 0; i < entries.count; ++i) {
         const auto* start = TrackField(entries.values[i], "start", kDouble);
@@ -1085,16 +1077,13 @@ struct Player {
       }
     }
     api->free_node(&state);
-    if (pending_seek && pending_seek->fetching && CacheContains(pending_seek->target)) {
-      pending_seek->fetching = false;
-    }
   }
 
   void PublishPlaybackPhase(const char* phase) {
     if (!tab) return;
     const std::string json = std::string("{\"phase\":\"") + phase +
         "\",\"download\":" + (DownloadPreview() ? "true" : "false") +
-        ",\"ended\":" + (ended ? "true}" : "false}");
+        ",\"ended\":" + (ended && !preview_limit ? "true}" : "false}");
     std::lock_guard guard(tab->mutex);
     tab->timeline_json = json;
   }
@@ -1112,14 +1101,17 @@ struct Player {
   void PublishTimeline(double position, bool buffering) {
     if (!tab) return;
     if (!std::isfinite(duration) || duration <= 0) {
-      PublishPlaybackPhase("unseekable");
+      PublishPlaybackPhase(preview_limit ? "preview-limit" : "unseekable");
       return;
     }
     const char* phase = GetTickCount64() < seek_failure_until
         ? "seek-failed" : buffering ? "buffering" : "playing";
     if (pending_seek) {
       position = pending_seek->target;
-      phase = buffering ? "buffering" : pending_seek->fetching ? "fetching" : "seeking";
+      // mpv's demuxer cache only covers its read-ahead, not all downloaded bytes.
+      phase = buffering ? "buffering" : "seeking";
+    } else if (preview_limit) {
+      phase = "preview-limit";
     }
     std::string json = "{\"duration\":" + std::to_string(duration) +
         ",\"position\":" + std::to_string(std::isfinite(position) ? position : 0) +
@@ -1128,7 +1120,7 @@ struct Player {
         ",\"phase\":\"" + phase + "\",\"download\":" +
         (DownloadPreview() ? "true" : "false") +
         ",\"paused\":" + (playback_paused ? "true" : "false") +
-        ",\"ended\":" + (ended ? "true" : "false") +
+        ",\"ended\":" + (ended && !preview_limit ? "true" : "false") +
         ",\"muted\":" + (shown_mute ? "true" : "false") +
         ",\"volume\":" + std::to_string(shown_volume < 0 ? 100 : shown_volume) +
         ",\"ranges\":[";
@@ -1264,6 +1256,11 @@ struct Player {
     const bool has_position = api->property(handle, "time-pos", kDouble, &position) >= 0;
     api->property(handle, "duration", kDouble, &duration);
     ended = eof != 0;
+    // The end of a contiguous download prefix is not the end of the movie.
+    // Allow for the last frame ending slightly before the container duration.
+    const bool valid_position = has_position && std::isfinite(position) && position >= 0;
+    preview_limit = ended && DownloadPreview() &&
+        (!valid_position || !std::isfinite(duration) || duration <= 0 || position + 1.0 < duration);
     playback_paused = paused != 0 || ended;
     UpdateFullscreenPlayback();
     if (pending_seek) {
@@ -1271,17 +1268,29 @@ struct Player {
       if (request.waiting_for_cache) request.buffering += now - request.sampled;
       request.sampled = now;
       request.waiting_for_cache = buffering != 0;
-      if (request.acknowledged && request.seeking && request.restarted &&
-          (!buffering || paused || ended)) {
+      const auto elapsed = now - request.started;
+      const bool preview = DownloadPreview();
+      const bool reached = valid_position && std::abs(position - request.target) <= 0.75;
+      const bool restarted = request.seeking && request.restarted;
+      // Rapid seeks can coalesce mpv events. time-pos alone can already show
+      // the requested target while the demuxer is still seeking.
+      int seeking = 0;
+      const bool settled = preview && request.acknowledged && elapsed >= 400 &&
+          api->property(handle, "seeking", kFlag, &seeking) >= 0 && !seeking;
+      if (settled && preview_limit && !reached) {
+        FinishSeek(false, now);
+      } else if (request.acknowledged &&
+                 ((restarted && (!preview || reached) && (!buffering || paused || ended)) ||
+                  (settled && !buffering && reached))) {
         FinishSeek(true, now);
-      } else if (now - request.started >= 65000) {
+      } else if (elapsed >= (preview ? 12000ULL : 65000ULL)) {
         FinishSeek(false, now);
       }
     }
     if (tab && position_ready && !pending_seek &&
-        (ended || (has_position && std::isfinite(position) && position >= 0))) {
+        ((ended && !preview_limit) || valid_position)) {
       std::lock_guard guard(tab->mutex);
-      tab->position_ms = ended ? 0 : static_cast<int64_t>(position * 1000.0);
+      tab->position_ms = ended && !preview_limit ? 0 : static_cast<int64_t>(position * 1000.0);
     }
     EnableWindow(play, TRUE);
     EnableWindow(seek, duration > 0);
@@ -1308,11 +1317,12 @@ struct Player {
     if (pending_seek) {
       swprintf_s(text, L"%02u:%02u / %02u:%02u    %ls  %.1f 秒",
                  seconds / 60, seconds % 60, length / 60, length % 60,
-                 buffering ? L"缓冲中…" : pending_seek->fetching
-                     ? L"正在获取视频数据…" : L"正在跳转…",
+                 buffering ? L"缓冲中…" : DownloadPreview()
+                     ? L"正在定位视频…" : L"正在跳转…",
                  (now - pending_seek->started) / 1000.0);
     } else {
       const wchar_t* playback =
+          preview_limit ? L"已播完当前下载部分，请续传" :
           ended ? L"播放结束" : buffering ? L"缓冲中…" : paused ? L"已暂停" : L"";
       swprintf_s(text, L"%02u:%02u / %02u:%02u    %ls    %ls",
                  seconds / 60, seconds % 60, length / 60, length % 60,
@@ -1335,7 +1345,6 @@ struct Player {
     const auto now = GetTickCount64();
     last_seek_target = target;
     pending_seek = SeekRequest{id, target, now, now};
-    pending_seek->fetching = DownloadPreview() && cache_known && !CacheContains(target);
     seek_result.clear();
     seek_failure_until = 0;
     const char* args[] = {"seek", encoded.c_str(), "absolute+exact", nullptr};

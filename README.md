@@ -21,7 +21,7 @@ Windows x64 版随应用分发启用了 H.264 和 AAC 的 GodwinMix CEF 154（80
 
 开发测试时，在项目根目录双击 `运行轻下载.cmd`。脚本增量构建 Flutter 和 Rust 后直接启动程序。代码没有改动时，可以运行 `.\运行轻下载.cmd -SkipBuild` 打开上一次本地构建。本地运行使用现有的账号和任务数据，打开前请先退出其他「轻」窗口。
 
-双击 `dist/lightly-Setup-x64.exe` 安装，然后从开始菜单打开「轻」。也可以从免安装目录 `dist/lightly-1.0.10-cef-windows` 运行 `start.cmd`。程序自动启动 Rust 引擎，关闭程序时，守护脚本会停止引擎并保存任务状态。默认下载目录为 `%USERPROFILE%\Downloads\ClearDownload`。
+双击 `dist/lightly-Setup-x64.exe` 安装，然后从开始菜单打开「轻」。也可以从免安装目录 `dist/lightly-1.0.11-cef-windows` 运行 `start.cmd`。程序自动启动 Rust 引擎，关闭程序时，守护脚本会停止引擎并保存任务状态。默认下载目录为 `%USERPROFILE%\Downloads\ClearDownload`。
 
 任务列表和已完成历史保存在 `%LOCALAPPDATA%\ClearDownload\tasks.json`。Rust 引擎的 HTTP 与 BT 任务状态保存在同目录的 `http-tasks` 文件夹。旧版本由 aria2 创建的任务仍显示在历史中；HTTP 和磁力链接可点击重试并以 Rust 引擎重新开始。旧版 `.torrent` 任务需要重新选择原始种子文件。旧版未完成文件不会自动删除。
 
@@ -137,5 +137,7 @@ macOS 版复用 Flutter 桌面界面和下载任务，浏览器使用 WebKit，�
 确认新旧链接对应同一文件的同一版本后，可以在换链弹窗勾选「跳过本次远程核对」，或在正在核对的任务旁点击快进图标，确认「直接续传」。此选择只对本次续传有效，暂停后继续或重启时可能再次核对。引擎仍检查文件长度、每次分段的范围和最终本地完整性。不同版本即使大小相同也可能被拼在一起。没有可信的整文件 SHA-256 时，本地分段校验无法发现此类错误。已确认内容冲突的链接不能直接跳过核对。
 
 在远程核对期间点击「直接续传」，会沿用本次已完成的本地校验结果，保留已发现的损坏区间并补下载。只要临时文件未被改动、校验模式未切换，严格模式也无需重复扫描。旧版续传文件若缺少分段校验记录，且本次尚未完成本地校验，仍需先检查一次。可用 `python scripts/http_skip_local_test.py` 验证这些情况。
+
+夸克分享任务也可以在菜单中选择「更新下载链接」，粘贴新的夸克分享链接或下载直链。如果直链被拒绝，可尝试「用原分享续传」。更换来源时默认会核对已有内容，可能重新读取大量数据。确认新旧文件属于同一版本后，可在核对期间点击快进图标或菜单里的「跳过本次校验」，再确认「直接续传」。引擎仍会检查文件大小和分段范围，只补下载缺失的部分。跳过只对本次续传有效，文件版本不同可能导致成品损坏。
 
 可用 `python scripts/http_integrity_test.py` 验证 HTTP 分段、切换连接、暂停续传和文件校验，用 `python scripts/http_link_refresh_test.py` 验证换链续传和内容冲突保护，用 `python scripts/http_skip_remote_test.py` 验证下载中换链和单次跳过远程核对，用 `python scripts/http_partial_test.py` 验证独立任务目录间的续传与损坏修复，用 `python scripts/http_scheduler_test.py` 验证并发调整和慢段重分配。

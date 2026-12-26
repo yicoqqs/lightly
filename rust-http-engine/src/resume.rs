@@ -28,19 +28,19 @@ impl RemoteCheck {
     }
 }
 
-fn requested(t: &Task) -> bool {
+pub(super) fn requested(t: &Task) -> bool {
     matches!(t.remote_check, RemoteCheck::Requested(generation) if generation == t.generation)
 }
 
 pub(super) fn can_skip(t: &Task) -> bool {
     t.status == "active"
-        && direct(t)
         && t.range_supported
         && !t.source_conflict
         && t.completed > 0
         && t.completed < t.total
         && matches!(t.verification.phase, "remote" | "stream")
         && t.verification.checked < t.verification.total
+        && (direct(t) || quark_replacement::can_skip(t))
 }
 
 pub(super) fn direct(t: &Task) -> bool {
@@ -112,8 +112,10 @@ pub(super) fn skip_current(
     // This is the same comparison interrupted by the user. Carry its local
     // result only across this successful restart, never a pause or link change.
     let checked = t.verification.local_check.clone();
+    let tag = t.verification.comparison_tag.clone();
     let same_mode = t.verification.mode == queue.verification;
     restart(t, t.clone(), true, dir, queue)?;
+    t.verification.comparison_tag = tag;
     if same_mode {
         t.verification.local_check = checked;
     }
@@ -122,7 +124,7 @@ pub(super) fn skip_current(
 
 // The RPC owns the exclusive I/O guard and task lock. Commit the new
 // generation before invalidating any in-flight work or taking a queue slot.
-fn restart(
+pub(super) fn restart(
     t: &mut Task,
     mut next: Task,
     skip: bool,
@@ -194,7 +196,7 @@ pub(super) fn confirm_source(
         } else {
             current.as_deref()
         };
-        verify(t, shared, http, tag)?;
+        verify(t, shared, http, tag, None)?;
     }
     t.remote_check = RemoteCheck::Required;
     t.validator = current;
@@ -291,14 +293,43 @@ pub(super) fn validator(headers: &HeaderMap) -> Option<&str> {
         .filter(|s| !s.contains('"'))
 }
 
+pub(super) const PRECONDITION: &str = "服务器拒绝了下载请求（HTTP 412），请重新获取下载授权";
+
 pub(super) fn check_status(status: u16) -> Result<(), String> {
     match status {
         401 | 403 | 404 | 410 => Err(format!(
             "下载链接不可用（HTTP {status}），请检查权限或更新下载链接，已保留进度"
         )),
+        412 => Err(PRECONDITION.into()),
         416 => Err("服务器拒绝分段范围，请检查文件大小或更新下载链接，已保留进度".into()),
         _ => Ok(()),
     }
+}
+
+// An error page's Content-Length is unrelated to the requested file. Only
+// compare totals after the server has confirmed the exact probe range.
+pub(super) fn check_probe(response: &reqwest::blocking::Response, expected: u64) -> Result<(), String> {
+    let code = response.status().as_u16();
+    check_status(code)?;
+    match code {
+        206 => (),
+        200 => return Err("服务器未按请求返回分段（HTTP 200），无法确认续传支持".into()),
+        429 => return Err("服务器限制了请求频率（HTTP 429），请稍后重试".into()),
+        _ => return Err(format!("分段请求失败（HTTP {code}），无法确认文件大小")),
+    }
+    let range = response.headers().get(CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_content_range);
+    let Some((0, 0, total)) = range.filter(|r| r.2 > 0) else {
+        return Err("服务器返回的分段范围无效（HTTP 206），无法确认文件大小".into());
+    };
+    if !identity_range(response, 1) {
+        return Err("服务器返回的分段长度或编码异常（HTTP 206），无法安全续传".into());
+    }
+    if total != expected {
+        return Err(format!("文件大小不一致，原任务 {expected} 字节，服务器返回 {total} 字节"));
+    }
+    Ok(())
 }
 
 pub(super) fn identity_range(response: &reqwest::blocking::Response, len: u64) -> bool {
@@ -313,7 +344,7 @@ pub(super) const CHANGED: &str = "下载源版本标识不稳定，已保留进�
 pub(super) const WRONG_RANGE: &str = "服务器返回的分段范围不匹配，已保留进度";
 
 pub(super) fn terminal(error: &str) -> bool {
-    matches!(error, CHANGED | WRONG_RANGE)
+    matches!(error, CHANGED | WRONG_RANGE | PRECONDITION)
         || error.starts_with("下载链接不可用（HTTP ")
         || error.starts_with("服务器拒绝分段范围")
 }
@@ -369,6 +400,7 @@ pub(super) fn verify(
     shared: &Shared,
     http: &Client,
     tag: Option<&str>,
+    download: Option<&quark::Download>,
 ) -> Result<(), String> {
     validate_partial(t)?;
     let mut segments = t.segments.clone();
@@ -385,7 +417,7 @@ pub(super) fn verify(
         }
     });
     if let Some(tag) = tag.filter(|s| strong(s)) {
-        return compare::verify(t, shared, http, tag, &segments);
+        return compare::verify(t, shared, http, tag, &segments, download);
     }
     let started = Instant::now();
     {
@@ -399,8 +431,7 @@ pub(super) fn verify(
         .write(true)
         .open(&t.part_path)
         .map_err(|e| e.to_string())?;
-    let mut stream = http
-        .get(&t.source)
+    let mut stream = request_source(http, &t.source, download)
         .header(RANGE, format!("bytes=0-{}", t.total - 1))
         .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .send()
@@ -624,7 +655,7 @@ mod tests {
         live.lock().unwrap().generation += 1;
         let http = Client::builder().no_proxy().build().unwrap();
         assert_eq!(
-            verify(&mut t, &live, &http, None).unwrap_err(),
+            verify(&mut t, &live, &http, None, None).unwrap_err(),
             "校验已取消"
         );
         assert_eq!(fs::read(&t.part_path).unwrap(), original);

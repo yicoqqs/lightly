@@ -34,7 +34,9 @@ class QuarkShareRetry {
         status['provider'] != 'quark' ||
         status['sourceUrl'] !=
             Uri.https('pan.quark.cn', '/s/${share.id}').toString() ||
-        !isExpiredQuarkShare(status['errorMessage'] as String?) ||
+        !(isExpiredQuarkShare(status['errorMessage'] as String?) ||
+            (status['quarkRetryOriginal'] == true &&
+                status['verificationGeneration'] is int)) ||
         target is! Map ||
         target['id'] is! String ||
         target['name'] is! String ||

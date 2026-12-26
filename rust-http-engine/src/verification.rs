@@ -89,6 +89,8 @@ pub(super) struct State {
     // Runtime only. Covers the verified ranges before any remote comparison
     // writes. Only skip_current can transfer this to its replacement worker.
     pub local_check: Option<Stamp>,
+    // Runtime only: refuse a skip if the re-probe selects a different version.
+    pub comparison_tag: Option<String>,
     cacheable: bool,
     // Old completed blocks only. Downloads always write disjoint gaps.
     pending: BTreeMap<u64, u64>,
@@ -105,6 +107,7 @@ impl State {
 
     pub fn finish_phase(&mut self) {
         self.local_check = None;
+        self.comparison_tag = None;
         self.phase = "";
         self.checked = 0;
         self.total = 0;

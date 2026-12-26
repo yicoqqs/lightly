@@ -1201,6 +1201,7 @@ class _WindowsVideoTimelineState extends State<WindowsVideoTimeline> {
             ? '播放失败。可重试，或等下载完成后再播放。'
             : '播放失败。请确认视频文件可用后重试。',
       'opening-data' => '正在等待读取视频数据…',
+      'preview-limit' => '已播完当前下载部分，请续传',
       'unseekable' => '视频已打开，暂时无法拖动进度。',
       _ => '正在打开视频…',
     };
@@ -1289,10 +1290,11 @@ class _WindowsVideoTimelineState extends State<WindowsVideoTimeline> {
     final muted = data['muted'] == true;
     final volume = _volumeDrag ?? (data['volume'] as num? ?? 100).toDouble();
     final status = switch (_requestedSeek != null ? 'seeking' : data['phase']) {
-      'fetching' => '正在获取视频数据…',
+      'fetching' => '正在定位视频…',
       'buffering' => '缓冲中…',
-      'seeking' => '正在跳转…',
+      'seeking' => data['download'] == true ? '正在定位视频…' : '正在跳转…',
       'seek-failed' => '跳转未完成，可重试',
+      'preview-limit' => '已播完当前下载部分，请续传',
       _ => '',
     };
     final previewTime = _dragPosition ??

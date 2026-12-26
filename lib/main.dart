@@ -1402,6 +1402,7 @@ class _DownloadHomeState extends State<DownloadHome> {
           task.refreshDelay--;
           return;
         }
+        task._checkRestoredQuarkFailure = false;
         if (!task.hasEngineTask) {
           task.state = 'error';
           task.errorMessage = task.kind == '种子文件'
@@ -1418,6 +1419,7 @@ class _DownloadHomeState extends State<DownloadHome> {
           task.outputPath,
           task.downloadDirectory,
           task.errorMessage,
+          task.source,
         );
         final displayBefore = (
           task.progress,
@@ -1507,6 +1509,18 @@ class _DownloadHomeState extends State<DownloadHome> {
             if (!current(id)) return;
             task.completedFiles = outputs;
           }
+          // A share replacement remains provisional until the engine has
+          // verified the old ranges and saved the new checkpoint.
+          final source = data['sourceUrl'];
+          if (task.kind == CloudPlatform.quark.label &&
+              data['provider'] == 'quark' && data['gid'] == task.gid &&
+              source is String && source != task.source) {
+            final share = CloudShare.parse(source);
+            if (share != null && share.platform == CloudPlatform.quark &&
+                source == Uri.https('pan.quark.cn', '/s/${share.id}').toString()) {
+              task.source = source;
+            }
+          }
           task.state = '${data['status']}';
           final queuePosition = data['queuePosition'] as int?;
           displayChanged |= task.queuePosition != queuePosition;
@@ -1520,6 +1534,9 @@ class _DownloadHomeState extends State<DownloadHome> {
           task.errorMessage = task.state == 'error'
               ? '${data['errorMessage'] ?? ''}'
               : null;
+          final retryOriginal = task.state == 'error' && data['quarkRetryOriginal'] == true;
+          displayChanged |= task._quarkRetryOriginal != retryOriginal;
+          task._quarkRetryOriginal = retryOriginal;
           if (data['configuredConnections'] is int) {
             task.connections = data['configuredConnections'] as int;
           }
@@ -1530,10 +1547,16 @@ class _DownloadHomeState extends State<DownloadHome> {
                   data['canSkipRemoteVerification'] == true &&
                   generation is int &&
                   (phase == 'remote' || phase == 'stream') &&
-                  _canReplaceSource(task)
+                  (_canReplaceSource(task) ||
+                      (_canReplaceQuarkShare(task) &&
+                          data['provider'] == 'quark' &&
+                          data['gid'] == task.gid &&
+                          data['sourceUrl'] == task.source))
               ? generation
               : null;
-          final verifying = data['verifyingContent'] == true ||
+          final checkingShare = data['quarkReplacementPending'] == true &&
+              task.state == 'active';
+          final verifying = checkingShare || data['verifyingContent'] == true ||
               task._remoteVerificationGeneration != null;
           final background = phase == 'background';
           if (!verifying && !background && data['activeConnections'] != null) {
@@ -1554,7 +1577,8 @@ class _DownloadHomeState extends State<DownloadHome> {
           if (background) {
             task._verificationDetail = '$integrity · ${task.progressDetail}';
           } else if (verifying) {
-            task._verificationDetail = '${integrity.isEmpty ? '正在核对远程内容' : integrity} · 已下载 ${formatTransferBytes(done)} / ${formatTransferBytes(total)}';
+            final fallback = checkingShare ? '正在校验新的夸克链接' : '正在核对远程内容';
+            task._verificationDetail = '${integrity.isEmpty ? fallback : integrity} · 已下载 ${formatTransferBytes(done)} / ${formatTransferBytes(total)}';
           } else if (integrity.isNotEmpty) {
             task.progressDetail += ' · $integrity';
           }
@@ -1610,6 +1634,7 @@ class _DownloadHomeState extends State<DownloadHome> {
               task.outputPath,
               task.downloadDirectory,
               task.errorMessage,
+              task.source,
             )) {
           historyChanged = true;
         }
@@ -1821,6 +1846,12 @@ class _DownloadHomeState extends State<DownloadHome> {
   final _startingPlayback = <DownloadTask, Object>{};
   final _waitingPreview = <DownloadTask>{};
 
+  String _playTaskLabel(DownloadTask task) => switch (task.state) {
+    'complete' => '播放视频',
+    'error' || 'paused' => '播放已下载部分',
+    _ => '边下边看',
+  };
+
   void _cancelPreview(DownloadTask task) {
     setState(() {
       _startingPlayback.remove(task);
@@ -1962,13 +1993,16 @@ class _DownloadHomeState extends State<DownloadHome> {
       if (task.state != 'complete') _waitingPreview.add(task);
     });
     try {
-      if (task.state == 'paused' || task.state == 'error') {
-        await toggleTask(task);
-      }
       final activeTime = clock.stopwatch();
       final queuedTime = clock.stopwatch();
       while (canContinue()) {
-        if (task.state == 'complete') break;
+        // A stopped download has a read-only local preview. Retrying here
+        // would require valid credentials and could restart non-range files.
+        if (task.state == 'complete' ||
+            task.state == 'paused' ||
+            task.state == 'error') {
+          break;
+        }
         if (task.state == 'active') {
           queuedTime.stop();
           activeTime.start();
@@ -2140,7 +2174,8 @@ class _DownloadHomeState extends State<DownloadHome> {
       );
     } catch (error) {
       if (!canContinue()) return;
-      _showTaskMessage('无法开始${castDirectly ? '投屏' : '播放'}：$error');
+      final detail = error is StateError ? error.message : error;
+      _showTaskMessage('无法开始${castDirectly ? '投屏' : '播放'}：$detail');
     } finally {
       if (identical(_startingPlayback[task], request)) {
         _startingPlayback.remove(task);
@@ -3456,6 +3491,7 @@ class _DownloadHomeState extends State<DownloadHome> {
   }
 
   String taskActionLabel(DownloadTask task) => switch (task.state) {
+    'error' when task._quarkRetryOriginal && task._failedQuarkShare != null => '用原分享续传',
     'error' when task.expiredQuarkShare != null => '重试并续传',
     'error' => '重试',
     'paused' => '继续',
@@ -3471,6 +3507,11 @@ class _DownloadHomeState extends State<DownloadHome> {
     bool current() => mounted && tasks.contains(task) && task.gid == gid;
     final status = await engine.status(gid);
     if (!current() || status['gid'] != gid) throw StateError('原下载任务已变更');
+    final retryOriginal = status['quarkRetryOriginal'] == true;
+    final generation = status['verificationGeneration'];
+    if (retryOriginal != task._quarkRetryOriginal || (retryOriginal && generation is! int)) {
+      throw StateError('原下载任务已变更，请刷新后重试');
+    }
     final retry = batch?.quarkRetries[share.id] ??
         QuarkShareRetry(share, await engine.openQuarkPreviewClient());
     batch?.quarkRetries[share.id] = retry;
@@ -3494,7 +3535,14 @@ class _DownloadHomeState extends State<DownloadHome> {
         },
       );
       if (!current()) throw StateError('原下载任务已变更');
-      await engine.resumeQuarkShare(gid, selection.session, selection.file);
+      if (retryOriginal) {
+        // Keep the previous source until the engine checks this selection.
+        await engine.replaceQuarkShare(
+          gid, task.source, generation as int, selection.session, selection.file,
+        );
+      } else {
+        await engine.resumeQuarkShare(gid, selection.session, selection.file);
+      }
     } on TimeoutException {
       throw StateError('重新确认夸克分享超时，已保留进度');
     } on IOException {
@@ -3556,7 +3604,7 @@ class _DownloadHomeState extends State<DownloadHome> {
     }
     if (task.pendingAction != null) return;
     final resuming = task.state == 'paused' || task.state == 'error';
-    final share = task.expiredQuarkShare;
+    final share = task._retryableQuarkShare;
     setState(() => task.pendingAction = share != null
         ? '正在重新验证夸克分享…'
         : resuming ? '正在继续...' : '正在暂停...');
@@ -3810,7 +3858,178 @@ class _DownloadHomeState extends State<DownloadHome> {
         (uri.scheme == 'http' || uri.scheme == 'https');
   }
 
+  bool _canReplaceQuarkShare(DownloadTask task) =>
+      task.kind == CloudPlatform.quark.label &&
+      task.gid?.startsWith('http-') == true &&
+      const {'active', 'waiting', 'paused', 'error'}.contains(task.state) &&
+      CloudShare.parse(task.source)?.platform == CloudPlatform.quark;
+
+  Future<({String raw, CloudShare? share})?> _askQuarkLink(DownloadTask task) {
+    final form = GlobalKey<FormState>();
+    var direct = false;
+    var raw = '';
+    CloudShare? share;
+    void submit() {
+      if (!form.currentState!.validate()) return;
+      Navigator.pop(form.currentContext!, (raw: raw, share: share));
+    }
+
+    return showAppDialog<({String raw, CloudShare? share})>(
+      context: context,
+      useRootNavigator: false,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => WindowAlertDialog(
+          title: const Text('更新下载链接'),
+          constraints: const BoxConstraints.tightFor(width: 500),
+          scrollable: true,
+          content: Form(
+            key: form,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(task.displayName, maxLines: 2, overflow: TextOverflow.ellipsis),
+                const SizedBox(height: 12),
+                const Text('下载直链可直接校验。分享链接可附提取码，预览后请选择同一文件。'),
+                const SizedBox(height: 16),
+                TextFormField(
+                  autofocus: true,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  minLines: 2,
+                  maxLines: 4,
+                  decoration: const InputDecoration(
+                    labelText: '夸克下载直链或分享链接',
+                    hintText: '粘贴完整的 HTTPS 链接',
+                  ),
+                  onChanged: (value) {
+                    final next = isQuarkDownloadLink(value.trim());
+                    if (next != direct) update(() => direct = next);
+                  },
+                  validator: (value) {
+                    raw = value?.trim() ?? '';
+                    share = null;
+                    if (isQuarkDownloadLink(raw)) return null;
+                    final parsed = CloudShare.singlePreviewPaste(raw);
+                    if (parsed == null || parsed.platform != CloudPlatform.quark ||
+                        parsed.uri.hasPort) {
+                      return '请粘贴一条有效的夸克下载直链或分享链接';
+                    }
+                    share = parsed;
+                    return null;
+                  },
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  '${direct ? '部分直链需要原登录会话。如被拒绝，可在任务菜单用原分享续传。' : ''}'
+                  '校验可能需要重新读取整个文件并产生流量。失败时保留原链接和进度。',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+            FilledButton(
+              onPressed: submit,
+              child: Text(direct ? '校验并续传' : '预览分享'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _replaceQuarkShare(DownloadTask task) async {
+    if (!_canReplaceQuarkShare(task) || task.pendingAction != null) return;
+    final gid = task.gid!;
+    final revision = task._statusRevision;
+    final original = task.source;
+    bool current() => mounted && tasks.contains(task) && task.gid == gid &&
+        task.source == original && task._statusRevision == revision &&
+        task.pendingAction == null && _canReplaceQuarkShare(task);
+    final input = await _askQuarkLink(task);
+    if (input == null || !mounted) return;
+    SharePreviewClient? client;
+    try {
+      final status = await engine.status(gid);
+      if (!current()) return;
+      final generation = status['verificationGeneration'];
+      final target = status['quarkShareFile'];
+      final length = int.tryParse('${status['totalLength']}') ?? 0;
+      final shareSize = status['quarkShareSize'] ?? (target is Map ? target['size'] : null);
+      final size = length > 0 ? length : int.tryParse('$shareSize') ?? 0;
+      if (status['gid'] != gid || status['provider'] != 'quark' ||
+          status['sourceUrl'] != original || generation is! int ||
+          !const {'active', 'waiting', 'paused', 'error'}.contains(status['status'])) {
+        _showTaskMessage('原夸克任务已变化，请刷新下载列表后重试');
+        return;
+      }
+      final share = input.share;
+      final Future<void> Function() submit;
+      if (share == null) {
+        submit = () => engine.replaceQuarkDirect(gid, original, generation, input.raw);
+      } else {
+        client = await engine.openQuarkPreviewClient();
+        if (!current()) return;
+        final selected = await _showDownloadDialog<QuarkSelection>(
+          (_) => QuarkShareDialog(
+            share: share,
+            client: client,
+            resumeFileName: task.displayName,
+            replacementSize: size,
+          ),
+        );
+        if (selected == null || !mounted) return;
+        if (!current()) {
+          _showTaskMessage('任务状态已变化，未更新下载链接');
+          return;
+        }
+        final session = selected.session;
+        final file = selected.files.length == 1 ? selected.files.single.entry : null;
+        if (session == null || session.id != share.id || session.token.isEmpty ||
+            file == null || file.isDirectory || file.token.isEmpty || file.size <= 0 ||
+            (size > 0 && file.size != size)) {
+          _showTaskMessage('请选择与原任务一致的文件，原下载进度已保留');
+          return;
+        }
+        submit = () => engine.replaceQuarkShare(gid, original, generation, session, file);
+      }
+      // A failed task normally stops polling. Save it in a pollable state
+      // before submitting, in case the worker accepts but its reply is lost
+      // or the app exits before recording the result.
+      setState(() {
+        task.pendingAction = '正在提交夸克链接校验…';
+        task.state = 'waiting';
+        task.queuePosition = null;
+        task.speed = '';
+        task.downloadBytesPerSecond = 0;
+        task.speedSamples.clear();
+        task.errorMessage = null;
+        task.refreshDelay = 0;
+      });
+      try {
+        await persistHistory();
+        if (!mounted || !tasks.contains(task) || task.gid != gid) return;
+        await submit();
+      } finally {
+        if (mounted && tasks.contains(task)) setState(() => task.pendingAction = null);
+      }
+    } catch (error) {
+      if (!mounted) return;
+      _showTaskMessage(error is StateError
+          ? '更新下载链接失败，${error.message}'
+          : '暂时无法确认下载链接状态，请稍后查看下载进度');
+    } finally {
+      client?.close();
+    }
+    if (mounted) await refresh();
+  }
+
   static const _skipRemoteLabel = '跳过本次远程核对';
+  String _skipVerificationLabel(DownloadTask task) =>
+      task.kind == CloudPlatform.quark.label ? '跳过本次校验' : _skipRemoteLabel;
+
   static const _skipRemoteRisk =
       '如果新旧内容不同，文件会拼接错误。本地分段校验无法证明是同一版本。'
       '仍会检查文件大小和下载范围，并在下载完成前进行最终校验。';
@@ -3927,18 +4146,20 @@ class _DownloadHomeState extends State<DownloadHome> {
 
   Future<void> _skipRemoteVerification(DownloadTask task, int generation) async {
     final gid = task.gid;
+    final source = task.source;
+    final quark = _canReplaceQuarkShare(task);
     bool current() =>
         task.gid == gid &&
         task.state == 'active' &&
         task.pendingAction == null &&
         task._remoteVerificationGeneration == generation &&
-        _canReplaceSource(task);
+        (quark ? task.source == source && _canReplaceQuarkShare(task) : _canReplaceSource(task));
     if (gid == null || !current()) return;
     final confirmed = await showAppDialog<bool>(
       context: context,
       useRootNavigator: false,
       builder: (context) => WindowAlertDialog(
-        title: const Text('$_skipRemoteLabel？'),
+        title: Text('${_skipVerificationLabel(task)}？'),
         constraints: const BoxConstraints.tightFor(width: 460),
         scrollable: true,
         content: Column(
@@ -3949,10 +4170,13 @@ class _DownloadHomeState extends State<DownloadHome> {
             const SizedBox(height: 12),
             const Text('请确认下载源和已下载的内容属于同一文件的同一版本。'),
             const SizedBox(height: 8),
-            const Text('本次已校验且未改动的本地分段会直接复用。缺少校验记录时，仍需先检查本地分段。'),
+            if (quark)
+              const Text('仅本次跳过已下载内容的远程比对。仍会检查文件大小和下载范围，只补下载缺失的分段。')
+            else
+              const Text('本次已校验且未改动的本地分段会直接复用。缺少校验记录时，仍需先检查本地分段。'),
             const SizedBox(height: 8),
             Text(
-              _skipRemoteRisk,
+              quark ? '即使大小相同，版本不同也可能导致拼接后的文件损坏。' : _skipRemoteRisk,
               style: TextStyle(color: Theme.of(context).colorScheme.error),
             ),
           ],
@@ -4000,7 +4224,7 @@ class _DownloadHomeState extends State<DownloadHome> {
         if (playable)
           item(
             'play',
-            task.state == 'complete' ? '播放视频' : '边下边看',
+            _playTaskLabel(task),
             Icons.play_circle_outline,
             enabled: canStartPlayback,
           ),
@@ -4026,8 +4250,10 @@ class _DownloadHomeState extends State<DownloadHome> {
           const PopupMenuDivider(),
           if (_canReplaceSource(task))
             item('replaceSource', '更新下载链接', Icons.edit_outlined, enabled: available),
+          if (_canReplaceQuarkShare(task))
+            item('replaceQuarkShare', '更新下载链接', Icons.edit_outlined, enabled: available),
           if (generation != null)
-            item('skipRemote', _skipRemoteLabel, Icons.fast_forward_outlined, enabled: available),
+            item('skipRemote', _skipVerificationLabel(task), Icons.fast_forward_outlined, enabled: available),
           if (const {'HTTP 文件', '下载任务'}.contains(task.kind) &&
               const {'active', 'waiting', 'paused', 'error'}.contains(task.state)) ...[
             item('locatePart', task.state == 'active' ? '暂停并定位续传文件' : '定位续传文件',
@@ -4057,6 +4283,8 @@ class _DownloadHomeState extends State<DownloadHome> {
         await copyTaskLink(task);
       case 'replaceSource':
         await _replaceSource(task);
+      case 'replaceQuarkShare':
+        await _replaceQuarkShare(task);
       case 'skipRemote':
         if (generation != null) await _skipRemoteVerification(task, generation);
       case 'locatePart':
@@ -4157,8 +4385,10 @@ class _DownloadHomeState extends State<DownloadHome> {
       child: InkWell(
         borderRadius: BorderRadius.circular(8),
         hoverColor: colors.primaryContainer,
-        onDoubleTap: complete
-            ? () => playable ? playTask(task) : openTaskFolder(task)
+        onDoubleTap: playable && (complete || task.state == 'error' || task.state == 'paused')
+            ? () => playTask(task)
+            : complete
+            ? () => openTaskFolder(task)
             : canToggleTask(task) && task.state != 'error'
             ? () => toggleTask(task)
             : null,
@@ -4268,9 +4498,7 @@ class _DownloadHomeState extends State<DownloadHome> {
                   visualDensity: VisualDensity.compact,
                   tooltip: _waitingPreview.contains(task)
                       ? '取消等待播放'
-                      : complete
-                      ? '播放视频'
-                      : '边下边看',
+                      : _playTaskLabel(task),
                   onPressed: _waitingPreview.contains(task)
                       ? () => _cancelPreview(task)
                       : task.pendingAction == null && !_startingPlayback.containsKey(task)
@@ -4286,7 +4514,7 @@ class _DownloadHomeState extends State<DownloadHome> {
               if (task._remoteVerificationGeneration case final generation?)
                 IconButton(
                   visualDensity: VisualDensity.compact,
-                  tooltip: _skipRemoteLabel,
+                  tooltip: _skipVerificationLabel(task),
                   onPressed: () => _skipRemoteVerification(task, generation),
                   icon: const Icon(Icons.fast_forward_outlined, size: 18),
                 ),

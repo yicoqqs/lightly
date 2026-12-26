@@ -207,7 +207,7 @@ pub fn sync_account(dir: &Path, action: &str) -> Result<serde_json::Value, Strin
 }
 
 #[cfg(windows)]
-fn dpapi(bytes: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+pub(super) fn dpapi(bytes: &[u8], protect: bool) -> Result<Vec<u8>, String> {
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
 

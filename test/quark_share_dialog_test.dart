@@ -129,6 +129,26 @@ class ScrollingPreviewClient extends PreviewClient {
   ];
 }
 
+class ReplacementPreviewClient extends FolderPreviewClient {
+  @override
+  Future<List<QuarkShareEntry>> list(
+    QuarkShareSession session, {
+    String directory = '0',
+  }) async => [
+    ...await super.list(session, directory: directory),
+    if (directory == '0') ...[
+      for (final name in ['版本一', '版本二', '无凭证'])
+        QuarkShareEntry(
+          id: name,
+          name: '$name.pdf',
+          isDirectory: false,
+          size: 24,
+          token: name == '无凭证' ? '' : 'fixture',
+        ),
+    ],
+  ];
+}
+
 void main() {
   testWidgets('extracts a protected share with the button next to the code', (
     tester,
@@ -367,6 +387,96 @@ void main() {
     expect(find.byType(Checkbox), findsNothing);
     final confirm = find.widgetWithText(FilledButton, '继续下载');
     expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+  });
+
+  testWidgets('换链按大小单选，切换目录后只返回新分享中选定的文件', (tester) async {
+    final client = ReplacementPreviewClient();
+    addTearDown(client.close);
+    final previews = <String>[];
+    QuarkSelection? selection;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: InkRipple.splashFactory),
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => TextButton(
+              onPressed: () async {
+                selection = await showDialog<QuarkSelection>(
+                  context: context,
+                  builder: (_) => QuarkShareDialog(
+                    share: CloudShare.parse('https://pan.quark.cn/s/NewShare')!,
+                    client: client,
+                    resumeFileName: '原文件.pdf',
+                    replacementSize: 24,
+                    onPreviewReady: previews.add,
+                  ),
+                );
+              },
+              child: const Text('打开'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('打开'));
+    await tester.pumpAndSettle();
+    final confirm = find.widgetWithText(FilledButton, '校验并续传');
+    ListTile row(String name) =>
+        tester.widget<ListTile>(find.widgetWithText(ListTile, name));
+    expect(find.text('选择夸克续传文件'), findsOneWidget);
+    expect(find.text('原文件.pdf'), findsOneWidget);
+    expect(find.textContaining('24 B'), findsWidgets);
+    expect(find.byTooltip('下载整个文件夹'), findsNothing);
+    expect(row('未选择.zip').onTap, isNull);
+    expect(find.textContaining('与原文件大小不符'), findsOneWidget);
+    expect(row('无凭证.pdf').onTap, isNull);
+    expect(find.byType(Checkbox), findsNWidgets(2));
+    expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+
+    await tester.tap(find.text('版本一.pdf'));
+    await tester.pumpAndSettle();
+    expect(row('版本一.pdf').selected, isTrue);
+    await tester.tap(find.byType(Checkbox).last);
+    await tester.pumpAndSettle();
+    expect(row('版本一.pdf').selected, isFalse);
+    expect(row('版本二.pdf').selected, isTrue);
+    expect(tester.widget<FilledButton>(confirm).onPressed, isNotNull);
+    await tester.tap(find.text('资料'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+    await tester.tap(find.text('文档.pdf'));
+    await tester.pumpAndSettle();
+    await tester.tap(confirm);
+    await tester.pumpAndSettle();
+    expect(selection!.session!.id, 'NewShare');
+    expect(selection!.files.single.entry.id, 'file');
+    expect(selection!.files.single.entry.name, '文档.pdf');
+    expect(selection!.skipped, 0);
+    expect(previews, isEmpty);
+  });
+
+  testWidgets('尚无原文件大小时换链允许选择已知大小的文件', (tester) async {
+    final client = ReplacementPreviewClient();
+    addTearDown(client.close);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: InkRipple.splashFactory),
+        home: Scaffold(
+          body: QuarkShareDialog(
+            share: CloudShare.parse('https://pan.quark.cn/s/NewShare')!,
+            client: client,
+            resumeFileName: '原文件.zip',
+            replacementSize: 0,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(Checkbox), findsNWidgets(3));
+    await tester.tap(find.text('未选择.zip'));
+    await tester.pumpAndSettle();
+    final confirm = find.widgetWithText(FilledButton, '校验并续传');
+    expect(tester.widget<FilledButton>(confirm).onPressed, isNotNull);
   });
 
   testWidgets('copies a file link without selecting the file', (tester) async {

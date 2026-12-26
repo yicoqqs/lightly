@@ -9,6 +9,11 @@ class _VideoTab implements WindowsVideoTab {
   late int dockHeight;
   int pauseToggles = 0;
   int fullscreenToggles = 0;
+  double? seekTarget;
+
+  @override
+  void seekTo(double seconds) => seekTarget = seconds;
+
   @override
   VideoPlaybackInfo videoInfo = (
     width: 0,
@@ -27,9 +32,11 @@ class _VideoTab implements WindowsVideoTab {
   @override
   void hide() => place(Rect.zero);
 
-  @override
-  String timelineSnapshot() =>
+  String timeline =
       '{"position":1,"duration":20,"paused":true,"ranges":[],"volume":100}';
+
+  @override
+  String timelineSnapshot() => timeline;
 
   @override
   void place(
@@ -144,6 +151,75 @@ void main() {
     await tester.pump(kDoubleTapTimeout);
     expect(tab.pauseToggles, 1);
     expect(tab.fullscreenToggles, 1);
+  });
+
+  testWidgets('preview seeking outside the cache need not fetch missing bytes', (
+    tester,
+  ) async {
+    final tab = _VideoTab()
+      ..timeline = '{"position":12,"duration":6461,"paused":false,'
+          '"download":true,"seekRevision":1,"ranges":[[10,60]]}';
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Material(
+          child: WindowsVideoTimeline(
+            tab: tab,
+            actions: const SizedBox.shrink(),
+            onRetry: null,
+            canStartOver: false,
+          ),
+        ),
+      ),
+    );
+    final slider = tester.widget<Slider>(find.byType(Slider).first);
+    slider.onChanged!(3604);
+    slider.onChangeEnd!(3604);
+    await tester.pump();
+    expect(tab.seekTarget, 3604);
+    expect(find.text('正在定位视频…'), findsOneWidget);
+    expect(find.text('1:00:04 / 1:47:41'), findsOneWidget);
+
+    for (final phase in ['fetching', 'seeking', 'playing']) {
+      tab.timeline = '{"phase":"$phase","position":3604,"duration":6461,'
+          '"paused":false,"download":true,"seekRevision":2,"seekTarget":3604,'
+          '"ranges":[[10,60]]}';
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text('正在获取视频数据…'), findsNothing);
+      expect(find.text('正在定位视频…'), phase == 'playing' ? findsNothing : findsOneWidget);
+    }
+
+    tab.timeline = '{"phase":"seeking","position":12,"duration":6461,'
+        '"paused":false,"download":false,"ranges":[]}';
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text('正在跳转…'), findsOneWidget);
+  });
+
+  testWidgets('an early preview end keeps the timeline usable for seeking back', (
+    tester,
+  ) async {
+    final tab = _VideoTab()
+      ..timeline = '{"phase":"preview-limit","position":9.72,"duration":16,'
+          '"paused":true,"download":true,"ended":false,"ranges":[]}';
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Material(
+          child: WindowsVideoTimeline(
+            tab: tab,
+            actions: const SizedBox.shrink(),
+            onRetry: null,
+            canStartOver: false,
+          ),
+        ),
+      ),
+    );
+    expect(find.text('已播完当前下载部分，请续传'), findsOneWidget);
+    expect(find.text('00:09 / 00:16'), findsOneWidget);
+    expect(tester.widget<Slider>(find.byType(Slider).first).onChanged, isNotNull);
+    tab.timeline = '{"phase":"playing","position":2.12,"duration":16,'
+        '"paused":false,"download":true,"ended":false,"ranges":[]}';
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text('已播完当前下载部分，请续传'), findsNothing);
+    expect(find.text('00:02 / 00:16'), findsOneWidget);
   });
 
   testWidgets('episode controls sit beside play and respect list boundaries', (

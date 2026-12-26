@@ -29,6 +29,9 @@ mod quick_transfer;
 mod cloud_share;
 mod quark;
 mod quark_account;
+mod quark_replacement;
+#[cfg(test)]
+mod quark_replacement_tests;
 #[cfg(target_os = "linux")]
 mod linux_credentials;
 #[cfg(target_os = "macos")]
@@ -158,6 +161,9 @@ fn archive_request(task: &mut Task, d: ConnectionDiagnostic, reason: String) {
 
 fn archive_interrupted(task: &mut Task) {
     task.scheduler = scheduler::Control::default();
+    if task.remote_check.skipped() && task.integrity_status == "本次已跳过远程核对" {
+        task.integrity_status.clear();
+    }
     task.remote_check = resume::RemoteCheck::Required;
     task.verification.finish_phase();
     if task.integrity_status.starts_with("正在校验") || task.integrity_status.starts_with("后台校验") {
@@ -175,6 +181,14 @@ struct Task {
     source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quark_file: Option<quark::File>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_quark: Option<quark_replacement::Candidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quark_direct: Option<quark::DirectLink>,
+    // A user may accept unverified old ranges for one run only. A later
+    // restart must compare them even if the same share returns a strong ETag.
+    #[serde(default)]
+    quark_recheck: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cloud_file: Option<cloud_share::File>,
     #[serde(default)]
@@ -242,6 +256,8 @@ struct Task {
     io_lock: Arc<RwLock<()>>,
     #[serde(skip)]
     preview_request: Option<preview::RangeRequest>,
+    #[serde(skip)]
+    preview_cues: Option<Arc<preview::matroska::Index>>,
     #[serde(skip)]
     http_limit: Arc<Mutex<HttpLimit>>,
 }
@@ -413,6 +429,15 @@ fn summary(task: &Task) -> Value {
         result["quarkShareFile"] = json!({
             "id": file.id, "name": file.name, "size": size, "parentId": file.parent_id,
         });
+        if quark_replacement::can_retry_original(task) {
+            result["quarkRetryOriginal"] = json!(true);
+        }
+    }
+    if task.pending_quark.is_some() {
+        result["quarkReplacementPending"] = json!(true);
+    }
+    if let Some(file) = task.quark_file.as_ref().filter(|f| !f.personal && task.total == 0) {
+        result["quarkShareSize"] = json!(file.size);
     }
     result
 }
@@ -558,6 +583,11 @@ fn probe(
     http: &Client,
     quark_download: Option<&quark::Download>,
 ) -> Result<Option<reqwest::Url>, String> {
+    if let Some(candidate) = task.pending_quark.take() {
+        let download = quark_download.ok_or("未能获取新的夸克下载地址")?;
+        quark_replacement::probe(shared, task, http, download, candidate)?;
+        return Ok(None);
+    }
     if !task.segments.is_empty() {
         if task.range_supported {
             let response = request_source(http, &task.source, quark_download)
@@ -565,16 +595,11 @@ fn probe(
                 .send()
                 .map_err(request_error)?;
             let direct = resume::direct(task);
-            if direct {
-                resume::check_status(response.status().as_u16())?;
-            }
-            let range = response
-                .headers()
-                .get(CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range);
-            if response.status().as_u16() != 206 || range != Some((0, 0, task.total))
-                || (direct && !resume::identity_range(&response, 1))
+            if direct || task.quark_file.is_some() {
+                resume::check_probe(&response, task.total)?;
+            } else if response.status().as_u16() != 206 || response.headers()
+                .get(CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(parse_content_range)
+                != Some((0, 0, task.total))
             {
                 return Err("下载源的文件长度或分段支持已变化，无法安全续传".to_string());
             }
@@ -583,6 +608,11 @@ fn probe(
             drop(response);
             if direct {
                 resume::confirm_source(task, shared, http, current)?;
+            } else if task.completed > 0 && (task.quark_recheck || (task.quark_direct.is_some()
+                && (resume::requested(task) || task.validator != current
+                    || !current.as_deref().is_some_and(resume::strong)))) {
+                let download = quark_download.ok_or("缺少夸克续传地址")?;
+                quark_replacement::compare_or_skip(shared, task, http, download, current)?;
             } else if task.validator.is_some() && task.validator != current {
                 return Err("下载源的文件版本已变化，无法安全续传".to_string());
             }
@@ -594,7 +624,7 @@ fn probe(
         .header(RANGE, "bytes=0-0")
         .send()
         .map_err(request_error)?;
-    if resume::direct(task) {
+    if resume::direct(task) || task.quark_file.is_some() {
         resume::check_status(response.status().as_u16())?;
     }
     if !response.status().is_success() {
@@ -667,7 +697,7 @@ fn download_segment_once(
     quark_download: Option<&quark::Download>,
     douyin_cdn: Option<&reqwest::Url>,
 ) -> Result<SegmentOutcome, String> {
-    let (source, part_path, segment, ranged, total, validator, io_lock, http_limit, buffer_size, direct) = {
+    let (source, part_path, segment, ranged, total, validator, io_lock, http_limit, buffer_size, direct, checked_share) = {
         let t = task.lock().map_err(|e| e.to_string())?;
         if t.generation != generation || t.status != "active" {
             return Ok(SegmentOutcome::Finished);
@@ -683,6 +713,8 @@ fn download_segment_once(
             t.http_limit.clone(),
             download_read_buffer_size(if t.range_supported { t.connections } else { 1 }),
             resume::direct(&t),
+            t.quark_file.as_ref().is_some_and(|file| !file.personal)
+                && (t.remote_check.skipped() || t.validator.as_deref().is_some_and(resume::strong)),
         )
     };
     if total > 0 && segment.done >= segment.end - segment.start + 1 {
@@ -691,6 +723,9 @@ fn download_segment_once(
     let source = douyin_cdn.map_or(source.as_str(), reqwest::Url::as_str);
     let mut request = request_source(&http, source, quark_download);
     if ranged {
+        if checked_share {
+            request = request.header(reqwest::header::ACCEPT_ENCODING, "identity");
+        }
         request = request.header(
             RANGE,
             format!("bytes={}-{}", segment.start + segment.done, segment.end),
@@ -720,8 +755,10 @@ fn download_segment_once(
             d.phase_started = Instant::now();
         }
     }
-    if direct {
+    if direct || checked_share || response.status().as_u16() == 412 {
         resume::check_status(response.status().as_u16())?;
+    }
+    if direct {
         if ranged && (response.status().as_u16() == 200
             || (response.status().as_u16() == 206 && validator.is_some()
                 && resume::validator(response.headers()) != validator.as_deref())) {
@@ -729,6 +766,11 @@ fn download_segment_once(
         }
     }
     if ranged {
+        if checked_share && validator.is_some() && response.status().as_u16() == 206
+            && resume::validator(response.headers()) != validator.as_deref()
+        {
+            return Err("夸克分享的文件版本已变化，已保留进度".into());
+        }
         if response.status().as_u16() != 206 {
             return Err(format!(
                 "服务器未返回分段内容（HTTP {}），无法安全续传",
@@ -741,7 +783,7 @@ fn download_segment_once(
             .and_then(|v| v.to_str().ok())
             .and_then(parse_content_range);
         if actual != Some((segment.start + segment.done, segment.end, total))
-            || (direct && !resume::identity_range(&response, segment.end - segment.start + 1 - segment.done))
+            || ((direct || checked_share) && !resume::identity_range(&response, segment.end - segment.start + 1 - segment.done))
         {
             return Err(resume::WRONG_RANGE.into());
         }
@@ -995,6 +1037,10 @@ fn download_segment(
 
 fn run(task: Shared, generation: u64, state_dir: PathBuf, worker_limit: usize) {
     let result = run_inner(task.clone(), generation, &state_dir, worker_limit, true);
+    finish_run(task, generation, &state_dir, result);
+}
+
+fn finish_run(task: Shared, generation: u64, state_dir: &Path, result: Result<(), String>) {
     if result.is_err() || task.lock().is_ok_and(|t| t.status == "error" && t.generation == generation) {
         let Ok(io) = task.lock().map(|t| t.io_lock.clone()) else {return;};
         let Ok(_guard) = io.write() else {return;};
@@ -1002,10 +1048,29 @@ fn run(task: Shared, generation: u64, state_dir: PathBuf, worker_limit: usize) {
             if t.status == "active" && t.generation == generation {
                 t.status = "error".to_string();
                 let Err(error) = result else {return;};
-                if error == resume::CHANGED { t.single_response = true; }
-                if error == resume::CONFLICT { t.source_conflict = true; }
+                if let Some(candidate) = t.pending_quark.take() {
+                    t.verification.finish_phase();
+                    // Errors for the candidate must not trigger the old
+                    // share's automatic token renewal action in the UI.
+                    let detail = error.to_ascii_lowercase();
+                    let reason = if detail.contains("stoken") || detail.contains("fid_token") {
+                        "新分享凭证无效，请重新选择分享文件"
+                    } else if error == resume::CONFLICT {
+                        "所选文件与已下载的内容不一致"
+                    } else {
+                        &error
+                    };
+                    let prefix = match candidate {
+                        quark_replacement::Candidate::Direct { .. } => quark_replacement::DIRECT_FAILED,
+                        quark_replacement::Candidate::Share { .. } => "未更换夸克分享，原链接和进度已保留。",
+                    };
+                    t.error = format!("{prefix}{reason}");
+                } else {
+                    if error == resume::CHANGED { t.single_response = true; }
+                    if error == resume::CONFLICT { t.source_conflict = true; }
+                    t.error = error;
+                }
                 if t.integrity_status.starts_with("正在校验") || t.integrity_status.starts_with("后台校验") { t.integrity_status.clear(); }
-                t.error = error;
                 t.speed = 0;
             }
             if t.generation == generation && t.status == "error" && portable::eligible(&t) {
@@ -1014,7 +1079,7 @@ fn run(task: Shared, generation: u64, state_dir: PathBuf, worker_limit: usize) {
                 if t.integrity_status.starts_with("后台校验") { t.integrity_status.clear(); }
                 verification::checkpoint(&mut t);
             }
-            let _ = save(&t, &state_dir);
+            let _ = save(&t, state_dir);
         }
     }
 }
@@ -1076,6 +1141,12 @@ fn validate_partial(task: &Task) -> Result<(), String> {
     if !task.range_supported || task.total == 0 {
         return Err("此任务不支持安全续传，已保留原下载进度".into());
     }
+    checked_partial_segments(task).map(|_| ())
+}
+
+// Both resuming and read-only playback require a consistent on-disk layout.
+// A single sequential download can be played even if it cannot be resumed.
+fn checked_partial_segments(task: &Task) -> Result<Vec<&Segment>, String> {
     let part = Path::new(&task.dir).join(format!("{}.clear-part", task.gid));
     if Path::new(&task.part_path) != part {
         return Err("任务分片路径与下载目录不匹配".into());
@@ -1089,13 +1160,26 @@ fn validate_partial(task: &Task) -> Result<(), String> {
         portable::data_len(task)?.unwrap_or_else(|| metadata.as_ref().map_or(0, fs::Metadata::len))
     } else {metadata.as_ref().map_or(0, fs::Metadata::len)};
     let invalid = "原下载分片不完整或与进度不符，已保留任务";
-    if metadata.is_some_and(|meta| !meta.is_file()) || file_len > task.total {
+    if metadata.is_some_and(|meta| !meta.is_file()) {
+        return Err(invalid.into());
+    }
+    // Without Content-Length the single writer has no final segment end.
+    // Its confirmed byte count still bounds a read-only local preview.
+    if task.total == 0 && !task.range_supported {
+        if let [s] = task.segments.as_slice() {
+            if s.start == 0 && s.done == task.completed && s.done <= file_len {
+                return Ok(vec![s]);
+            }
+        }
+        return Err(invalid.into());
+    }
+    if file_len > task.total {
         return Err(invalid.into());
     }
     let mut segments = task.segments.iter().collect::<Vec<_>>();
     segments.sort_unstable_by_key(|s| s.start);
     let (mut offset, mut completed) = (0, 0);
-    for s in segments {
+    for s in &segments {
         if s.start != offset || s.start > s.end || s.end >= task.total
             || s.done > s.end - s.start + 1
             || (s.done > 0 && s.start + s.done > file_len)
@@ -1108,7 +1192,7 @@ fn validate_partial(task: &Task) -> Result<(), String> {
     if offset != task.total || completed != task.completed {
         return Err(invalid.into());
     }
-    Ok(())
+    Ok(segments)
 }
 
 // A persisted segment's completed prefix stays on disk. Adjacent missing
@@ -1353,22 +1437,24 @@ fn run_inner(
     fs::create_dir_all(&prepared.dir).map_err(|e| e.to_string())?;
     // Network probing can take time. Keep the shared task unlocked so status,
     // pause, and shutdown requests remain responsive while the source connects.
-    let quark_download = prepared
-        .quark_file
-        .as_ref()
-        .map(|file| {
-            let share_id = if file.personal {
-                None
-            } else {
-                Some(quark::share_id(&prepared.source).ok_or("无效的夸克分享链接")?)
-            };
-            resolve_quark_download(&http, share_id.as_deref(), file, state_dir).map(Arc::new)
-        })
-        .transpose()?;
+    let quark_download = quark_replacement::resolve(&prepared, &http, state_dir)?;
     let quark_download = match &prepared.cloud_file {
         Some(file) => Some(Arc::new(cloud_share::resolve(&prepared.source, file, state_dir)?)),
         None => quark_download,
     };
+    run_resolved(task, prepared, state_dir, worker_limit, allow_repair, http, quark_download)
+}
+
+fn run_resolved(
+    task: Shared,
+    mut prepared: Task,
+    state_dir: &Path,
+    worker_limit: usize,
+    allow_repair: bool,
+    http: Client,
+    quark_download: Option<Arc<quark::Download>>,
+) -> Result<(), String> {
+    let generation = prepared.generation;
     // Keep the playback URL for future resumes, but avoid redirecting through
     // the playback endpoint for every range in the current download.
     let douyin_cdn = probe(&task, &mut prepared, &http, quark_download.as_deref())?;
@@ -1379,16 +1465,28 @@ fn run_inner(
     let verification_work;
     {
         let _io_guard = prepared.io_lock.write().map_err(|e| e.to_string())?;
-        let mut t = task.lock().map_err(|e| e.to_string())?;
-        if t.status != "active" || t.generation != generation {
+        let mut live = task.lock().map_err(|e| e.to_string())?;
+        if live.status != "active" || live.generation != generation {
             return Ok(());
         }
+        // Expose a verified replacement only after the new checkpoint is durable.
+        let mut replacement = live.pending_quark.as_ref().map(|_| {
+            let mut next = live.clone();
+            next.source = prepared.source;
+            next.quark_file = prepared.quark_file;
+            next.quark_direct = prepared.quark_direct;
+            next.pending_quark = None;
+            next
+        });
+        let live_has_replacement = replacement.is_some();
+        let t = replacement.as_mut().unwrap_or(&mut live);
         t.single_response = false;
         t.run_retries = 0;
         t.integrity_status.clear();
         t.total = prepared.total;
         t.range_supported = prepared.range_supported;
         t.validator = prepared.validator;
+        t.quark_recheck = prepared.quark_recheck;
         t.remote_check = prepared.remote_check;
         t.source_conflict = prepared.source_conflict;
         if t.remote_check.skipped() {
@@ -1402,12 +1500,13 @@ fn run_inner(
             t.integrity_status = "正在补下载缺失或损坏的分段".into();
         }
         t.preview_request = None;
+        t.preview_cues = None;
         if t.range_supported {
             if t.completed > 0 && t.quark_file.as_ref().is_some_and(|file| !file.personal)
-                && t.validator.is_some()
+                && (t.validator.is_some() || live_has_replacement || t.quark_recheck)
             {
                 // A partial may have moved or been truncated while waiting in the queue.
-                validate_partial(&t)?;
+                validate_partial(t)?;
             } else {
                 let len = match fs::metadata(&t.part_path) {
                     Ok(meta) => meta.len(),
@@ -1431,9 +1530,12 @@ fn run_inner(
                 .map_err(|e| e.to_string())?;
         }
         // Include time spent waiting for the limiter in the first speed sample.
-        verification_work = verification::start(&mut t, prepared.verification);
+        verification_work = verification::start(t, prepared.verification);
         t.speed_sample = Some((generation, t.completed, Instant::now()));
-        save(&t, state_dir)?;
+        save(t, state_dir)?;
+        if let Some(next) = replacement {
+            *live = next;
+        }
     }
     verification::download(&task, generation, verification_work, state_dir, || {
         scheduler::run(&task, generation, worker_limit, |lane, index| {
@@ -1464,6 +1566,9 @@ fn run_inner(
         return Err("临时文件长度异常，已停止发布，请检查续传文件".into());
     }
     let expected = t.expected_sha256.clone();
+    if t.quark_recheck && fs::metadata(&t.part_path).map_err(|e| e.to_string())?.len() != t.total {
+        return Err("夸克续传文件长度异常，未生成成品，请重新校验".into());
+    }
     let audit = (resume::direct(&t) && t.range_supported).then(|| t.clone());
     let part_path = t.part_path.clone();
     let audio_url = t.bilibili_audio.clone();
@@ -1562,6 +1667,8 @@ fn run_inner(
         publish_download(Path::new(&t.part_path), Path::new(&t.output_path))?;
     }
     t.status = "complete".to_string();
+    t.quark_direct = None;
+    t.quark_recheck = false;
     t.verification.finish_phase();
     t.local_stamp = None;
     t.checksums.clear();
@@ -1818,7 +1925,7 @@ fn resume_quark_share(
     {
         return Err("所选文件与原夸克分享文件不一致，已保留原下载进度".into());
     }
-    if task.completed > 0 && task.validator.as_deref().is_none_or(|v| v.trim().is_empty()) {
+    if task.completed > 0 && !task.quark_recheck && task.validator.as_deref().is_none_or(|v| v.trim().is_empty()) {
         return Err("缺少原文件版本标识，无法安全续传，已保留原下载进度".into());
     }
     validate_partial(&task)?;
@@ -1826,6 +1933,8 @@ fn resume_quark_share(
     // Publish the new authorization and queue position only after the checkpoint
     // is durable. A failed save must leave the original task retryable.
     let mut next = task.clone();
+    next.pending_quark = None;
+    next.quark_direct = None;
     let updated = next.quark_file.as_mut().ok_or("缺少原夸克文件信息")?;
     updated.session = fresh.session;
     updated.token = fresh.token;
@@ -2212,6 +2321,9 @@ fn rpc(
                 gid: gid.clone(),
                 source: source.to_string(),
                 quark_file,
+                pending_quark: None,
+                quark_direct: None,
+                quark_recheck: false,
                 cloud_file,
                 douyin_video: douyin_title.is_some(),
                 bilibili_video: bilibili_title.is_some(),
@@ -2252,6 +2364,7 @@ fn rpc(
                 recent_requests: VecDeque::new(),
                 io_lock: new_io_lock(),
                 preview_request: None,
+                preview_cues: None,
                 http_limit: http_limit.clone(),
             };
             if method == "addPortable" {
@@ -2342,10 +2455,7 @@ fn rpc(
             let gid = params.first().and_then(Value::as_str).ok_or("缺少任务 ID")?;
             let mut task = tasks.get(gid).ok_or("任务不存在")?.lock()
                 .map_err(|e| e.to_string())?;
-            if !preview::supported(&task) {
-                return Err("请等待下载开始并取得文件大小，分轨视频需要下载完成后播放".into());
-            }
-            preview::prioritize_mp4_index(&mut task);
+            preview::prepare(&mut task)?;
             Ok(json!(true))
         }
         "tellStatus" => {
@@ -2426,6 +2536,8 @@ fn rpc(
             Ok(result)
         }
         "resumeQuarkShare" => resume_quark_share(params, tasks, state_dir, queue),
+        "replaceQuarkShare" => quark_replacement::queue(params, tasks, state_dir, queue),
+        "replaceQuarkDirect" => quark_replacement::queue_direct(params, tasks, state_dir, queue),
         "pause" | "unpause" => {
             let gid = params
                 .first()

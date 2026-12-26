@@ -4,6 +4,8 @@ use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
+#[cfg(windows)]
+use base64::{engine::general_purpose::STANDARD, Engine};
 
 const USER_AGENT_VALUE: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.12-a038f7b798 Safari/537.36 Channel/pckk_other_ch";
 const DOWNLOAD_API: &str =
@@ -42,6 +44,67 @@ pub struct Download {
     pub cookie: Option<String>,
     user_agent: &'static str,
     referer: String,
+}
+
+// A signed CDN link is private transport state. Never put it in the public
+// share address, the file picker, diagnostics or portable resume metadata.
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct DirectLink {
+    #[cfg(windows)]
+    sealed: String,
+    #[cfg(not(windows))]
+    #[serde(skip)]
+    temporary: String,
+}
+
+impl DirectLink {
+    fn parse(value: &str) -> Result<Url, String> {
+        let invalid = "请使用完整的夸克 HTTPS 下载直链";
+        if value.len() > 32768 || value.contains('\\')
+            || value.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(invalid.into());
+        }
+        let url = Url::parse(value).map_err(|_| invalid)?;
+        let host = url.host_str().ok_or(invalid)?;
+        let node = host.strip_suffix(".drive.quark.cn").ok_or(invalid)?;
+        let authority = value.split_once("://").and_then(|(_, rest)| rest.split_once('/'))
+            .map(|(authority, _)| authority).ok_or(invalid)?;
+        if url.scheme() != "https" || !authority.eq_ignore_ascii_case(host)
+            || !(node == "dl" || (node.starts_with("dl-") && node.len() > 3))
+            || !node.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            || url.fragment().is_some() || url.path().len() < 2 || url.path().starts_with("//")
+        {
+            return Err(invalid.into());
+        }
+        Ok(url)
+    }
+
+    pub(super) fn new(value: &str) -> Result<Self, String> {
+        Self::parse(value)?;
+        Ok(Self {
+            #[cfg(windows)]
+            sealed: STANDARD.encode(super::quark_account::dpapi(value.as_bytes(), true)
+                .map_err(|_| "无法安全保存夸克直链，已保留原任务")?),
+            #[cfg(not(windows))]
+            temporary: value.to_owned(),
+        })
+    }
+
+    pub(super) fn download(&self) -> Result<Download, String> {
+        let expired = "无法恢复夸克下载直链，请更新下载链接";
+        #[cfg(windows)]
+        let raw = {
+            let bytes = STANDARD.decode(&self.sealed).map_err(|_| expired)?;
+            String::from_utf8(super::quark_account::dpapi(&bytes, false)
+                .map_err(|_| expired)?).map_err(|_| expired)?
+        };
+        #[cfg(not(windows))]
+        let raw = &self.temporary;
+        let url = Self::parse(&raw).map_err(|_| expired)?;
+        // A pasted URL must not receive the user's Quark account cookies.
+        Ok(Download::with_headers(url, None, USER_AGENT_VALUE, "https://pan.quark.cn/".into()))
+    }
 }
 
 impl Download {

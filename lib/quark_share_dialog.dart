@@ -25,14 +25,19 @@ class QuarkShareDialog extends StatefulWidget {
     this.resolveLink,
     this.resumeFileId,
     this.resumeFileName,
+    this.replacementSize,
     this.onPreviewReady,
-  });
+  }) : assert(resumeFileId == null || replacementSize == null);
 
   final CloudShare share;
   final String? cookie;
   final SharePreviewClient? client;
   final String? resumeFileId;
   final String? resumeFileName;
+
+  /// A replacement share may use a different file ID. Zero means no bytes
+  /// have been downloaded and the original file size is unknown.
+  final int? replacementSize;
   final ValueChanged<String>? onPreviewReady;
   final Future<String> Function(
     QuarkShareSession session,
@@ -59,6 +64,9 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
   String? _error;
   String? _copyingFile;
   String? _copyFeedback;
+
+  bool get _singleFile =>
+      widget.resumeFileId != null || widget.replacementSize != null;
 
   @override
   void initState() {
@@ -96,11 +104,11 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
           ..clear()
           ..addAll(path);
         _entries = entries;
-        if (widget.resumeFileId != null) _selected.clear();
+        if (_singleFile) _selected.clear();
         _loading = false;
       });
       if (!_reportedPreview &&
-          widget.resumeFileId == null &&
+          !_singleFile &&
           entries.isNotEmpty &&
           (ModalRoute.of(context)?.isCurrent ?? true)) {
         _reportedPreview = true;
@@ -151,15 +159,30 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
     }
   }
 
-  bool _matchesResumeFile(QuarkShareEntry entry) =>
-      !entry.isDirectory &&
-      entry.id == widget.resumeFileId &&
-      entry.token.isNotEmpty;
+  ({bool selectable, String detail}) _entryState(QuarkShareEntry entry) {
+    if (entry.isDirectory) return (selectable: !_singleFile, detail: '文件夹');
+    final size = widget.replacementSize;
+    if (entry.token.isEmpty ||
+        (size != null && (entry.id.trim().isEmpty || entry.token.trim().isEmpty))) {
+      return (selectable: false, detail: '该文件暂无下载凭证');
+    }
+    if (size != null && entry.size <= 0) {
+      return (selectable: false, detail: '无法确认文件大小');
+    }
+    final detail = formatTransferBytes(entry.size);
+    if (size != null && size != 0 && size != entry.size) {
+      return (selectable: false, detail: '$detail · 与原文件大小不符');
+    }
+    return (
+      selectable: widget.resumeFileId == null || entry.id == widget.resumeFileId,
+      detail: detail,
+    );
+  }
 
-  bool get _canConfirm => widget.resumeFileId == null
+  bool get _canConfirm => !_singleFile
       ? _selected.isNotEmpty
       : _selected.length == 1 &&
-            _matchesResumeFile(_selected.values.single.entry);
+            _entryState(_selected.values.single.entry).selectable;
 
   Future<void> _confirmDownload() async {
     final session = _session;
@@ -224,7 +247,10 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final heading = widget.resumeFileId != null
+    final size = widget.replacementSize;
+    final heading = size != null
+        ? '选择夸克续传文件'
+        : widget.resumeFileId != null
         ? '重新确认夸克分享'
         : widget.share.platform == CloudPlatform.quark
         ? '夸克分享预览'
@@ -325,11 +351,15 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
                     ),
             ),
             if (busy) const LinearProgressIndicator(minHeight: 2),
-            if (widget.resumeFileId != null && _loaded)
+            if (_singleFile && _loaded)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
                 child: Text(
-                  '请打开原文件所在的目录，勾选原文件后继续下载。',
+                  size == null
+                      ? '请打开原文件所在的目录，勾选原文件后继续下载。'
+                      : size == 0
+                      ? '请选择与原任务对应的文件，下载时会保留原文件名。'
+                      : '请选择与原文件（${formatTransferBytes(size)}）相同的文件。续传前会核对已下载内容。',
                   style: theme.textTheme.bodySmall,
                 ),
               ),
@@ -400,7 +430,9 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
                   FilledButton(
                     onPressed: busy || !_canConfirm ? null : _confirmDownload,
                     child: Text(
-                      widget.resumeFileId != null
+                      size != null
+                          ? '校验并续传'
+                          : widget.resumeFileId != null
                           ? '继续下载'
                           : _expanding
                           ? '正在读取文件夹…'
@@ -422,15 +454,14 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
 
   Widget _buildEntry(QuarkShareEntry entry, ColorScheme colors) {
     final selected = _selected.containsKey(entry.id);
-    final downloadable = entry.isDirectory || entry.token.isNotEmpty;
-    final resuming = widget.resumeFileId != null;
-    final selectable = resuming ? _matchesResumeFile(entry) : downloadable;
+    final (:selectable, :detail) = _entryState(entry);
     final name = Text(entry.name, maxLines: 1, overflow: TextOverflow.ellipsis);
     final typeIcon = entry.isDirectory ? 'folder' : fileIconForName(entry.name);
     final busy = _loading || _expanding;
     final canSelect = !busy && selectable;
     void updateSelection(bool? checked) => setState(() {
       if (checked == true) {
+        if (_singleFile) _selected.clear();
         _selected[entry.id] = (
           entry: entry,
           folders: _path.map((parent) => parent.name).toList(),
@@ -440,7 +471,7 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
       }
     });
     return ListTile(
-      enabled: !resuming || entry.isDirectory || selectable,
+      enabled: !_singleFile || entry.isDirectory || selectable,
       contentPadding: const EdgeInsets.only(left: 12, right: 2),
       visualDensity: VisualDensity.compact,
       selected: selected,
@@ -452,14 +483,10 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
         highlighted: typeIcon != 'file',
         warm: entry.isDirectory || typeIcon == 'file-archive',
       ),
-      title: name,
-      subtitle: Text(
-        entry.isDirectory
-            ? '文件夹'
-            : !downloadable
-            ? '该文件暂无下载凭证'
-            : formatTransferBytes(entry.size),
-      ),
+      title: widget.replacementSize == null
+          ? name
+          : Tooltip(message: entry.name, child: name),
+      subtitle: Text(detail),
       onTap: busy || (!entry.isDirectory && !selectable)
           ? null
           : entry.isDirectory
@@ -470,7 +497,7 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
         children: [
           if (entry.isDirectory)
             const Icon(Icons.chevron_right, size: 20)
-          else if (!resuming && widget.resolveLink != null)
+          else if (!_singleFile && widget.resolveLink != null)
             IconButton(
               tooltip: '复制下载链接',
               onPressed: canSelect && _copyingFile == null
@@ -483,7 +510,7 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
                     )
                   : const Icon(Icons.link, size: 20),
             ),
-          if (!resuming || selectable)
+          if (!_singleFile || selectable)
             Tooltip(
               message: entry.isDirectory ? '下载整个文件夹' : '选择文件',
               child: Checkbox(
