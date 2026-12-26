@@ -2,7 +2,7 @@
 AppId={{08B4C1C3-493A-4368-9406-14562447D2D7}
 AppName=轻
 #ifndef StageName
-  #define StageName "lightly-1.0.11-cef-windows"
+  #define StageName "lightly-1.0.12-cef-windows"
 #endif
 ; Keep the Flutter build number in the numeric file version only.
 #define VersionNumbers GetVersionNumbersString(AddBackslash(SourcePath) + "..\dist\" + StageName + "\lightly.exe")

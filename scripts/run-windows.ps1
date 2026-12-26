@@ -9,7 +9,7 @@ $buildRoot = Join-Path $projectRoot 'build/windows'
 $localRun = Join-Path $buildRoot 'local-run'
 $app = Join-Path $localRun 'lightly.exe'
 $legacyAppFiles = 'clear_download.exe', 'clear_download.dll', 'clear_download_cleanup.exe'
-$videoToolFiles = 'yt-dlp.exe', 'node.exe', 'ffmpeg.exe', 'ffprobe.exe'
+$videoToolFiles = 'yt-dlp.exe', 'node.exe', 'ffmpeg.exe', 'ffprobe.exe', 'ffmpeg-dovi.exe'
 
 function Assert-LocalBuild([string]$directory, [switch]$AllowLegacyName) {
     $appFiles = if ($AllowLegacyName -and

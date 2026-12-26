@@ -7,7 +7,67 @@ import 'package:clear_download/cast_server.dart';
 import 'package:clear_download/cast_video_format.dart';
 
 void main() {
-  for (final hdr in CastHdr.values) {
+  test('only re-encoded Dolby Vision uses reshaping and reports its actual output', () {
+    CastTranscode settings({bool copy = false, bool preserve = false}) => CastTranscode(
+      start: Duration.zero, rate: 1, hdr: CastHdr.dolbyVision5,
+      resolution: CastTranscodeResolution.source, copyVideo: copy, preserveHdr: preserve,
+    );
+    expect(settings(copy: true).convertsDolbyVision, isFalse);
+    expect(settings(copy: true).outputHdr, CastHdr.dolbyVision5);
+    expect(settings().convertsDolbyVision, isTrue);
+    expect(settings().outputHdr, isNull);
+    expect(settings(preserve: true).convertsDolbyVision, isTrue);
+    expect(settings(preserve: true).outputHdr, CastHdr.pq);
+  });
+
+  // A lavfi test pattern cannot provide per-frame Dolby Vision RPU metadata.
+  final dolbySample = Platform.environment['LIGHTLY_TEST_DOVI'];
+  test('casts a real Profile 5 sample as original, SDR or re-encoded PQ', () async {
+    final dir = await Directory.systemTemp.createTemp('cast-dovi-');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File.fromUri(dir.uri.resolve('sample.mkv'));
+    final sample = await Process.run('ffmpeg', [
+      '-v', 'error', '-i', dolbySample!, '-map', '0:V:0', '-an', '-t', '1',
+      '-c:v', 'copy', file.path,
+    ]);
+    expect(sample.exitCode, 0, reason: '${sample.stderr}');
+    final original = await CastServer.start(
+      media: file.path, page: '', title: 'dv', host: '127.0.0.1',
+      hdrPolicy: (_) => false,
+    );
+    addTearDown(original.close);
+    expect(original.hdr, CastHdr.dolbyVision5);
+    expect(original.transcode, isNull);
+    final client = HttpClient();
+    addTearDown(() => client.close(force: true));
+    for (final preserve in [false, true]) {
+      final server = await CastServer.start(
+        media: file.path, page: '', title: 'dv', host: '127.0.0.1',
+        hdrPolicy: (_) => true,
+        transcode: preserve ? const CastTranscode(
+          start: Duration.zero, rate: 1.5, hdr: CastHdr.dolbyVision5,
+          resolution: CastTranscodeResolution.compatible, preserveHdr: true,
+        ) : null,
+      );
+      addTearDown(server.close);
+      final output = File.fromUri(dir.uri.resolve('out-$preserve.ts'));
+      final response = await (await client.getUrl(Uri.parse(server.inspectionUrl))).close();
+      await response.pipe(output.openWrite());
+      final probe = await Process.run('ffprobe', [
+        '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+        'stream=color_transfer,color_space,color_primaries,pix_fmt', '-of', 'json', output.path,
+      ]);
+      expect(probe.exitCode, 0, reason: '${probe.stderr}');
+      expect(jsonDecode(probe.stdout)['streams'].single, {
+        'color_transfer': preserve ? 'smpte2084' : 'bt709',
+        'color_space': preserve ? 'bt2020nc' : 'bt709',
+        'color_primaries': preserve ? 'bt2020' : 'bt709',
+        'pix_fmt': preserve ? 'yuv420p10le' : 'yuv420p',
+      });
+    }
+  }, skip: dolbySample == null);
+
+  for (final hdr in [CastHdr.pq, CastHdr.hlg]) {
     test('maps ${hdr.name} to Rec.709 and preserves native HDR at 2x', () async {
       final dir = await Directory.systemTemp.createTemp('cast-hdr-');
       addTearDown(() => dir.delete(recursive: true));

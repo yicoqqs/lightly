@@ -36,6 +36,10 @@ class CastTranscode {
   final CastHdr? hdr;
   final bool preserveHdr;
   bool get toneMaps => !copyVideo && hdr != null && !preserveHdr;
+  bool get convertsDolbyVision => !copyVideo && hdr == CastHdr.dolbyVision5;
+
+  // Re-encoding cannot preserve the original Dolby Vision dynamic metadata.
+  CastHdr? get outputHdr => toneMaps ? null : convertsDolbyVision ? CastHdr.pq : hdr;
 
   double? get videoFrameRate {
     if (copyVideo) return null;
@@ -181,7 +185,14 @@ class _CastEncoder {
     final fps = settings.videoFrameRate;
     var filter = 'setpts=PTS/$rate,fps=$fps';
     final nativeHdr = settings.hdr != null && settings.preserveHdr;
-    if (settings.toneMaps) {
+    if (settings.convertsDolbyVision) {
+      // Profile 5 is IPT-PQ, not HDR10 YCbCr. The decoder's per-frame RPU
+      // metadata is needed to reshape the picture before encoding either output.
+      filter += ',tonemapx=apply_dovi=1:r=tv:';
+      filter += nativeHdr
+          ? 't=smpte2084:m=bt2020:p=bt2020:format=yuv420p10le'
+          : 't=bt709:m=bt709:p=bt709:format=yuv420p';
+    } else if (settings.toneMaps) {
       // Linearize PQ/HLG before mapping highlights and converting to Rec.709.
       filter += ',zscale=pin=bt2020:min=bt2020nc:tin=${settings.hdr!.transfer}'
           ':t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,'
@@ -192,7 +203,8 @@ class _CastEncoder {
     }
     final maxWidth = settings.maxVideoWidth;
     final offset = start ?? settings.start;
-    return Process.start(ffmpegExecutable, [
+    final encoder = settings.convertsDolbyVision ? dolbyVisionFfmpegExecutable : ffmpegExecutable;
+    return Process.start(encoder, [
       '-hide_banner', '-loglevel', 'error', '-nostdin',
       if (!preview || offset > Duration.zero) ...['-ss', _seconds(offset)],
       if (settings.copyVideo) '-noaccurate_seek',
@@ -213,7 +225,7 @@ class _CastEncoder {
         if (nativeHdr) ...[
           '-c:v', 'libx265', '-preset', 'ultrafast', '-tune', 'zerolatency',
           '-pix_fmt', 'yuv420p10le', '-color_primaries', 'bt2020',
-          '-color_trc', settings.hdr!.transfer, '-colorspace', 'bt2020nc',
+          '-color_trc', settings.outputHdr!.transfer, '-colorspace', 'bt2020nc',
           '-x265-params', 'repeat-headers=1:log-level=error',
         ] else ...[
           if (settings.toneMaps) ...[

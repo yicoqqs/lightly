@@ -20,3 +20,11 @@ String get ffmpegExecutable {
   }
   return 'ffmpeg';
 }
+
+// Keep the Jellyfin tonemapx build isolated from downloads and ordinary casts.
+String get dolbyVisionFfmpegExecutable {
+  if (!Platform.isWindows) return ffmpegExecutable;
+  const name = 'ffmpeg-dovi.exe';
+  final bundled = File.fromUri(File(Platform.resolvedExecutable).parent.uri.resolve(name));
+  return bundled.existsSync() ? bundled.path : name;
+}

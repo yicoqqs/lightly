@@ -43,3 +43,37 @@ foreach ($file in $checksums.Keys) {
 }
 Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $Destination 'FFmpeg-LICENSE.txt') -Force
 Copy-Item -LiteralPath (Join-Path $root 'README.txt') -Destination (Join-Path $Destination 'FFmpeg-SOURCE.txt') -Force
+
+# Profile 5 requires the CPU tonemapx filter. Keep this build separate so
+# normal casts, downloads and FFprobe continue to use the existing tools.
+$doviVersion = '8.1.3-2'
+$doviName = "jellyfin-ffmpeg_${doviVersion}_portable_win64-clang-gpl"
+$source = 'https://github.com/jellyfin/jellyfin-ffmpeg'
+$url = "$source/releases/download/v$doviVersion/$doviName.zip"
+$archiveHash = 'B65DD5011A80B5ABEC08BD559489CF188217238C8E38B5BF553504C974F5694D'
+$binaryHash = '90A67FC4BF07BBF4A996D890BD94BA09F38550ABACB3B425C3BB0B7BA9933421'
+$encoder = Join-Path $cache 'ffmpeg-dovi.exe'
+if (!(Test-Path -LiteralPath $encoder -PathType Leaf) -or (Get-FileHash -LiteralPath $encoder).Hash -ne $binaryHash) {
+    $null = New-Item -ItemType Directory -Force -Path $cache
+    $archive = Join-Path $cache "$doviName.zip"
+    if (!(Test-Path -LiteralPath $archive -PathType Leaf) -or (Get-FileHash -LiteralPath $archive).Hash -ne $archiveHash) {
+        & curl.exe --fail --location --retry 2 --silent --show-error $url --output $archive
+        if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $archive).Hash -ne $archiveHash) {
+            throw '杜比视界转码组件下载或校验失败'
+        }
+    }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($archive)
+    try {
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry('ffmpeg.exe'), $encoder, $true)
+    } finally {
+        $zip.Dispose()
+    }
+    if ((Get-FileHash -LiteralPath $encoder).Hash -ne $binaryHash) { throw '杜比视界转码组件校验失败' }
+}
+Copy-Item -LiteralPath $encoder -Destination $Destination -Force
+@(
+    "ffmpeg-dovi.exe: Jellyfin FFmpeg $doviVersion (GPL v3 or later, see FFmpeg-LICENSE.txt)"
+    "Binary: $url"
+    "Source and build scripts: $source/tree/v$doviVersion"
+) | Set-Content -LiteralPath (Join-Path $Destination 'FFmpeg-DOVI-SOURCE.txt') -Encoding UTF8

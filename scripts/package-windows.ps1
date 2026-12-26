@@ -1,6 +1,6 @@
 ﻿param(
     [ValidatePattern('^(?:lightly|clear-download)-[a-z0-9.-]+$')]
-    [string]$StageName = 'lightly-1.0.11-cef-windows',
+    [string]$StageName = 'lightly-1.0.12-cef-windows',
     [switch]$UseLocalBuild
 )
 
@@ -44,7 +44,8 @@ foreach ($file in $obsoleteFiles) {
 $releaseFiles = Get-ChildItem -LiteralPath $release -Force | Where-Object {
     $_.Name -notin $obsoleteFiles -and
     $_.Name -notin 'webview2-runtime', 'amule',
-        'ffmpeg.exe', 'ffprobe.exe', 'FFmpeg-LICENSE.txt', 'FFmpeg-SOURCE.txt', 'set_bootstrap_icon.exe', 'windows_cleanup_test.exe' -and
+        'ffmpeg.exe', 'ffprobe.exe', 'ffmpeg-dovi.exe', 'FFmpeg-DOVI-SOURCE.txt',
+        'FFmpeg-LICENSE.txt', 'FFmpeg-SOURCE.txt', 'set_bootstrap_icon.exe', 'windows_cleanup_test.exe' -and
     $_.Name -notin 'yt-dlp.exe', 'yt-dlp-LICENSE.txt', 'yt-dlp-THIRD-PARTY-LICENSES.txt', 'node.exe', 'Node-LICENSE.txt' -and
         $_.Name -notlike '*.previous-*' -and $_.Name -notlike '*.pdb'
 }

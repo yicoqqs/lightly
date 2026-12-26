@@ -278,6 +278,28 @@ void main() {
     expect(session.hdrMode, CastHdrMode.sdr);
   });
 
+  testWidgets('Dolby Vision exposes HDR controls alongside speed and resolution', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 720));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final session = _RemoteSession(await _twoEpisodes(tester))
+      ..sourceHdr = CastHdr.dolbyVision5;
+    addTearDown(session.changes.dispose);
+    await tester.pumpWidget(MaterialApp(home: Scaffold(
+      body: CastRemotePage(session: session, onStop: () async {}),
+    )));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('调整投屏倍速'), findsOneWidget);
+    expect(find.byTooltip('调整转码分辨率'), findsOneWidget);
+    await tester.tap(find.text('HDR 自动'));
+    await tester.pumpAndSettle();
+    expect(find.text('原生 HDR'), findsOneWidget);
+    await tester.tap(find.text('HDR 转 SDR'));
+    await tester.pumpAndSettle();
+    expect(session.hdrMode, CastHdrMode.sdr);
+  });
+
   testWidgets('download previews expose controls when HDR is detected late', (
     tester,
   ) async {

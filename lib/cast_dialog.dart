@@ -906,7 +906,7 @@ class _CastRemotePageState extends State<CastRemotePage> {
           _remoteMenu<CastHdrMode>(
             icon: Icons.hdr_on_rounded,
             tooltip: 'HDR 模式',
-            label: session.hdrMode.label,
+            label: session.hdrMode == CastHdrMode.auto ? 'HDR 自动' : session.hdrMode.label,
             current: session.hdrMode,
             choices: CastHdrMode.values,
             title: (mode) => mode.label,
@@ -1015,7 +1015,8 @@ class _CastRemotePageState extends State<CastRemotePage> {
         const SizedBox(height: 8),
         Text('推送输出', style: theme.textTheme.labelMedium),
         if (session.sourceHdr case final hdr?)
-          Text('色彩  ${hdr.label} → ${transcode?.toneMaps == true ? 'SDR (BT.709)' : hdr.label}', style: style),
+          Text('色彩  ${hdr.label} → ${transcode?.toneMaps == true
+              ? 'SDR (BT.709)' : transcode?.outputHdr?.label ?? hdr.label}', style: style),
         Text(
           configuredFps == null
               ? streamDescription

@@ -19,7 +19,10 @@ bool hasCastVideoDetails(CastVideoFormat? format) =>
 
 enum CastHdr {
   pq('smpte2084', 'HDR (PQ)'),
-  hlg('arib-std-b67', 'HDR (HLG)');
+  hlg('arib-std-b67', 'HDR (HLG)'),
+  // Profile 5 uses IPT-PQ. This transfer describes standard PQ output
+  // after Dolby Vision conversion, never the input to the HDR10 filter.
+  dolbyVision5('smpte2084', '杜比视界 P5');
 
   const CastHdr(this.transfer, this.label);
   final String transfer;
@@ -74,15 +77,18 @@ Future<CastVideoFormat?> probeCastVideo(
   }
 }
 
+const _hdrSideData =
+    'stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id';
+
 Future<CastLocalTracks?> probeCastLocalTracks(String source) async {
   if (!File(source).isAbsolute) return null;
   final json = await _probeCastMedia(source, [
     '-show_entries',
     'stream=index,codec_name,codec_type,color_transfer:'
-        'stream_disposition=default,attached_pic:format=start_time,duration',
+        'stream_disposition=default,attached_pic:$_hdrSideData:format=start_time,duration',
   ], remote: false);
   if (json == null) return null;
-  return _parseTracks(json);
+  return parseCastLocalTracks(json);
 }
 
 // Only the loopback URLs issued by DownloadEngine.previewUri are eligible for
@@ -115,18 +121,44 @@ Future<CastLocalTracks?> probeCastPreview(
     '-show_entries',
     'stream=index,codec_name,codec_type,color_transfer,width,height,'
         'avg_frame_rate,r_frame_rate,bit_rate:stream_disposition=default,attached_pic:'
-        'format=start_time,duration,bit_rate',
+        '$_hdrSideData:format=start_time,duration,bit_rate',
   ], remote: true, preview: true);
   if (json == null) return null;
   try {
     final format = parseCastVideoFormat(json);
-    return format == null ? null : _parseTracks(json, format: format);
+    return format == null ? null : parseCastLocalTracks(json, format: format);
   } on FormatException {
     return null;
   }
 }
 
-CastLocalTracks? _parseTracks(String json, {CastVideoFormat? format}) {
+CastHdr? _sourceHdr(Map? picture) {
+  final sideData = picture?['side_data_list'];
+  if (sideData is List) {
+    for (final record in sideData.whereType<Map>()) {
+      if (record['side_data_type'] != 'DOVI configuration record') continue;
+      if (record['dv_profile'] == 5) return CastHdr.dolbyVision5;
+      // For backward-compatible Dolby Vision use the base layer, even
+      // when the container omits the conventional transfer metadata.
+      switch (record['dv_bl_signal_compatibility_id']) {
+        case 1:
+        case 6:
+          return CastHdr.pq;
+        case 4:
+          return CastHdr.hlg;
+        case 2:
+          return null;
+      }
+    }
+  }
+  return switch (picture?['color_transfer']) {
+    'smpte2084' => CastHdr.pq,
+    'arib-std-b67' => CastHdr.hlg,
+    _ => null,
+  };
+}
+
+CastLocalTracks? parseCastLocalTracks(String json, {CastVideoFormat? format}) {
   final data = jsonDecode(json);
   if (data is! Map || data['streams'] is! List) return null;
   final streams = (data['streams'] as List).whereType<Map>();
@@ -150,7 +182,7 @@ CastLocalTracks? _parseTracks(String json, {CastVideoFormat? format}) {
     length == null || length <= 0
         ? null
         : Duration(microseconds: (length * 1000000).round()),
-    hdr: CastHdr.values.where((h) => h.transfer == picture?['color_transfer']).firstOrNull,
+    hdr: _sourceHdr(picture),
     format: format,
   );
 }
